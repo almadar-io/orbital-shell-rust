@@ -180,7 +180,7 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
         let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
         let item = match receiver.try_recv() {
             Ok(item) => item,
-            Err(broadcast::error::TryRecvError::Empty) => return StreamPoll::Idle,
+            Err(broadcast::error::TryRecvError::Empty) => return StreamPoll::Waiting,
             Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                 tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, skipped, session = client_id.as_deref().unwrap_or(""), "session live stream lagged: items were dropped");
                 continue;
@@ -220,7 +220,7 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
                 fields.insert("id".to_string().into(), Value::string(id));
                 StreamPoll::Item(Value::object(fields))
             }
-            live_replay::MailPoll::Idle => StreamPoll::Idle,
+            live_replay::MailPoll::Idle => StreamPoll::Waiting,
             live_replay::MailPoll::Ended => StreamPoll::Ended,
         }
     })
@@ -984,7 +984,13 @@ fn push_host_dispatch(
         Some(kernel) => (kernel.client_view(response), kernel.browser_completion_payload(ran.trait_name, ran.payload)),
         None => (response, ran.payload.clone()),
     };
-    let _ = tx.send(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, orbital_core::public_entity_id(ran.entity_id), response, client_id));
+    live_send(tx, LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, orbital_core::public_entity_id(ran.entity_id), response, client_id));
+}
+
+/// Send `item` to the live broadcast and wake the streams waiting on it (their sources answer `Waiting`).
+fn live_send(tx: &broadcast::Sender<LiveBroadcastItem>, item: LiveBroadcastItem) {
+    let _ = tx.send(item);
+    orbital_core::runtime::os_host::stream_pump::wake_streams();
 }
 
 fn broadcast_persisted(
@@ -993,7 +999,7 @@ fn broadcast_persisted(
     client_id: Option<&str>,
 ) {
     for item in LiveBroadcastItem::persisted(response, client_id) {
-        let _ = tx.send(item);
+        live_send(tx, item);
     }
 }
 
@@ -1014,7 +1020,7 @@ fn host_of(
             return;
         };
         let origin = origins.read().get(&std::thread::current().id()).cloned();
-        let _ = live.send(LiveBroadcastItem::call_message(
+        live_send(&live, LiveBroadcastItem::call_message(
             event,
             payload,
             site.trait_name.clone(),
@@ -1515,7 +1521,7 @@ impl Host {
     /// no-op when nobody is subscribed (`send` errors only on zero receivers, which
     /// this ignores — mirrors the TS sink's fire-and-forget `liveBroadcastSink?.(...)`).
     pub fn broadcast_live(&self, item: LiveBroadcastItem) {
-        let _ = self.live_tx.send(item);
+        live_send(&self.live_tx, item);
     }
 
     /// `reference` resolved against the store as it is now, for the identity bound to the session this thread is
@@ -1585,7 +1591,7 @@ impl Host {
     ) {
         broadcast_persisted(&self.live_tx, response, client_id);
         for item in LiveBroadcastItem::program_wide(self.kernel.program_wide_emits(response), client_id) {
-            let _ = self.live_tx.send(item);
+            live_send(&self.live_tx, item);
         }
     }
 
@@ -1610,7 +1616,8 @@ impl Host {
     /// [`Self::tick_pass`], with what each tick that ran moved.
     fn tick_pass_moving(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
         self.kernel.free_quiet_sessions();
-        let due = self.ticks.lock().due(now_ms, || calendar);
+        let mut due = self.ticks.lock().due(now_ms, || calendar);
+        due.extend(self.kernel.due_deadline_ticks());
         if let Some(lolo) = self.lolo_ticks.lock().as_mut() {
             for (trait_name, tick) in due {
                 if self.kernel.tick_runs(&trait_name, &tick) && lolo.held.insert((trait_name.clone(), tick.clone())) {
@@ -2587,7 +2594,7 @@ mod tests {
         loop {
             match source() {
                 orbital_core::runtime::os_host::completion::StreamPoll::Item(item) => return Some(serde_json::to_value(item).unwrap()),
-                orbital_core::runtime::os_host::completion::StreamPoll::Idle if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+                orbital_core::runtime::os_host::completion::StreamPoll::Idle | orbital_core::runtime::os_host::completion::StreamPoll::Waiting if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
                 _ => return None,
             }
         }
