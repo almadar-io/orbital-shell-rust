@@ -77,8 +77,8 @@ fn slot_frame(slot: &str) -> Option<&'static str> {
     }
 }
 
-/// The pattern a slot paint is drawn as: a self-overlaying modal or confirm dialog brings its own chrome, any other
-/// modal content sits in a contained modal, any other drawer content in a contained drawer.
+/// The pattern a slot paint is drawn as: a self-overlaying pattern (modal, confirm dialog, drawer) brings its own
+/// chrome, any other modal content sits in a contained modal, any other drawer content in a contained drawer.
 fn slot_spec(slot: &str, content: &Value) -> Value {
     let kind = content.get("type").and_then(Value::as_str).unwrap_or_default();
     let wrapped = |name: &str, fields: Vec<(&str, Value)>| {
@@ -88,7 +88,7 @@ fn slot_spec(slot: &str, content: &Value) -> Value {
     };
     let field = |name: &str| content.get(name).cloned().unwrap_or(Value::Null);
     match slot {
-        "modal" if matches!(kind, "modal" | "confirm-dialog") => {
+        "modal" | "drawer" if orbital_core::slots::SELF_OVERLAY_PATTERN_TYPES.contains(&kind) => {
             let mut spec = content.clone();
             if let Value::Object(fields) = &mut spec {
                 fields.insert("contained".into(), Value::Bool(true));
@@ -228,6 +228,20 @@ mod tests {
         assert_eq!(child_painter(None, &roots, 1), Some("Two"), "the second root's controls dispatch under the second root");
         assert_eq!(child_painter(Some("Toolbar"), &roots, 1), Some("Toolbar"), "an embed keeps its own painter");
         assert_eq!(child_painter(None, &guest_roots(&props()), 0), None, "control: without `roots` the child falls to `source`");
+    }
+
+    #[test]
+    fn a_drawer_pattern_in_the_drawer_slot_paints_once() {
+        let drawer: Value = serde_json::from_value(serde_json::json!({ "type": "drawer", "title": "Ask", "children": [{ "type": "typography", "content": "body" }] })).unwrap();
+        let spec = slot_spec("drawer", &drawer);
+        assert_eq!(spec.get("type").and_then(Value::as_str), Some("drawer"));
+        assert_eq!(spec.get("contained"), Some(&Value::Bool(true)));
+        let kids = spec.get("children").and_then(Value::as_array).unwrap();
+        assert_eq!(kids[0].get("type").and_then(Value::as_str), Some("typography"), "the pattern's own children, not a second drawer");
+        let plain: Value = serde_json::from_value(serde_json::json!({ "type": "stack", "title": "Details", "children": [] })).unwrap();
+        let shell = slot_spec("drawer", &plain);
+        let wrapped = shell.get("children").and_then(Value::as_array).unwrap();
+        assert_eq!(wrapped[0].get("type").and_then(Value::as_str), Some("stack"), "control: plain content gets one drawer shell");
     }
 
     #[test]
