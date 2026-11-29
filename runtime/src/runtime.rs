@@ -581,7 +581,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             .map_err(|e| failure((e.to_string(), "EVENT_PROCESSING_ERROR", 500)))
     }
 
-    fn begin_plain(&self, targets: &[String], event: &str, payload: Value) -> Result<Value, String> {
+    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>) -> Result<Value, String> {
         let host = &self.0;
         let traits: Vec<String> = targets
             .iter()
@@ -589,11 +589,12 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             .filter_map(|orbital| host.kernel.get_orbital(&orbital))
             .flat_map(|detail| detail.traits)
             .collect();
-        let states = host.held_states(&traits, orbital_core::RUNTIME_SINGLETON);
+        let entity_id = row.unwrap_or(orbital_core::RUNTIME_SINGLETON);
+        let states = host.held_states(&traits, entity_id);
         let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
         let run = serde_json::json!({
             "kind": "discover", "traits": targets, "event": event,
-            "payload": orbital_core::json_value::value_to_json(&payload), "entityId": orbital_core::RUNTIME_SINGLETON,
+            "payload": orbital_core::json_value::value_to_json(&payload), "entityId": entity_id,
         });
         host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Plain { targets: targets.to_vec(), event: event.to_string() }));
         serde_json::from_value(serde_json::json!({ "leg": leg, "run": run, "states": states })).map_err(|e| e.to_string())
@@ -710,9 +711,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         Ok(())
     }
 
-    fn dispatch(&self, trait_name: &str, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
+    fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
-        host.finish(host.kernel.start_dispatch(trait_name, None, event, payload, None, None))
+        host.finish(host.kernel.start_dispatch(trait_name, row, event, payload, None, None))
             .map_err(|e| e.to_string())
     }
 
@@ -2539,7 +2540,7 @@ mod tests {
         }))
         .unwrap();
         guest.register(schema).unwrap();
-        guest.dispatch("Spawn", "GO", Value::Null).unwrap();
+        guest.dispatch("Spawn", None, "GO", Value::Null).unwrap();
         let entity = serde_json::to_value(&guest.kernel().snapshot_trait("Spawn", None).entity).unwrap();
         let pid = entity["pid"].as_f64().unwrap_or_else(|| panic!("the guest spawned no child: {entity}")) as i32;
         (guest, pid)
@@ -4617,7 +4618,7 @@ mod tests {
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
         let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
         let outcomes = if lolo {
-            let begun = orbital_core::json_value::value_to_json(&guest.begin_plain(&["Back".to_string()], "STORE", Value::Null).unwrap());
+            let begun = orbital_core::json_value::value_to_json(&guest.begin_plain(&["Back".to_string()], "STORE", Value::Null, None).unwrap());
             assert_eq!(begun["run"]["kind"], "discover");
             assert_eq!(begun["states"]["Back"], "idle", "the leg names the held states: {begun}");
             let id = begun["leg"].as_str().unwrap().to_string();
@@ -4627,7 +4628,7 @@ mod tests {
             assert!(guest.finish_plain(&id).is_err(), "a finished plain leg is closed");
             outcomes
         } else {
-            guest.dispatch("Back", "STORE", Value::Null).unwrap()
+            guest.dispatch("Back", None, "STORE", Value::Null).unwrap()
         };
         let moved = outcomes.iter().map(|(t, r)| (t.clone(), r.previous_state.clone(), r.new_state.clone(), r.executed)).collect();
         (moved, serde_json::to_value(&host.kernel.snapshot_trait("Back", None).entity).unwrap())
@@ -4638,6 +4639,22 @@ mod tests {
         let native = plain_answers(false);
         assert_eq!(native.1["n"], serde_json::json!(1.0), "control: the native STORE ran");
         assert_eq!(plain_answers(true), native);
+    }
+
+    #[test]
+    fn a_hosted_guest_dispatch_that_names_a_row_steps_that_row_and_a_plain_leg_names_it_too() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
+        let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
+        guest.dispatch("Back", Some("row-7"), "STORE", Value::Null).unwrap();
+        let row = |id: Option<&str>| serde_json::to_value(&host.kernel.snapshot_trait("Back", id).entity).unwrap();
+        assert_eq!(row(Some("row-7"))["n"], serde_json::json!(1.0), "STORE ran on row-7");
+        assert_ne!(row(None)["n"], serde_json::json!(1.0), "control: the default row was not stepped");
+        let begun = orbital_core::json_value::value_to_json(&guest.begin_plain(&["Back".to_string()], "STORE", Value::Null, Some("row-7")).unwrap());
+        assert_eq!(begun["run"]["entityId"], "row-7", "{begun}");
+        let plain = orbital_core::json_value::value_to_json(&guest.begin_plain(&["Back".to_string()], "STORE", Value::Null, None).unwrap());
+        assert_eq!(plain["run"]["entityId"], orbital_core::RUNTIME_SINGLETON, "control: no row names the default row: {plain}");
     }
 
     fn keeper_program() -> serde_json::Value {
@@ -4675,7 +4692,7 @@ mod tests {
             guest.in_leg(&id, Box::new(|| guest.step("Keeper", row.as_deref(), "READ", Value::Null, None, Some(&id)).map(|_| Value::Null))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
-            guest.dispatch("Keeper", "INIT", Value::Null).unwrap();
+            guest.dispatch("Keeper", None, "INIT", Value::Null).unwrap();
             host.request_answer(&payload, &options).unwrap()
         };
         let answer = orbital_core::json_value::value_to_json(&answer);
@@ -4919,7 +4936,7 @@ mod tests {
                 .unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
-            guest.dispatch("Keeper", "INIT", Value::Null).unwrap();
+            guest.dispatch("Keeper", None, "INIT", Value::Null).unwrap();
             host.request_answer(&payload, &options).unwrap()
         };
         let answer = orbital_core::json_value::value_to_json(&answer);
@@ -6694,6 +6711,46 @@ mod tests {
             ],
             "pages": [{ "name": "ShellPage", "path": "/", "traits": [{ "ref": "Shell" }] }]
         }] })
+    }
+
+    /// A guest whose `[client]` Clock ticks `WORK { key: "a" }` to `Line`, a keyed trait on the guest's boot page (a row a
+    /// scheduler owns, EXEC-CONC-10); each step of the row emits `DONE` back, which the page trait `Shell` paints.
+    fn clock_feeding_a_row_guest_program() -> serde_json::Value {
+        serde_json::json!({ "name": "ClockRow", "typeContractVersion": 1, "orbitals": [{
+            "name": "ShellOrbital",
+            "entity": { "name": "Count", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
+            "traits": [
+                { "name": "Shell", "linkedEntity": "Count", "dispatch": "client",
+                  "listens": [{ "event": "DONE", "triggers": "SHOW", "source": { "kind": "orbital", "orbital": "LineOrbital", "trait": "Line" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }, { "key": "SHOW", "name": "Show", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "stack", "children": ["@trait.Clock"] }]] },
+                        { "from": "idle", "to": "idle", "event": "SHOW", "effects": [["render-ui", "main", { "type": "typography", "content": ["str/concat", "row ", "@payload.n"] }]] }] } },
+                { "name": "Clock", "linkedEntity": "Count", "dispatch": "client",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "clock" }]] }] },
+                  "ticks": [{ "name": "beat", "interval": 20, "effects": [["emit", "WORK", { "key": "a" }]] }] }
+            ],
+            "pages": [{ "name": "ShellPage", "path": "/", "traits": [{ "ref": "Shell" }] }]
+        }, {
+            "name": "LineOrbital",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
+            "traits": [{ "name": "Line", "linkedEntity": "Job",
+                "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "ShellOrbital", "trait": "Clock" } }],
+                "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "WORK", "name": "Work", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "transitions": [{ "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.n", ["+", "@entity.n", 1]], ["emit", "DONE", { "n": "@entity.n" }]] }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }]
+        }] })
+    }
+
+    #[test]
+    fn a_hosted_guests_client_tick_steps_a_row_its_scheduler_owns_and_paints_what_the_row_answers() {
+        let items = guest_tick_items(clock_feeding_a_row_guest_program(), std::time::Duration::from_millis(400));
+        assert!(items.iter().any(|i| i.contains("row 2")), "the [client] tick's delivery to the keyed row steps it on its owner (EXEC-CONC-10) and the row's DONE comes back to the page trait in the same pass: {items:?}");
+        let counts: Vec<i64> = items.iter().flat_map(|i| i.match_indices("row ").map(move |(at, _)| i[at + 4..].chars().take_while(char::is_ascii_digit).collect::<String>())).filter_map(|n| n.parse().ok()).collect();
+        assert!(counts.windows(2).all(|w| w[0] < w[1]), "edge: each pass steps the one row once, in order, so the painted counts only rise: {counts:?}");
     }
 
     #[test]
