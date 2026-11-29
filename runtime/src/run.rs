@@ -33,7 +33,7 @@ pub fn hold(host: &Host, stop: &std::sync::mpsc::Receiver<()>) -> RunEnd {
     const CHECK: std::time::Duration = std::time::Duration::from_millis(50);
     loop {
         host.tick_pass(host.monotonic_ms(), orbital_core::Calendar::local_now());
-        if host.open_calls().is_empty() && host.kernel().pending_background_ticks().is_empty() {
+        if host.open_calls().is_empty() && host.kernel().pending_background_ticks().is_empty() && !host.kernel().owner_work_in_flight() {
             return RunEnd::Idle;
         }
         match stop.recv_timeout(CHECK) {

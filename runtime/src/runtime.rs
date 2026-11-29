@@ -2151,7 +2151,7 @@ impl Host {
                 &route,
                 &outcomes,
                 &receiver,
-                || !self.open_calls().is_empty() || self.ticks_wanted(),
+                || !self.open_calls().is_empty() || self.ticks_wanted() || self.kernel.owner_work_in_flight(),
                 &|| failures.lock().clone(),
                 timeout,
             );
