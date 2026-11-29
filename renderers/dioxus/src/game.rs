@@ -24,8 +24,8 @@ use anyrender_vello::{CustomPaintCtx, CustomPaintSource, DeviceHandle, TextureHa
 use dioxus::prelude::*;
 use dioxus_native::use_wgpu;
 use orbital_canvas::mappers::{learning, scene};
-use orbital_canvas::{SceneHost, SharedDeviceRenderer};
 use orbital_canvas::scene_doc::SceneDoc;
+use orbital_canvas::{SceneHost, SharedDeviceRenderer};
 use orbital_core::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,12 +64,19 @@ fn scene_node(
 /// [`scene_node`] as the host takes it. Every dispatch renders the page again: a scene the kernel handed over
 /// unchanged reuses its conversion, and with `split` a scene the 2D walk draws keeps its drawables apart, each converted
 /// once per kernel allocation (an unchanged drawable is the previous paint's allocation) and shared from then on.
-fn scene_doc(pattern: &str, props: &Value, canvas_theme: Option<&serde_json::Value>, split: bool) -> SceneDoc {
+fn scene_doc(
+    pattern: &str,
+    props: &Value,
+    canvas_theme: Option<&serde_json::Value>,
+    split: bool,
+) -> SceneDoc {
     let reused = CONVERTED.with(|c| {
         c.borrow()
             .get(pattern)
             .filter(|(from, theme, doc, _)| {
-                same_allocation(from, props) && theme.as_ref() == canvas_theme && doc.drawables.is_some() == split
+                same_allocation(from, props)
+                    && theme.as_ref() == canvas_theme
+                    && doc.drawables.is_some() == split
             })
             .map(|(_, _, doc, _)| doc.clone())
     });
@@ -81,15 +88,33 @@ fn scene_doc(pattern: &str, props: &Value, canvas_theme: Option<&serde_json::Val
         _ => None,
     };
     let mode = props.get("mode").and_then(Value::as_str);
-    let Some(listed) = listed.filter(|_| scene::pattern_walks_drawables(Some(pattern), mode)) else {
-        let node = Arc::new(scene::host_node(pattern, serde_json::to_value(props).unwrap_or_default(), canvas_theme));
+    let Some(listed) = listed.filter(|_| scene::pattern_walks_drawables(Some(pattern), mode))
+    else {
+        let node = Arc::new(scene::host_node(
+            pattern,
+            serde_json::to_value(props).unwrap_or_default(),
+            canvas_theme,
+        ));
         let doc = SceneDoc::whole(node);
-        CONVERTED.with(|c| c.borrow_mut().insert(pattern.to_string(), (props.clone(), canvas_theme.cloned(), doc.clone(), DrawableJson::new())));
+        CONVERTED.with(|c| {
+            c.borrow_mut().insert(
+                pattern.to_string(),
+                (
+                    props.clone(),
+                    canvas_theme.cloned(),
+                    doc.clone(),
+                    DrawableJson::new(),
+                ),
+            )
+        });
         return doc;
     };
     CONVERTED.with(|c| {
         let mut converted = c.borrow_mut();
-        let mut before = converted.get_mut(pattern).map(|(_, _, _, kept)| std::mem::take(kept)).unwrap_or_default();
+        let mut before = converted
+            .get_mut(pattern)
+            .map(|(_, _, _, kept)| std::mem::take(kept))
+            .unwrap_or_default();
         let mut now = DrawableJson::with_capacity(listed.len());
         let drawables = listed
             .iter()
@@ -100,7 +125,9 @@ fn scene_doc(pattern: &str, props: &Value, canvas_theme: Option<&serde_json::Val
                 };
                 let kept = at.and_then(|at| before.remove(&at));
                 let json = kept.unwrap_or_else(|| {
-                    Arc::new(orbital_canvas::exact_ints::exact_ints(serde_json::to_value(item).unwrap_or_default()))
+                    Arc::new(orbital_canvas::exact_ints::exact_ints(
+                        serde_json::to_value(item).unwrap_or_default(),
+                    ))
                 });
                 if let Some(at) = at {
                     now.insert(at, Arc::clone(&json));
@@ -113,7 +140,12 @@ fn scene_doc(pattern: &str, props: &Value, canvas_theme: Option<&serde_json::Val
                 fields
                     .iter()
                     .filter(|(key, _)| key.as_str() != "drawables")
-                    .map(|(key, field)| (key.to_string(), serde_json::to_value(field).unwrap_or_default()))
+                    .map(|(key, field)| {
+                        (
+                            key.to_string(),
+                            serde_json::to_value(field).unwrap_or_default(),
+                        )
+                    })
                     .collect(),
             ),
             _ => serde_json::Value::Object(Default::default()),
@@ -122,7 +154,10 @@ fn scene_doc(pattern: &str, props: &Value, canvas_theme: Option<&serde_json::Val
             frame: Arc::new(scene::host_node(pattern, frame, canvas_theme)),
             drawables: Some(Arc::new(drawables)),
         };
-        let previous = converted.insert(pattern.to_string(), (props.clone(), canvas_theme.cloned(), doc.clone(), now));
+        let previous = converted.insert(
+            pattern.to_string(),
+            (props.clone(), canvas_theme.cloned(), doc.clone(), now),
+        );
         drop(before);
         drop(previous);
         doc
@@ -146,13 +181,20 @@ fn canvas_size(node: &serde_json::Value) -> Option<(usize, usize)> {
 fn fills_container(node: &serde_json::Value) -> bool {
     let fields = node.get("props").unwrap_or(node);
     fields.get("painter").and_then(serde_json::Value::as_str) == Some("orbital")
-        && fields.get("fillContainer").and_then(serde_json::Value::as_bool) == Some(true)
+        && fields
+            .get("fillContainer")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
 }
 
 /// The least height in px of a canvas that fills its parent (`minHeight`; 0 when none is declared).
 fn min_height(node: &serde_json::Value) -> f64 {
     let fields = node.get("props").unwrap_or(node);
-    fields.get("minHeight").and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && *h > 0.0).unwrap_or(0.0)
+    fields
+        .get("minHeight")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// Whether the scene is an orbital-painter canvas that takes its parent's width and its own
@@ -160,7 +202,10 @@ fn min_height(node: &serde_json::Value) -> f64 {
 fn fills_width(node: &serde_json::Value) -> bool {
     let fields = node.get("props").unwrap_or(node);
     fields.get("painter").and_then(serde_json::Value::as_str) == Some("orbital")
-        && fields.get("fillContainer").and_then(serde_json::Value::as_str) == Some("width")
+        && fields
+            .get("fillContainer")
+            .and_then(serde_json::Value::as_str)
+            == Some("width")
 }
 
 /// Paints one scene into the Blitz scene via the shared wgpu device. The scene host is shared
@@ -241,7 +286,11 @@ fn drawn_ready(marked: bool, assets_pending: usize, unsent: bool) -> bool {
 
 /// The program's `ready` on a scene node: its scene is laid out.
 fn marked_ready(node: &serde_json::Value) -> bool {
-    node.get("props").unwrap_or(node).get("ready").and_then(serde_json::Value::as_bool) == Some(true)
+    node.get("props")
+        .unwrap_or(node)
+        .get("ready")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 struct GamePaintSource {
@@ -375,7 +424,8 @@ impl CustomPaintSource for GamePaintSource {
             // comparing the whole scene every frame cost 3.5 ms of a phone frame.
             let fresh = {
                 let cell = self.node.lock().expect("scene node poisoned");
-                (self.mapped != Some(cell.version) || fonts_landed).then(|| (cell.version, cell.node.clone()))
+                (self.mapped != Some(cell.version) || fonts_landed)
+                    .then(|| (cell.version, cell.node.clone()))
             };
             if let Some((version, node)) = fresh {
                 self.mapped = Some(version);
@@ -395,7 +445,14 @@ impl CustomPaintSource for GamePaintSource {
         let ok = renderer.render_packet_to_texture(&packet, texture);
         if ok {
             let marked = marked_ready(&self.node.lock().expect("scene node poisoned").node.frame);
-            set_scene_ready(self.scene_key, Some(drawn_ready(marked, orbital_canvas::asset::pending(), unsent)));
+            set_scene_ready(
+                self.scene_key,
+                Some(drawn_ready(
+                    marked,
+                    orbital_canvas::asset::pending(),
+                    unsent,
+                )),
+            );
         }
         self.renders += 1;
         if stale || self.renders <= 3 || self.renders % 600 == 0 {
@@ -501,7 +558,12 @@ fn scene_presentation(props: &Value) -> (String, SceneA11y) {
 
 #[allow(non_snake_case)] // dioxus component convention (PascalCase)
 fn SceneCanvas(props: SceneCanvasProps) -> Element {
-    let node_cell = use_hook(|| Arc::new(Mutex::new(SceneNode { version: 0, node: props.node.clone() })));
+    let node_cell = use_hook(|| {
+        Arc::new(Mutex::new(SceneNode {
+            version: 0,
+            node: props.node.clone(),
+        }))
+    });
     let host = use_hook(|| Arc::new(Mutex::new(SceneHost::new())));
     let held = use_hook(|| Arc::new(AtomicUsize::new(0)));
     // A vdom render hands over a changed node under a new version; the paint source re-maps on a new version only.
@@ -548,9 +610,15 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
     // As the web's OrbitalSceneCanvas: a filling canvas sits in a box that takes the slot's height (a canvas element
     // itself would fall back to its intrinsic ratio), drawn over the whole box; every touch on it is the scene's.
     let style = if props.fill_parent {
-        format!("display:block;position:absolute;inset:0;width:100%;height:100%;touch-action:none;{}", props.inline_style)
+        format!(
+            "display:block;position:absolute;inset:0;width:100%;height:100%;touch-action:none;{}",
+            props.inline_style
+        )
     } else if props.fill_width {
-        format!("display:block;width:100%;height:{h}px;touch-action:none;{}", props.inline_style)
+        format!(
+            "display:block;width:100%;height:{h}px;touch-action:none;{}",
+            props.inline_style
+        )
     } else {
         format!("touch-action:none;{}", props.inline_style)
     };
@@ -566,7 +634,10 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
                 }
                 loop {
                     crate::timer::Delay::new(std::time::Duration::from_millis(16)).await;
-                    let emits = host.lock().expect("scene host poisoned").take_scene_events();
+                    let emits = host
+                        .lock()
+                        .expect("scene host poisoned")
+                        .take_scene_events();
                     deliver(sink, emits);
                 }
             }
@@ -665,9 +736,13 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
                         unreachable!("blitz delivers wheel deltas in pixels or lines")
                     }
                 };
+                let zoom = {
+                    let mods = evt.modifiers();
+                    mods.ctrl() || mods.meta()
+                };
                 let owned = {
                     let mut host = host.lock().expect("scene host poisoned");
-                    host.wheel(at.x as f32, at.y as f32, dx as f32, dy as f32)
+                    host.wheel(at.x as f32, at.y as f32, dx as f32, dy as f32, zoom)
                         .then(|| host.take_scene_events())
                 };
                 if let Some(emits) = owned {
@@ -742,7 +817,15 @@ fn touch(
     };
     let (id, at) = native.changed_in_element();
     held.store(native.touches_in_element().len(), Ordering::Relaxed);
-    let emits = touch_points(host, kind, &[TouchPoint { id: pointer_id(id), x: at.x as f32, y: at.y as f32 }]);
+    let emits = touch_points(
+        host,
+        kind,
+        &[TouchPoint {
+            id: pointer_id(id),
+            x: at.x as f32,
+            y: at.y as f32,
+        }],
+    );
     deliver(sink, emits);
 }
 
@@ -760,7 +843,11 @@ pub(crate) struct TouchPoint {
 }
 
 /// Every finger of one touch event into the scene host as its own pointer; the events they queued, in order.
-pub(crate) fn touch_points(host: &Mutex<SceneHost>, kind: &str, points: &[TouchPoint]) -> Vec<scene::Emit> {
+pub(crate) fn touch_points(
+    host: &Mutex<SceneHost>,
+    kind: &str,
+    points: &[TouchPoint],
+) -> Vec<scene::Emit> {
     let mut host = host.lock().expect("scene host poisoned");
     for point in points {
         host.input_pointer(kind, point.x, point.y, 0, None, point.id);
@@ -1012,7 +1099,10 @@ mod tests {
 
     #[test]
     fn a_canvas_box_with_no_area_is_not_drawn_and_a_laid_out_box_is() {
-        assert!(!box_has_area(1035, 0), "a box laid out to no height yet (the first frame on a phone) is not drawn");
+        assert!(
+            !box_has_area(1035, 0),
+            "a box laid out to no height yet (the first frame on a phone) is not drawn"
+        );
         assert!(!box_has_area(0, 2164));
         assert!(box_has_area(1001, 2164), "control: a laid-out box is drawn");
         assert!(box_has_area(1, 1), "edge: one pixel is an area");
@@ -1020,55 +1110,114 @@ mod tests {
 
     #[test]
     fn the_same_kernel_value_is_converted_to_a_scene_node_once() {
-        let props: Value = serde_json::from_value(json!({ "width": 640, "height": 360, "drawables": [] })).unwrap();
+        let props: Value =
+            serde_json::from_value(json!({ "width": 640, "height": 360, "drawables": [] }))
+                .unwrap();
         let first = scene_node("canvas", &props, None);
         let again = scene_node("canvas", &props.clone(), None);
-        assert!(Arc::ptr_eq(&first, &again), "an unchanged scene (the same allocation) is not converted again");
-        let changed: Value = serde_json::from_value(json!({ "width": 641, "height": 360, "drawables": [] })).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "an unchanged scene (the same allocation) is not converted again"
+        );
+        let changed: Value =
+            serde_json::from_value(json!({ "width": 641, "height": 360, "drawables": [] }))
+                .unwrap();
         let next = scene_node("canvas", &changed, None);
-        assert!(!Arc::ptr_eq(&first, &next), "control: a new scene is converted");
+        assert!(
+            !Arc::ptr_eq(&first, &next),
+            "control: a new scene is converted"
+        );
         assert_eq!(next["width"], json!(641));
         let theme = json!({ "palette": { "ink": "#000" } });
-        assert!(!Arc::ptr_eq(&next, &scene_node("canvas", &changed, Some(&theme))), "control: a new theme is converted");
+        assert!(
+            !Arc::ptr_eq(&next, &scene_node("canvas", &changed, Some(&theme))),
+            "control: a new theme is converted"
+        );
     }
 
     #[test]
     fn a_split_scene_is_the_whole_conversion_and_shares_every_drawable_the_kernel_kept() {
         let first: Value = serde_json::from_value(json!({ "mode": "2d", "width": 2.0,
-            "drawables": [{ "id": "a", "x": 1.0 }, { "id": "b", "x": 2 }] })).unwrap();
+            "drawables": [{ "id": "a", "x": 1.0 }, { "id": "b", "x": 2 }] }))
+        .unwrap();
         let shown = scene_doc("split-reuse", &first, None, true);
         let whole = scene::host_node("split-reuse", serde_json::to_value(&first).unwrap(), None);
-        assert_eq!(shown.node(), whole, "the split scene is exactly the whole conversion, ints and type included");
+        assert_eq!(
+            shown.node(),
+            whole,
+            "the split scene is exactly the whole conversion, ints and type included"
+        );
         let changed: Value = serde_json::from_value(json!({ "mode": "2d", "width": 2.0,
-            "drawables": [{ "id": "a", "x": 1.0 }, { "id": "b", "x": 3 }] })).unwrap();
-        let next = scene_doc("split-reuse", &changed.clone().shared_with(&first), None, true);
-        let (before, after) = (shown.drawables.as_ref().unwrap(), next.drawables.as_ref().unwrap());
-        assert!(Arc::ptr_eq(&before[0], &after[0]), "the drawable the kernel kept is the previous conversion");
-        assert!(!Arc::ptr_eq(&before[1], &after[1]), "control: the changed drawable is converted anew");
+            "drawables": [{ "id": "a", "x": 1.0 }, { "id": "b", "x": 3 }] }))
+        .unwrap();
+        let next = scene_doc(
+            "split-reuse",
+            &changed.clone().shared_with(&first),
+            None,
+            true,
+        );
+        let (before, after) = (
+            shown.drawables.as_ref().unwrap(),
+            next.drawables.as_ref().unwrap(),
+        );
+        assert!(
+            Arc::ptr_eq(&before[0], &after[0]),
+            "the drawable the kernel kept is the previous conversion"
+        );
+        assert!(
+            !Arc::ptr_eq(&before[1], &after[1]),
+            "control: the changed drawable is converted anew"
+        );
         assert_eq!(after[1]["x"], json!(3));
         let unshared = scene_doc("split-reuse", &changed, None, true);
-        assert!(!Arc::ptr_eq(&after[0], &unshared.drawables.as_ref().unwrap()[0]), "control: an equal but new allocation is converted");
+        assert!(
+            !Arc::ptr_eq(&after[0], &unshared.drawables.as_ref().unwrap()[0]),
+            "control: an equal but new allocation is converted"
+        );
     }
 
     #[test]
     fn a_scene_the_two_d_walk_does_not_draw_is_kept_whole() {
-        let props: Value = serde_json::from_value(json!({ "mode": "3d", "drawables": [{ "id": "a" }] })).unwrap();
-        assert!(scene_doc("canvas", &props, None, true).drawables.is_none(), "a 3D canvas keeps its drawables inside");
-        let flat: Value = serde_json::from_value(json!({ "mode": "2d", "drawables": [{ "id": "a" }] })).unwrap();
-        assert!(scene_doc("canvas", &flat, None, true).drawables.is_some(), "control: a 2D canvas splits");
+        let props: Value =
+            serde_json::from_value(json!({ "mode": "3d", "drawables": [{ "id": "a" }] })).unwrap();
+        assert!(
+            scene_doc("canvas", &props, None, true).drawables.is_none(),
+            "a 3D canvas keeps its drawables inside"
+        );
+        let flat: Value =
+            serde_json::from_value(json!({ "mode": "2d", "drawables": [{ "id": "a" }] })).unwrap();
+        assert!(
+            scene_doc("canvas", &flat, None, true).drawables.is_some(),
+            "control: a 2D canvas splits"
+        );
     }
 
     #[test]
     fn a_ready_frame_counts_only_once_its_assets_have_landed() {
-        assert!(!drawn_ready(true, 2, false), "a ready frame drawn while fonts download is not the laid-out scene");
-        assert!(drawn_ready(true, 0, false), "control: a ready frame with everything landed is");
-        assert!(!drawn_ready(false, 0, false), "control: a frame the program did not mark ready is not");
+        assert!(
+            !drawn_ready(true, 2, false),
+            "a ready frame drawn while fonts download is not the laid-out scene"
+        );
+        assert!(
+            drawn_ready(true, 0, false),
+            "control: a ready frame with everything landed is"
+        );
+        assert!(
+            !drawn_ready(false, 0, false),
+            "control: a frame the program did not mark ready is not"
+        );
     }
 
     #[test]
     fn a_ready_frame_that_queued_sizes_the_program_has_not_seen_is_not_ready() {
-        assert!(!drawn_ready(true, 0, true), "the frame measured new sizes: the program lays out again before the page is final");
-        assert!(drawn_ready(true, 0, false), "control: nothing left to tell the program");
+        assert!(
+            !drawn_ready(true, 0, true),
+            "the frame measured new sizes: the program lays out again before the page is final"
+        );
+        assert!(
+            drawn_ready(true, 0, false),
+            "control: nothing left to tell the program"
+        );
     }
 
     fn touch_scene() -> Mutex<SceneHost> {
@@ -1083,22 +1232,62 @@ mod tests {
         Mutex::new(host)
     }
 
-    fn touch_events(host: &Mutex<SceneHost>, kind: &str, points: &[TouchPoint]) -> Vec<scene::Emit> {
+    fn touch_events(
+        host: &Mutex<SceneHost>,
+        kind: &str,
+        points: &[TouchPoint],
+    ) -> Vec<scene::Emit> {
         touch_points(host, kind, points)
     }
 
     #[test]
     fn two_touch_points_reach_the_scene_host_as_two_pointers() {
         let host = touch_scene();
-        touch_events(&host, "touch-down", &[TouchPoint { id: 1, x: 10.0, y: 10.0 }]);
-        touch_events(&host, "touch-down", &[TouchPoint { id: 2, x: 60.0, y: 50.0 }]);
+        touch_events(
+            &host,
+            "touch-down",
+            &[TouchPoint {
+                id: 1,
+                x: 10.0,
+                y: 10.0,
+            }],
+        );
+        touch_events(
+            &host,
+            "touch-down",
+            &[TouchPoint {
+                id: 2,
+                x: 60.0,
+                y: 50.0,
+            }],
+        );
         let moved = touch_events(
             &host,
             "touch-move",
-            &[TouchPoint { id: 1, x: 10.0, y: 10.0 }, TouchPoint { id: 2, x: 70.0, y: 50.0 }],
+            &[
+                TouchPoint {
+                    id: 1,
+                    x: 10.0,
+                    y: 10.0,
+                },
+                TouchPoint {
+                    id: 2,
+                    x: 70.0,
+                    y: 50.0,
+                },
+            ],
         );
-        let carried = moved.iter().filter_map(|e| e.payload.get("touches")).last().expect("touches payload");
-        let ids: Vec<_> = carried.as_array().unwrap().iter().map(|t| t["pointerId"].clone()).collect();
+        let carried = moved
+            .iter()
+            .filter_map(|e| e.payload.get("touches"))
+            .last()
+            .expect("touches payload");
+        let ids: Vec<_> = carried
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["pointerId"].clone())
+            .collect();
         assert_eq!(ids, [json!(1), json!(2)], "{carried}");
     }
 
@@ -1111,10 +1300,29 @@ mod tests {
     #[test]
     fn control_one_touch_point_is_one_pointer_with_no_touches_payload() {
         let host = touch_scene();
-        let down = touch_events(&host, "touch-down", &[TouchPoint { id: 1, x: 10.0, y: 10.0 }]);
-        let moved = touch_events(&host, "touch-move", &[TouchPoint { id: 1, x: 20.0, y: 10.0 }]);
+        let down = touch_events(
+            &host,
+            "touch-down",
+            &[TouchPoint {
+                id: 1,
+                x: 10.0,
+                y: 10.0,
+            }],
+        );
+        let moved = touch_events(
+            &host,
+            "touch-move",
+            &[TouchPoint {
+                id: 1,
+                x: 20.0,
+                y: 10.0,
+            }],
+        );
         assert!(!down.is_empty() && !moved.is_empty());
-        assert!(down.iter().chain(&moved).all(|e| e.payload.get("touches").is_none()));
+        assert!(down
+            .iter()
+            .chain(&moved)
+            .all(|e| e.payload.get("touches").is_none()));
     }
 
     #[test]
@@ -1157,10 +1365,14 @@ mod tests {
         )
         .unwrap();
         assert!(!fills_width(&scene_node("canvas", &fill, None)));
-        let other: Value =
-            serde_json::from_value(json!({ "fillContainer": "width", "width": 640, "height": 360 }))
-                .unwrap();
-        assert!(!fills_width(&scene_node("canvas", &other, None)), "only the orbital painter");
+        let other: Value = serde_json::from_value(
+            json!({ "fillContainer": "width", "width": 640, "height": 360 }),
+        )
+        .unwrap();
+        assert!(
+            !fills_width(&scene_node("canvas", &other, None)),
+            "only the orbital painter"
+        );
     }
 
     #[test]
@@ -1174,13 +1386,20 @@ mod tests {
             json!({ "painter": "orbital", "fillContainer": true, "width": 640, "height": 360 }),
         )
         .unwrap();
-        assert_eq!(min_height(&scene_node("canvas", &plain, None)), 0.0, "control: none declared");
+        assert_eq!(
+            min_height(&scene_node("canvas", &plain, None)),
+            0.0,
+            "control: none declared"
+        );
     }
 
     #[test]
     fn a_three_d_scene_takes_its_authored_room_now_the_painter_draws_it() {
         let props: Value = serde_json::from_value(json!({ "mode": "3d" })).unwrap();
-        assert_eq!(canvas_size(&scene_node("canvas", &props, None)), Some((800, 600)));
+        assert_eq!(
+            canvas_size(&scene_node("canvas", &props, None)),
+            Some((800, 600))
+        );
     }
 
     #[test]
@@ -1226,30 +1445,74 @@ mod tests {
     /// The page compositor without indirect dispatch (the iOS simulator's Metal) draws what it draws with it.
     fn vello_pixels(indirect_dispatch: bool) -> Vec<u8> {
         use vello::{kurbo, peniko, wgpu as vw};
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         let instance = vw::Instance::default();
-        let adapter = runtime.block_on(instance.request_adapter(&vw::RequestAdapterOptions::default())).expect("a GPU adapter");
-        assert!(vello::indirect_dispatch_supported(&adapter), "control: this Mac's GPU dispatches indirectly");
-        let (device, queue) = runtime.block_on(adapter.request_device(&vw::DeviceDescriptor::default())).unwrap();
-        let options = vello::RendererOptions { indirect_dispatch, antialiasing_support: vello::AaSupport::area_only(), ..Default::default() };
+        let adapter = runtime
+            .block_on(instance.request_adapter(&vw::RequestAdapterOptions::default()))
+            .expect("a GPU adapter");
+        assert!(
+            vello::indirect_dispatch_supported(&adapter),
+            "control: this Mac's GPU dispatches indirectly"
+        );
+        let (device, queue) = runtime
+            .block_on(adapter.request_device(&vw::DeviceDescriptor::default()))
+            .unwrap();
+        let options = vello::RendererOptions {
+            indirect_dispatch,
+            antialiasing_support: vello::AaSupport::area_only(),
+            ..Default::default()
+        };
         let mut renderer = vello::Renderer::new(&device, options).unwrap();
         let mut scene = vello::Scene::new();
         let red = peniko::Color::from_rgba8(200, 40, 40, 255);
-        scene.fill(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, red, None, &kurbo::Circle::new((32.0, 32.0), 20.0));
+        scene.fill(
+            peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            red,
+            None,
+            &kurbo::Circle::new((32.0, 32.0), 20.0),
+        );
         let blue = peniko::Color::from_rgba8(30, 60, 220, 255);
-        scene.fill(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, blue, None, &kurbo::Rect::new(4.0, 44.0, 60.0, 60.0));
+        scene.fill(
+            peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            blue,
+            None,
+            &kurbo::Rect::new(4.0, 44.0, 60.0, 60.0),
+        );
         for layer in 0..6u32 {
-            let clip = kurbo::RoundedRect::new(70.0 + f64::from(layer) * 30.0, 4.0, 250.0, 250.0, 9.0);
+            let clip =
+                kurbo::RoundedRect::new(70.0 + f64::from(layer) * 30.0, 4.0, 250.0, 250.0, 9.0);
             scene.push_layer(peniko::Mix::Normal, 0.9, kurbo::Affine::IDENTITY, &clip);
             for i in 0..700u32 {
-                let (x, y) = (f64::from((i * 37 + layer * 11) % 190) + 64.0, f64::from((i * 53 + layer * 7) % 250));
-                let color = peniko::Color::from_rgba8((i * 7 % 255) as u8, (layer * 40 % 255) as u8, (i * 13 % 255) as u8, 200);
+                let (x, y) = (
+                    f64::from((i * 37 + layer * 11) % 190) + 64.0,
+                    f64::from((i * 53 + layer * 7) % 250),
+                );
+                let color = peniko::Color::from_rgba8(
+                    (i * 7 % 255) as u8,
+                    (layer * 40 % 255) as u8,
+                    (i * 13 % 255) as u8,
+                    200,
+                );
                 let stroke = kurbo::Stroke::new(1.0 + f64::from(i % 3));
-                scene.stroke(&stroke, kurbo::Affine::rotate(f64::from(i) * 0.01), color, None, &kurbo::Circle::new((x, y), 2.0 + f64::from(i % 9)));
+                scene.stroke(
+                    &stroke,
+                    kurbo::Affine::rotate(f64::from(i) * 0.01),
+                    color,
+                    None,
+                    &kurbo::Circle::new((x, y), 2.0 + f64::from(i % 9)),
+                );
             }
             scene.pop_layer();
         }
-        let extent = vw::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 };
+        let extent = vw::Extent3d {
+            width: 256,
+            height: 256,
+            depth_or_array_layers: 1,
+        };
         let texture = device.create_texture(&vw::TextureDescriptor {
             label: None,
             size: extent,
@@ -1261,8 +1524,15 @@ mod tests {
             view_formats: &[],
         });
         let view = texture.create_view(&vw::TextureViewDescriptor::default());
-        let params = vello::RenderParams { base_color: peniko::Color::WHITE, width: 256, height: 256, antialiasing_method: vello::AaConfig::Area };
-        renderer.render_to_texture(&device, &queue, &scene, &view, &params).unwrap();
+        let params = vello::RenderParams {
+            base_color: peniko::Color::WHITE,
+            width: 256,
+            height: 256,
+            antialiasing_method: vello::AaConfig::Area,
+        };
+        renderer
+            .render_to_texture(&device, &queue, &scene, &view, &params)
+            .unwrap();
         let readback = device.create_buffer(&vw::BufferDescriptor {
             label: None,
             size: 1024 * 256,
@@ -1272,11 +1542,20 @@ mod tests {
         let mut encoder = device.create_command_encoder(&vw::CommandEncoderDescriptor::default());
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
-            vw::TexelCopyBufferInfo { buffer: &readback, layout: vw::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1024), rows_per_image: None } },
+            vw::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: vw::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1024),
+                    rows_per_image: None,
+                },
+            },
             extent,
         );
         queue.submit(Some(encoder.finish()));
-        readback.slice(..).map_async(vw::MapMode::Read, |mapped| mapped.unwrap());
+        readback
+            .slice(..)
+            .map_async(vw::MapMode::Read, |mapped| mapped.unwrap());
         device.poll(vw::PollType::Wait).unwrap();
         let pixels = readback.slice(..).get_mapped_range().to_vec();
         pixels
@@ -1293,13 +1572,36 @@ mod tests {
     fn the_page_compositor_draws_the_same_pixels_without_indirect_dispatch() {
         let indirect = vello_pixels(true);
         let direct = vello_pixels(false);
-        let at = |pixels: &[u8], x: usize, y: usize| pixels[y * 1024 + x * 4..y * 1024 + x * 4 + 4].to_vec();
-        assert_eq!(at(&indirect, 32, 32), [200, 40, 40, 255], "control: the indirect path draws the circle");
-        assert_eq!(at(&indirect, 32, 52), [30, 60, 220, 255], "control: and the bar");
-        assert_eq!(at(&indirect, 1, 1), [255, 255, 255, 255], "control: over the base colour");
+        let at = |pixels: &[u8], x: usize, y: usize| {
+            pixels[y * 1024 + x * 4..y * 1024 + x * 4 + 4].to_vec()
+        };
+        assert_eq!(
+            at(&indirect, 32, 32),
+            [200, 40, 40, 255],
+            "control: the indirect path draws the circle"
+        );
+        assert_eq!(
+            at(&indirect, 32, 52),
+            [30, 60, 220, 255],
+            "control: and the bar"
+        );
+        assert_eq!(
+            at(&indirect, 1, 1),
+            [255, 255, 255, 255],
+            "control: over the base colour"
+        );
         // Overlapping translucent strokes blend in GPU order, so two runs of the same path differ by a level or two.
-        let off = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 4)).count();
-        assert_eq!(off(&vello_pixels(true), &indirect), 0, "control: the indirect path draws the same picture twice");
+        let off = |a: &[u8], b: &[u8]| {
+            a.chunks(4)
+                .zip(b.chunks(4))
+                .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 4))
+                .count()
+        };
+        assert_eq!(
+            off(&vello_pixels(true), &indirect),
+            0,
+            "control: the indirect path draws the same picture twice"
+        );
         assert_eq!(off(&direct, &indirect), 0, "the direct-dispatch path draws the picture the indirect path draws, thousands of clipped paths included");
     }
 }
