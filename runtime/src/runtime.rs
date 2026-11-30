@@ -925,6 +925,37 @@ impl Drop for OriginGuard {
     }
 }
 
+/// Run this thread's dispatches as `lineage`'s work in `slot` until the guard drops; `None` keeps the outer one.
+fn mount_entered(
+    slot: &Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>>>,
+    lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+) -> MountGuard {
+    let thread = std::thread::current().id();
+    let outer = slot.read().get(&thread).cloned();
+    if let Some(lineage) = lineage {
+        slot.write().insert(thread, lineage);
+    }
+    MountGuard { slot: Arc::clone(slot), thread, outer }
+}
+
+/// Serve `client_id`'s tab from this thread in `slot` until the guard drops.
+fn origin_entered(slot: &Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, String>>>, client_id: Option<&str>) -> OriginGuard {
+    let thread = std::thread::current().id();
+    let outer = slot.read().get(&thread).cloned();
+    if let Some(client_id) = client_id {
+        slot.write().insert(thread, client_id.to_string());
+    }
+    OriginGuard { slot: Arc::clone(slot), thread, outer }
+}
+
+/// A dispatch's failure as this host reports it.
+fn dispatch_host_error(error: DispatchError) -> HostError {
+    match error {
+        DispatchError::Kernel(e) => host_error(e),
+        DispatchError::Resume(e) => HostError::Internal(e.to_string()),
+    }
+}
+
 /// A dispatch's stream items in execution order: each outcome's effect results in declaration order, a client effect or
 /// an emitted event each, then the whole response (`complete`), as orbital-server's `?stream` route replays them.
 fn stream_items(outcomes: &[(String, ProcessEventResult)], response: &orbital_core::EventResponse) -> Vec<orbital_core::StreamItem> {
@@ -1793,6 +1824,7 @@ impl Host {
             _ => None,
         };
         let _session = session.as_deref().map(|session| self.kernel.enter_session(session));
+        let payload = self.kernel.request_payload(&request, payload);
         if let Some(since) = request.frames_since {
             let answer = match self.kernel.frames_since(since) {
                 Some(frames) => EventResponse { success: true, frames: Some(frames), ..Default::default() },
@@ -1999,28 +2031,12 @@ impl Host {
 
     /// Run this thread's dispatches as `lineage`'s work (EXEC-SEED-7) until the guard drops; `None` keeps the outer one.
     pub fn enter_mount(&self, lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> MountGuard {
-        let thread = std::thread::current().id();
-        let outer = self.mount_by_thread.read().get(&thread).cloned();
-        if let Some(lineage) = lineage {
-            self.mount_by_thread.write().insert(thread, lineage);
-        }
-        MountGuard { slot: Arc::clone(&self.mount_by_thread), thread, outer }
+        mount_entered(&self.mount_by_thread, lineage)
     }
 
     /// Serve `client_id`'s tab from this thread until the guard drops: the live messages of the calls it runs go to that tab.
     pub fn enter_origin(&self, client_id: Option<&str>) -> OriginGuard {
-        let thread = std::thread::current().id();
-        let outer = self.origin_by_thread.read().get(&thread).cloned();
-        if let Some(client_id) = client_id {
-            self.origin_by_thread
-                .write()
-                .insert(thread, client_id.to_string());
-        }
-        OriginGuard {
-            slot: Arc::clone(&self.origin_by_thread),
-            thread,
-            outer,
-        }
+        origin_entered(&self.origin_by_thread, client_id)
     }
 
     /// Record every dispatch's transitions, guards, effects and asks with their answers (`GET /api/trace`).
@@ -2085,10 +2101,30 @@ impl Host {
             answered
         };
         let result = start().and_then(|progress| drive_concurrent(&self.kernel, progress, &answer));
-        result.map_err(|e| match e {
-            DispatchError::Kernel(e) => host_error(e),
-            DispatchError::Resume(e) => HostError::Internal(e.to_string()),
-        })
+        result.map_err(dispatch_host_error)
+    }
+
+    /// [`Self::finish_in`] for a start that owns what it reads (P-058 P5-3): a viewer's dispatch begun off the scheduler
+    /// threads is a message to its session's owner, run by a scheduler thread in this thread's tab and route mount while
+    /// this thread waits; anywhere else it runs here.
+    fn finish_sent(
+        &self,
+        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
+        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+    ) -> Result<DispatchOutcomes, HostError> {
+        use orbital_core::runtime::kernel::viewer_dispatch::{ThreadEntry, ViewerDispatch};
+        let thread = std::thread::current().id();
+        let origin = self.origin_by_thread.read().get(&thread).cloned();
+        let mount = lineage.clone().or_else(|| self.mount_by_thread.read().get(&thread).cloned());
+        let entry: ThreadEntry = {
+            let (origins, mounts) = (Arc::clone(&self.origin_by_thread), Arc::clone(&self.mount_by_thread));
+            let (origin, mount) = (origin.clone(), mount.clone());
+            Arc::new(move || -> Box<dyn std::any::Any> { Box::new((origin_entered(&origins, origin.as_deref()), mount_entered(&mounts, mount.clone()))) })
+        };
+        match self.kernel.send_viewer_dispatch(ViewerDispatch::new(origin, mount, Some(entry), start)) {
+            Ok(reply) => reply.wait().map_err(dispatch_host_error),
+            Err(dispatch) => self.finish_in(dispatch.into_start(), lineage),
+        }
     }
 
     /// Tell the kernel what the adapter's push-down honours, for each inline entity the schema declares.
@@ -2241,14 +2277,12 @@ impl Host {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.finish(|| self.kernel.start_dispatch(
-            trait_name,
-            Some(entity_id),
-            event_name,
-            payload,
-            delivery,
-            log,
-        ))
+        let kernel = Arc::clone(&self.kernel);
+        let (trait_name, entity_id, event_name, delivery, log) = (trait_name.to_string(), entity_id.to_string(), event_name.to_string(), delivery.cloned(), log.cloned());
+        self.finish_sent(
+            Box::new(move || kernel.start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
+            None,
+        )
     }
 
     /// The traits of `candidates` whose held state handles `event` (`RuntimeKernel::discover_handlers`).
@@ -2299,14 +2333,12 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.finish(|| self.kernel.start_dispatch_each(
-            traits,
-            Some(entity_id),
-            event_name,
-            payload,
+        let kernel = Arc::clone(&self.kernel);
+        let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.to_string(), event_name.to_string());
+        self.finish_sent(
+            Box::new(move || kernel.start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
             None,
-            None,
-        ))
+        )
     }
 
     /// What mounts when this host starts on `side` (EXEC-ENDPOINT-3); the host dispatches the list and computes none.
@@ -2324,7 +2356,7 @@ impl Host {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
         self.kernel
-            .run_route_mount(route, seeds, Some(entity_id), payload, |started, lineage| self.finish_in(started, lineage.cloned()))
+            .run_route_mount(route, seeds, Some(entity_id), payload, |started, lineage| self.finish_sent(started, lineage.cloned()))
     }
 
     /// A `[background]` tick still wants to run (its trait waits in a state it names) or is mid-dispatch.
@@ -7954,6 +7986,15 @@ mod tests {
         session_dispatch(runtime, "Viewer", "INIT", None, extra)
     }
 
+    /// A served session's end is a message to its owner (EXEC-DIST-9): wait for the owners' work to drain.
+    fn owner_work_drained(runtime: &Host) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while runtime.kernel.owner_work_in_flight() {
+            assert!(std::time::Instant::now() < deadline, "the owners' work never drained");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn a_sessions_frame_is_freed_once_its_live_stream_drops_and_it_is_quiet() {
         let runtime = session_host(false);
@@ -7961,6 +8002,7 @@ mod tests {
         let stream = open_client_stream(&runtime, "tab-a");
         assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "control: the frame exists while the stream is open");
         drop(stream);
+        owner_work_drained(&runtime);
         assert!(!runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "the ended quiet session's frame was kept");
     }
 
@@ -7972,6 +8014,7 @@ mod tests {
         let Value::Object(options) = serde_json::from_value(serde_json::json!({ "clientId": "tab-a" })).unwrap() else { panic!("options") };
         let stream = runtime.substrate.live_source("program/live", &[Value::Object(options)]).expect("the client's live stream");
         drop(stream);
+        owner_work_drained(&runtime);
         assert!(runtime.kernel.stats().active_instances < held, "the ended session's trait instance was kept");
     }
 
@@ -7991,6 +8034,7 @@ mod tests {
         session_dispatch(&runtime, "Viewer", "OPEN", None, as_tab("tab-a")).unwrap();
         session_dispatch(&runtime, "Viewer", "CLOSE_FEED", None, as_tab("tab-a")).unwrap();
         drop(open_client_stream(&runtime, "tab-a"));
+        owner_work_drained(&runtime);
         assert!(!runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "a quiet session stayed");
     }
 
