@@ -829,6 +829,7 @@ impl From<HostConfig> for KernelConfig {
             substrate_handler: None,
             clock: config.clock,
             unit: None,
+            step_budget: KernelConfig::default().step_budget,
             runtime_rows_in_kernel: config.runtime_rows_in_kernel,
         }
     }
@@ -1045,6 +1046,7 @@ fn host_of(
             origin,
         ));
     };
+    kernel.set_os_anchors(handles.anchors.clone());
     NativeHost::new(
         source.clone(),
         secrets.clone(),
