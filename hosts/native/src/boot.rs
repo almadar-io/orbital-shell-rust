@@ -172,17 +172,29 @@ pub fn boot(
     Ok(runtime)
 }
 
-/// Run a tick pass about 60 times a second for as long as the process lives, as the JS host's scheduler does.
+/// Fire a tick pass about 60 times a second for as long as the process lives, as the JS host's scheduler does. The timer
+/// only sends: the pass is the program's message, run by a scheduler thread, and a firing while one is still queued or
+/// running is coalesced (P-058 P5-2); with no owners served the pass runs on the timer's thread. The thread is
+/// supervised: a firing that panics is restarted, and firings that keep panicking are given up on.
 pub fn start_tick_driver(runtime: &Arc<Host>) {
+    let ticking = Arc::clone(runtime);
+    let pass: orbital_core::runtime::kernel::owners::TickPassFn = Arc::new(move || {
+        ticking.tick_pass(ticking.monotonic_ms(), orbital_core::Calendar::local_now());
+    });
     let runtime = Arc::clone(runtime);
-    std::thread::Builder::new()
-        .name("orbital-ticks".to_string())
-        .spawn(move || loop {
-            runtime.tick_pass(runtime.monotonic_ms(), orbital_core::Calendar::local_now());
-            std::thread::sleep(std::time::Duration::from_millis(16));
-        })
-        .map(|_| ())
-        .unwrap_or_else(|error| tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, %error, "the tick driver did not start"));
+    drive_ticks("orbital-ticks", move || {
+        runtime.kernel().send_tick_pass(&pass);
+    });
+}
+
+fn drive_ticks(name: &str, mut pass: impl FnMut() + Send + 'static) {
+    use orbital_core::runtime::os_host::supervise;
+    supervise::spawn(name.to_string(), move || loop {
+        pass();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    })
+    .map(|_| ())
+    .unwrap_or_else(|error| tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, %error, "the tick driver did not start"));
 }
 
 /// What a deployment lacks: under `production` a Firestore emulator host (it serves no real data). The credentials a
@@ -455,5 +467,43 @@ mod composed_tests {
         let json = std::fs::read_to_string(dir.join("app.orb")).unwrap();
         let error = boot_embedded(&json, &Default::default()).err().expect("refused");
         assert!(error.to_string().contains("lazy pages"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod tick_driver_tests {
+    use orbital_core::runtime::os_host::supervise::supervised_threads;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn restarts_of(name: &str) -> Option<u64> {
+        supervised_threads().into_iter().find(|t| t.name == name).map(|t| t.restarts)
+    }
+
+    fn ticks_after(name: &str, crash_first: bool) -> Option<u64> {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let counted = passes.clone();
+        super::drive_ticks(name, move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 && crash_first {
+                panic!("an injected tick crash");
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while passes.load(Ordering::SeqCst) < 3 {
+            assert!(Instant::now() < deadline, "{name}: the tick driver stopped ticking");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        restarts_of(name)
+    }
+
+    #[test]
+    fn a_tick_pass_that_panics_is_restarted_and_ticks_again() {
+        assert_eq!(ticks_after("orbital-ticks-test-crash", true), Some(1));
+    }
+
+    #[test]
+    fn control_a_tick_pass_that_never_panics_is_never_restarted() {
+        assert_eq!(ticks_after("orbital-ticks-test-steady", false), Some(0));
     }
 }

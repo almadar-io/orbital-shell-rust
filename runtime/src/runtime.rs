@@ -111,7 +111,7 @@ impl SelfSubstrate {
     /// The work of a deferred keyed op (EXEC-QUEUE-13), built on the asking thread: it runs in the session that thread
     /// entered, so a deferred `program/dispatch` keeps the asking session's identity (EXEC-AGENT-1), and for the tab that
     /// thread served, so what that dispatch defers in turn completes on the asking tab (EXEC-QUEUE-10).
-    fn later(self: &Arc<Self>, op: &str, args: &[Value]) -> orbital_core::runtime::native_host::SubstrateWork {
+    fn later(self: &Arc<Self>, op: &str, args: &[Value], lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> orbital_core::runtime::native_host::SubstrateWork {
         let (this, op, args) = (Arc::clone(self), op.to_string(), args.to_vec());
         let session = this.shared().and_then(|runtime| runtime.kernel.thread_session());
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
@@ -122,6 +122,7 @@ impl SelfSubstrate {
         Box::new(move || {
             let _session = this.shared().zip(session).map(|(runtime, session)| runtime.kernel.enter_session(&session));
             let _origin = this.shared().map(|runtime| runtime.enter_origin(origin.as_deref()));
+            let _mount = this.shared().map(|runtime| runtime.enter_mount(lineage));
             orbital_core::effects::executor::SubstrateHandler::run(this.as_ref(), &op, &args)
         })
     }
@@ -425,13 +426,13 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn mount(&self, route: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
         host.kernel
-            .run_route_mount(route, seeds, None, payload, |started| host.finish(started))
+            .run_route_mount(route, seeds, None, payload, |started, lineage| host.finish_in(started, lineage.cloned()))
             .map_err(|e| e.to_string())
     }
 
     fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
-        let outcomes = host.finish(host.kernel.start_isolated_step(trait_name, row, event, payload, tick)).map_err(|e| e.to_string())?;
+        let outcomes = host.finish(|| host.kernel.start_isolated_step(trait_name, row, event, payload, tick)).map_err(|e| e.to_string())?;
         if let Some(leg) = leg {
             let mut legs = host.legs.lock();
             let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
@@ -618,7 +619,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
             (self.0.enter_open_leg(&open.begun).map_err(|(message, _, _)| message)?, open.lineage.clone())
         };
-        let lineage = orbital_core::runtime::kernel::mount_barrier::enter_lineage(Some(lineage));
+        let lineage = self.0.enter_mount(Some(lineage));
         let answered = run();
         drop(lineage);
         drop(scope);
@@ -633,7 +634,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             let parked = open.adopted.get(run).ok_or_else(|| format!("leg {leg} holds no completion {run}"))?;
             (host.enter_origin(parked.requester.client_id.as_deref()), host.sink.enter_parked(parked), open.lineage.clone())
         };
-        let lineage = orbital_core::runtime::kernel::mount_barrier::enter_lineage(Some(lineage));
+        let lineage = host.enter_mount(Some(lineage));
         let answered = step();
         drop(lineage);
         drop(parked);
@@ -713,7 +714,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
-        host.finish(host.kernel.start_dispatch(trait_name, row, event, payload, None, None))
+        host.finish(|| host.kernel.start_dispatch(trait_name, row, event, payload, None, None))
             .map_err(|e| e.to_string())
     }
 
@@ -897,6 +898,22 @@ pub struct OriginGuard {
     outer: Option<String>,
 }
 
+pub struct MountGuard {
+    slot: Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>>>,
+    thread: std::thread::ThreadId,
+    outer: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        let mut slot = self.slot.write();
+        match self.outer.take() {
+            Some(outer) => slot.insert(self.thread, outer),
+            None => slot.remove(&self.thread),
+        };
+    }
+}
+
 impl Drop for OriginGuard {
     fn drop(&mut self) {
         let mut slot = self.slot.write();
@@ -1038,7 +1055,7 @@ fn host_of(
     .with_substrate(Some(Arc::clone(substrate) as Arc<dyn orbital_core::effects::executor::SubstrateHandler>))
     .with_substrate_later(Some({
         let substrate = Arc::clone(substrate);
-        Arc::new(move |op: &str, args: &[Value]| substrate.later(op, args)) as Arc<orbital_core::runtime::native_host::SubstrateLater>
+        Arc::new(move |op: &str, args: &[Value], lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>| substrate.later(op, args, lineage)) as Arc<orbital_core::runtime::native_host::SubstrateLater>
     }))
     .with_substrate_streams(Some({
         let substrate = Arc::clone(substrate);
@@ -1161,6 +1178,9 @@ pub struct Host {
     _trace_lifetime: Arc<()>,
     /// The tab each request thread serves (`EventRequest.client_id`): where a running call's live messages go.
     origin_by_thread: Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, String>>>,
+    /// The route mount whose work each thread runs (EXEC-SEED-7), beside its tab: what a dispatch it begins defers
+    /// holds that mount's tickets.
+    mount_by_thread: Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>>>,
     persistence: Arc<dyn PersistenceAdapter>,
     /// The same `EntitySource` the kernel reads through.
     entity_source: Arc<dyn EntitySource>,
@@ -1293,7 +1313,8 @@ fn host_error(e: KernelError) -> HostError {
         e @ (KernelError::LaneHeldByParkedDispatch { .. }
         | KernelError::UnresolvedProgram { .. }
         | KernelError::LazyLoad { .. }
-        | KernelError::LanguageData(_)) => {
+        | KernelError::LanguageData(_)
+        | KernelError::NestedCrossing(_)) => {
             HostError::Internal(e.to_string())
         }
     }
@@ -1486,6 +1507,7 @@ impl Host {
             trace,
             _trace_lifetime: trace_lifetime,
             origin_by_thread,
+            mount_by_thread: Arc::default(),
             persistence,
             entity_source,
             live_tx,
@@ -1633,8 +1655,7 @@ impl Host {
                 continue;
             }
             self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let started = self.kernel.start_dispatch_tick(&trait_name, None, &tick);
-            let finished = self.finish(started);
+            let finished = self.finish(|| self.kernel.start_dispatch_tick(&trait_name, None, &tick));
             if let Ok(outcomes) = &finished {
                 feed_inbound_waiters(&self.inbound_waiters, outcomes);
             }
@@ -1974,6 +1995,16 @@ impl Host {
         self.kernel.live_item_visible_to(item, viewer)
     }
 
+    /// Run this thread's dispatches as `lineage`'s work (EXEC-SEED-7) until the guard drops; `None` keeps the outer one.
+    pub fn enter_mount(&self, lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> MountGuard {
+        let thread = std::thread::current().id();
+        let outer = self.mount_by_thread.read().get(&thread).cloned();
+        if let Some(lineage) = lineage {
+            self.mount_by_thread.write().insert(thread, lineage);
+        }
+        MountGuard { slot: Arc::clone(&self.mount_by_thread), thread, outer }
+    }
+
     /// Serve `client_id`'s tab from this thread until the guard drops: the live messages of the calls it runs go to that tab.
     pub fn enter_origin(&self, client_id: Option<&str>) -> OriginGuard {
         let thread = std::thread::current().id();
@@ -2025,20 +2056,33 @@ impl Host {
         self.trace.log.lock().iter().cloned().collect()
     }
 
-    /// Run a started dispatch to its end with the native host, recording its trace when tracing is on.
+    /// Start a dispatch with `start` in this host's scope for it and run it to its end with the native host, recording
+    /// its trace when tracing is on.
     fn finish(
         &self,
-        started: Result<Progress<DispatchOutcomes>, DispatchError>,
+        start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
     ) -> Result<DispatchOutcomes, HostError> {
+        self.finish_in(start, None)
+    }
+
+    /// [`Self::finish`] for a dispatch that is `lineage`'s work (EXEC-SEED-7); `None` keeps the mount this thread runs.
+    fn finish_in(
+        &self,
+        start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
+        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+    ) -> Result<DispatchOutcomes, HostError> {
+        let _mount = lineage.is_some().then(|| self.enter_mount(lineage));
         let host = self.host.read().clone();
-        let origin = self.origin_by_thread.read().get(&std::thread::current().id()).cloned();
-        let scope = self.sink.begin_dispatch_for(origin.as_deref());
+        let thread = std::thread::current().id();
+        let origin = self.origin_by_thread.read().get(&thread).cloned();
+        let mount = self.mount_by_thread.read().get(&thread).cloned();
+        let scope = self.sink.begin_dispatch_in(origin.as_deref(), mount);
         let answer = |request: &IoRequest| {
             let answered = scope.answer(&|request| host.answer(request), request);
             self.trace.record_ask(request, &answered);
             answered
         };
-        let result = started.and_then(|progress| drive_concurrent(&self.kernel, progress, &answer));
+        let result = start().and_then(|progress| drive_concurrent(&self.kernel, progress, &answer));
         result.map_err(|e| match e {
             DispatchError::Kernel(e) => host_error(e),
             DispatchError::Resume(e) => HostError::Internal(e.to_string()),
@@ -2090,10 +2134,7 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return failed,
         };
-        let started = self
-            .kernel
-            .start_inbound(&route, headers, raw_body, credential.as_deref());
-        match self.finish(started) {
+        match self.finish(|| self.kernel.start_inbound(&route, headers, raw_body, credential.as_deref())) {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
             Err(error) => dispatch_failed(&error.to_string()),
         }
@@ -2122,10 +2163,7 @@ impl Host {
         let (sender, receiver) = std::sync::mpsc::channel();
         let failures: Arc<Mutex<Vec<String>>> = Arc::default();
         self.inbound_waiters.lock().push((route.clone(), sender, failures.clone()));
-        let started = self
-            .kernel
-            .start_inbound(&route, headers, raw_body, credential.as_deref());
-        let outcomes = match self.finish(started) {
+        let outcomes = match self.finish(|| self.kernel.start_inbound(&route, headers, raw_body, credential.as_deref())) {
             Ok(outcomes) => outcomes,
             Err(error) => {
                 self.inbound_waiters
@@ -2201,15 +2239,14 @@ impl Host {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        let started = self.kernel.start_dispatch(
+        self.finish(|| self.kernel.start_dispatch(
             trait_name,
             Some(entity_id),
             event_name,
             payload,
             delivery,
             log,
-        );
-        self.finish(started)
+        ))
     }
 
     /// The traits of `candidates` whose held state handles `event` (`RuntimeKernel::discover_handlers`).
@@ -2260,15 +2297,14 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        let started = self.kernel.start_dispatch_each(
+        self.finish(|| self.kernel.start_dispatch_each(
             traits,
             Some(entity_id),
             event_name,
             payload,
             None,
             None,
-        );
-        self.finish(started)
+        ))
     }
 
     /// What mounts when this host starts on `side` (EXEC-ENDPOINT-3); the host dispatches the list and computes none.
@@ -2286,7 +2322,7 @@ impl Host {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
         self.kernel
-            .run_route_mount(route, seeds, Some(entity_id), payload, |started| self.finish(started))
+            .run_route_mount(route, seeds, Some(entity_id), payload, |started, lineage| self.finish_in(started, lineage.cloned()))
     }
 
     /// A `[background]` tick still wants to run (its trait waits in a state it names) or is mid-dispatch.
@@ -3257,7 +3293,7 @@ mod tests {
         let delayed = runtime.kernel.start_dispatch("Watch", Some("A"), "NOOP", Value::Null, None, None);
         assert!(matches!(&delayed, Ok(orbital_core::runtime::resumable::Progress::Done(_))), "NOOP must complete before another dispatch enters the lane");
         runtime.dispatch_continuing("Watch", "B", "NOOP", Value::Null, None, None).unwrap();
-        runtime.finish(delayed).unwrap();
+        runtime.finish(|| delayed).unwrap();
         let first = trace_poll(&mut source);
         let second = trace_poll(&mut source);
         assert_eq!(first["dispatch"]["seq"].as_f64(), Some(0.0));
@@ -4298,6 +4334,14 @@ mod tests {
             guest.drive_by_lolo().unwrap();
         }
         host.sink.complete(&site, "k1", Ok(Value::Null));
+        if !lolo {
+            // A served program's completion is a message to its owner: read what it did once that work has drained.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while host.kernel.owner_work_in_flight() {
+                assert!(std::time::Instant::now() < deadline, "the native completion's owner work never drained");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         if lolo {
             let runs: Vec<serde_json::Value> = guest.take_parked_runs().iter().map(orbital_core::json_value::value_to_json).collect();
             assert_eq!(runs.len(), 1, "the held completion is handed out");
