@@ -73,7 +73,12 @@ pub fn boot_app(
         Arc::new(DriverAdapter::memory()),
         env,
         trace_by_default,
-        HostConfig { substrate: Some(port), unconnected_session_expiry, ..HostConfig::default() },
+        HostConfig {
+            substrate: Some(port),
+            unconnected_session_expiry,
+            step_budget: orbital_core::runtime::config::SERVED_STEP_BUDGET,
+            ..HostConfig::default()
+        },
     )?;
     release_boot_memory();
     start_tick_driver(&runtime);
@@ -450,6 +455,22 @@ mod composed_tests {
         let host = boot_app(schema, &app, port(), &Default::default(), false, None).unwrap();
         host.kernel().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
         assert_eq!(host.kernel().get_state("Hear", None).unwrap().current_state, "heard");
+    }
+
+    #[test]
+    fn the_serving_boot_runs_its_kernel_under_the_served_budget() {
+        let dir = lazy_files("served", true);
+        let app = dir.join("app.orb");
+        let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
+        let host = boot_app(schema, &app, port(), &Default::default(), false, None).unwrap();
+        assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::SERVED_STEP_BUDGET);
+    }
+
+    #[test]
+    fn control_a_command_line_boot_runs_under_the_command_line_budget() {
+        let dir = lazy_files("command", true);
+        let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
+        assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::COMMAND_LINE_STEP_BUDGET);
     }
 
     #[test]
