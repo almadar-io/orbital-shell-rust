@@ -838,6 +838,7 @@ impl From<HostConfig> for KernelConfig {
             unit: None,
             step_budget: config.step_budget,
             runtime_rows_in_kernel: config.runtime_rows_in_kernel,
+            load_check: KernelConfig::default().load_check,
         }
     }
 }
@@ -1354,7 +1355,8 @@ fn host_error(e: KernelError) -> HostError {
         | KernelError::UnresolvedProgram { .. }
         | KernelError::LazyLoad { .. }
         | KernelError::LanguageData(_)
-        | KernelError::NestedCrossing(_)) => {
+        | KernelError::NestedCrossing(_)
+        | KernelError::LoadRefused(_)) => {
             HostError::Internal(e.to_string())
         }
     }
@@ -1682,6 +1684,36 @@ impl Host {
 
     /// [`Self::tick_pass`], with what each tick that ran moved.
     fn tick_pass_moving(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
+        let mut ran = Vec::new();
+        for (trait_name, tick) in self.due_ticks(now_ms, calendar) {
+            if !self.kernel.tick_runs(&trait_name, &tick) {
+                continue;
+            }
+            if let Some(outcomes) = self.run_due_tick(&trait_name, &tick) {
+                ran.push(((trait_name, tick), outcomes));
+            }
+        }
+        ran
+    }
+
+    /// The tick timer's pass (P-058 L4): each due tick is sent to the program's mailbox as a message of its own, in the
+    /// order found, and reported as an owner's message is once its dispatch ends (`RuntimeKernel::send_due_tick`). With
+    /// no owners served each runs here as [`Self::tick_pass`] runs it.
+    pub fn send_due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) {
+        use orbital_core::runtime::kernel::owners::DueTickSent;
+        for (trait_name, tick) in self.due_ticks(now_ms, calendar) {
+            if !self.kernel.tick_runs(&trait_name, &tick) {
+                continue;
+            }
+            if self.kernel.send_due_tick(&trait_name, &tick) == DueTickSent::Unserved {
+                self.run_due_tick(&trait_name, &tick);
+            }
+        }
+    }
+
+    /// The ticks due at `now_ms`, after freeing the sessions gone quiet; none while a `.lolo` kernel runs this host's
+    /// ticks, which holds each that runs instead.
+    fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(String, String)> {
         self.kernel.free_quiet_sessions();
         let mut due = self.ticks.lock().due(now_ms, || calendar);
         due.extend(self.kernel.due_deadline_ticks());
@@ -1693,27 +1725,28 @@ impl Host {
             }
             return Vec::new();
         }
-        let mut ran = Vec::new();
-        for (trait_name, tick) in due {
-            if !self.kernel.tick_runs(&trait_name, &tick) {
-                continue;
+        due
+    }
+
+    /// One due tick run here to its end: what it moved is handed to the hook deliveries waiting and broadcast.
+    fn run_due_tick(&self, trait_name: &str, tick: &str) -> Option<DispatchOutcomes> {
+        self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let finished = self.finish(|| self.kernel.start_dispatch_tick(trait_name, None, tick));
+        if let Ok(outcomes) = &finished {
+            feed_inbound_waiters(&self.inbound_waiters, outcomes);
+        }
+        self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        match finished {
+            Ok(outcomes) => {
+                let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(tick));
+                self.broadcast_persisted(&response, None);
+                Some(outcomes)
             }
-            self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let finished = self.finish(|| self.kernel.start_dispatch_tick(&trait_name, None, &tick));
-            if let Ok(outcomes) = &finished {
-                feed_inbound_waiters(&self.inbound_waiters, outcomes);
-            }
-            self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            match finished {
-                Ok(outcomes) => {
-                    let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(&tick));
-                    self.broadcast_persisted(&response, None);
-                    ran.push(((trait_name, tick), outcomes));
-                }
-                Err(error) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
+            Err(error) => {
+                tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed");
+                None
             }
         }
-        ran
     }
 
     /// `program/tick`: one [`Self::tick_pass`] now, answered `{ ran: [{ trait, tick }] }`.
@@ -3500,6 +3533,31 @@ mod tests {
             runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect();
         assert_eq!(ns.iter().filter(|n| **n == 1.0).count(), 1, "{ns:?}");
         assert!(!ns.contains(&2.0), "{ns:?}");
+    }
+
+    // P-058 L4: the timer's pass only finds the due ticks; each runs as the program's own message and is reported as an
+    // owner's message is, and what it does lands as the in-place pass's does.
+    #[test]
+    fn the_timers_pass_sends_each_due_tick_as_the_programs_message() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(ticking_program()).unwrap();
+        runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
+        runtime.tap_completions();
+        runtime.send_due_ticks(0, noon());
+        runtime.send_due_ticks(1000, noon());
+        let beats = || -> Vec<f64> {
+            runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !beats().contains(&1.0) || runtime.kernel.owner_work_in_flight() {
+            assert!(std::time::Instant::now() < deadline, "the due tick never ran: {:?}", beats());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let ns = beats();
+        assert_eq!(ns.iter().filter(|n| **n == 1.0).count(), 1, "{ns:?}");
+        assert!(!ns.contains(&2.0), "control: `screen` is a client's tick: {ns:?}");
+        let reported: Vec<String> = runtime.take_completions().into_iter().map(|completion| completion.event).collect();
+        assert_eq!(reported, [orbital_core::tick_event_key("beat")], "the tick was not run and reported as the program's message");
     }
 
     #[test]

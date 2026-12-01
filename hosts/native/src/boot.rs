@@ -179,12 +179,13 @@ pub fn boot(
 
 /// Fire a tick pass about 60 times a second for as long as the process lives, as the JS host's scheduler does. The timer
 /// only sends: the pass is the program's message, run by a scheduler thread, and a firing while one is still queued or
-/// running is coalesced (P-058 P5-2); with no owners served the pass runs on the timer's thread. The thread is
-/// supervised: a firing that panics is restarted, and firings that keep panicking are given up on.
+/// running is coalesced (P-058 P5-2); the pass only finds the due ticks and sends each as a message of its own (P-058
+/// L4). With no owners served the pass and its ticks run on the timer's thread. The thread is supervised: a firing that
+/// panics is restarted, and firings that keep panicking are given up on.
 pub fn start_tick_driver(runtime: &Arc<Host>) {
     let ticking = Arc::clone(runtime);
     let pass: orbital_core::runtime::kernel::owners::TickPassFn = Arc::new(move || {
-        ticking.tick_pass(ticking.monotonic_ms(), orbital_core::Calendar::local_now());
+        ticking.send_due_ticks(ticking.monotonic_ms(), orbital_core::Calendar::local_now());
     });
     let runtime = Arc::clone(runtime);
     drive_ticks("orbital-ticks", move || {
