@@ -456,7 +456,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn mount(&self, route: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
         host.kernel
-            .run_route_mount(route, seeds, None, payload, |started, lineage| host.finish_guest(started, lineage.cloned()))
+            .run_route_mount(route, seeds, None, payload, |started, lineage| host.finish_guest(started, lineage.cloned(), None))
             .map_err(|e| e.to_string())
     }
 
@@ -745,8 +745,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
         let kernel = Arc::clone(&host.kernel);
-        let (trait_name, row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
-        host.finish_guest(Box::new(move || kernel.start_dispatch(&trait_name, row.as_deref(), &event, payload, None, None)), None)
+        let target = row.map(|row| (trait_name, row));
+        let (owned_trait, owned_row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
+        host.finish_guest(Box::new(move || kernel.start_dispatch(&owned_trait, owned_row.as_deref(), &event, payload, None, None)), None, target)
             .map_err(|e| e.to_string())
     }
 
@@ -2192,6 +2193,17 @@ impl Host {
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
         lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
     ) -> Result<DispatchOutcomes, HostError> {
+        self.finish_sent_to(start, lineage, None)
+    }
+
+    /// [`Self::finish_sent`] for a dispatch addressed to `target`, a keyed row `(trait, row)`: with no viewer it is that
+    /// row's owner's message, not the program's (P-058 L8b).
+    fn finish_sent_to(
+        &self,
+        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
+        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+        target: Option<(&str, &str)>,
+    ) -> Result<DispatchOutcomes, HostError> {
         use orbital_core::runtime::kernel::viewer_dispatch::{ThreadEntry, ViewerDispatch};
         let thread = std::thread::current().id();
         let origin = self.origin_by_thread.read().get(&thread).cloned();
@@ -2201,7 +2213,12 @@ impl Host {
             let (origin, mount) = (origin.clone(), mount.clone());
             Arc::new(move || -> Box<dyn std::any::Any> { Box::new((origin_entered(&origins, origin.as_deref()), mount_entered(&mounts, mount.clone()))) })
         };
-        let sent = self.kernel.send_viewer_dispatch(ViewerDispatch::new(origin, mount, Some(entry), start)).or_else(|dispatch| self.kernel.send_program_dispatch(dispatch));
+        let dispatch = ViewerDispatch::new(origin, mount, Some(entry), start);
+        let dispatch = match target {
+            Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
+            None => dispatch,
+        };
+        let sent = self.kernel.send_viewer_dispatch(dispatch).or_else(|dispatch| self.kernel.send_program_dispatch(dispatch));
         match sent {
             Ok(reply) => reply.wait().map_err(dispatch_host_error),
             Err(dispatch) => self.finish_in(dispatch.into_start(), lineage),
@@ -2215,11 +2232,12 @@ impl Host {
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
         lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+        target: Option<(&str, &str)>,
     ) -> Result<DispatchOutcomes, HostError> {
         if DrivingInPlace::here() {
             return self.finish_in(start, lineage);
         }
-        self.finish_sent(start, lineage)
+        self.finish_sent_to(start, lineage, target)
     }
 
     /// Tell the kernel what the adapter's push-down honours, for each inline entity the schema declares.
