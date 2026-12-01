@@ -396,6 +396,30 @@ fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> Option<
     Some(anchors)
 }
 
+thread_local! {
+    static DRIVING_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread drives a dispatch in place ([`Host::finish_in`]) until the guard drops.
+struct DrivingInPlace;
+
+impl DrivingInPlace {
+    fn enter() -> Self {
+        DRIVING_IN_PLACE.with(|driving| driving.set(driving.get() + 1));
+        DrivingInPlace
+    }
+
+    fn here() -> bool {
+        DRIVING_IN_PLACE.with(|driving| driving.get() > 0)
+    }
+}
+
+impl Drop for DrivingInPlace {
+    fn drop(&mut self) {
+        DRIVING_IN_PLACE.with(|driving| driving.set(driving.get().saturating_sub(1)));
+    }
+}
+
 /// A guest's host, and its live stream: the dispatches it ran on its own for a viewer wait there for the next tick pass.
 struct GuestOf(Arc<Host>, Mutex<broadcast::Receiver<LiveBroadcastItem>>);
 
@@ -432,7 +456,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn mount(&self, route: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
         host.kernel
-            .run_route_mount(route, seeds, None, payload, |started, lineage| host.finish_in(started, lineage.cloned()))
+            .run_route_mount(route, seeds, None, payload, |started, lineage| host.finish_guest(started, lineage.cloned()))
             .map_err(|e| e.to_string())
     }
 
@@ -720,7 +744,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
-        host.finish(|| host.kernel.start_dispatch(trait_name, row, event, payload, None, None))
+        let kernel = Arc::clone(&host.kernel);
+        let (trait_name, row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
+        host.finish_guest(Box::new(move || kernel.start_dispatch(&trait_name, row.as_deref(), &event, payload, None, None)), None)
             .map_err(|e| e.to_string())
     }
 
@@ -2152,6 +2178,7 @@ impl Host {
             self.trace.record_ask(request, &answered);
             answered
         };
+        let _driving = DrivingInPlace::enter();
         let result = start().and_then(|progress| drive_concurrent(&self.kernel, progress, &answer));
         result.map_err(dispatch_host_error)
     }
@@ -2179,6 +2206,20 @@ impl Host {
             Ok(reply) => reply.wait().map_err(dispatch_host_error),
             Err(dispatch) => self.finish_in(dispatch.into_start(), lineage),
         }
+    }
+
+    /// [`Self::finish_sent`] for a guest's dispatch or mount handed to this guest's host (P-058 L8b): a thread that drives
+    /// another dispatch in place runs it here instead, since the guest's work may call back into the kernel that thread
+    /// holds, which a wait for the guest's mailbox would deadlock.
+    fn finish_guest(
+        &self,
+        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
+        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+    ) -> Result<DispatchOutcomes, HostError> {
+        if DrivingInPlace::here() {
+            return self.finish_in(start, lineage);
+        }
+        self.finish_sent(start, lineage)
     }
 
     /// Tell the kernel what the adapter's push-down honours, for each inline entity the schema declares.
@@ -2745,6 +2786,110 @@ mod tests {
     fn edge_a_reply_wait_whose_payload_lacks_the_match_field_is_refused() {
         let entity = reply_guest(serde_json::json!({}), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 3000 } }), None);
         assert!(entity["failed"].as_str().unwrap_or_default().contains("requestId"), "{entity}");
+    }
+
+    /// A guest program whose `boot` singleton `Sender` sends `TOUCH` per key to the keyed row `Line`; a row touched again
+    /// goes on to `again`.
+    fn keyed_guest_program() -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({ "name": "guest-dispatches", "typeContractVersion": 1, "orbitals": [
+            { "name": "Back",
+              "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [
+                  { "name": "Sender", "linkedEntity": "Job",
+                    "emits": [{ "event": "TOUCH", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] } },
+                  { "name": "Line", "linkedEntity": "Job",
+                    "listens": [{ "event": "TOUCH", "triggers": "TOUCH", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "touched" }, { "name": "again" }], "transitions": [
+                        { "from": "idle", "to": "touched", "event": "TOUCH" },
+                        { "from": "touched", "to": "again", "event": "TOUCH" }] } }],
+              "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Sender" }, { "ref": "Line" }] }] }
+        ] }))
+        .unwrap()
+    }
+
+    const GUEST_LOCK_PATH: [&str; 5] = ["lockPathForeignProgramHost", "lockPathForeignHeldLane", "lockPathHostEntries", "lockPathForeignSteps", "lockPathHeldLaneFallbacks"];
+
+    fn guest_lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
+        let tables = orbital_core::json_value::value_to_json(&kernel.tables_fact());
+        let rows = tables.as_array().unwrap_or_else(|| panic!("tables are a list: {tables}"));
+        GUEST_LOCK_PATH
+            .iter()
+            .map(|name| rows.iter().find(|t| t["table"] == *name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64)
+            .collect()
+    }
+
+    fn guest_lock_path_deltas(kernel: &RuntimeKernel, before: &[u64]) -> Vec<(&'static str, u64)> {
+        GUEST_LOCK_PATH.iter().zip(guest_lock_path(kernel).iter().zip(before)).map(|(name, (now, was))| (*name, now - was)).collect()
+    }
+
+    fn key_payload(key: &str) -> Value {
+        serde_json::from_value(serde_json::json!({ "key": key })).unwrap()
+    }
+
+    fn executed_steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
+        outcomes.iter().filter(|(_, r)| r.executed).map(|(t, r)| (t.clone(), r.event.clone().unwrap_or_default(), r.new_state.clone())).collect()
+    }
+
+    /// `event` to `trait_name` on `row` of `guest`, handed to its host by a thread of its own as `run_session` hands a keyed
+    /// `program/dispatch { guest }` on the host's worker; `driving` marks that thread as driving another dispatch in place.
+    fn guest_dispatch_on_a_worker(guest: &Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, trait_name: &str, row: Option<&str>, event: &str, key: &str, driving: bool) -> DispatchOutcomes {
+        let (guest, trait_name, row, event, payload) = (Arc::clone(guest), trait_name.to_string(), row.map(str::to_string), event.to_string(), key_payload(key));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _driving = driving.then(DrivingInPlace::enter);
+            let _ = tx.send(guest.dispatch(&trait_name, row.as_deref(), &event, payload));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the guest's dispatch ended").expect("the guest's dispatch succeeded")
+    }
+
+    /// The same two dispatches on a kernel no host serves owners for: each run in place.
+    fn keyed_guest_unserved() -> Vec<Vec<(String, String, String)>> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(orbital_core::runtime::entity_source::InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        kernel.register_schema(keyed_guest_program()).unwrap();
+        vec![
+            executed_steps(&kernel.dispatch("Sender", None, "SEND_TOUCH", key_payload("g1")).unwrap()),
+            executed_steps(&kernel.dispatch("Line", Some("g1"), "TOUCH", key_payload("g1")).unwrap()),
+        ]
+    }
+
+    fn opened_keyed_guest() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, Arc<RuntimeKernel>) {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
+        guest.register(keyed_guest_program()).unwrap();
+        let kernel = guest.kernel();
+        let _ = kernel.viewer_owner("warm");
+        (guest, kernel)
+    }
+
+    // P-058 L8b, the box's shape (project-friday-m1-2, a guest the central host opens): the opener's keyed
+    // `program/dispatch { guest }` runs on the host's worker (`run_session`), which hands it to the guest's host. It is a
+    // message to the guest's program mailbox: the singleton's step calls the keyed row's kernel and parks, a direct
+    // delivery to a keyed row is that row's call, no worker thread enters the guest's lanes or steps a row in place, and
+    // both end as the same dispatches on a kernel with no owners, in order.
+    #[test]
+    fn a_keyed_guest_dispatch_from_the_hosts_worker_is_a_message_to_the_guests_program_mailbox() {
+        let (guest, kernel) = opened_keyed_guest();
+        let before = guest_lock_path(&kernel);
+        let first = guest_dispatch_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", false);
+        let second = guest_dispatch_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", false);
+        assert_eq!(guest_lock_path_deltas(&kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's worker entered the guest's owners or stepped one in place");
+        assert_eq!(kernel.get_state("Line", Some("g1")).map(|s| s.current_state).unwrap_or_default(), "again");
+        assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_unserved(), "the guest's messages differ from the same dispatches in place");
+    }
+
+    // Control: a thread that drives another dispatch in place (an outer kernel's unit, whose guest may call back into it)
+    // runs the guest's dispatch where it is, as before, with the same outcomes.
+    #[test]
+    fn control_a_guest_dispatch_from_a_thread_driving_a_dispatch_in_place_runs_there() {
+        let (guest, kernel) = opened_keyed_guest();
+        let before = guest_lock_path(&kernel);
+        let first = guest_dispatch_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", true);
+        let second = guest_dispatch_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", true);
+        let deltas = guest_lock_path_deltas(&kernel, &before);
+        assert!(deltas.iter().any(|(name, delta)| *name == "lockPathHostEntries" && *delta > 0), "the guest's dispatch was not run on the driving thread: {deltas:?}");
+        assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_unserved());
     }
 
     fn live_options(pairs: serde_json::Value) -> Value {
