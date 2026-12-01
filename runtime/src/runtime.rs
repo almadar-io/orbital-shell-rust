@@ -8617,6 +8617,130 @@ mod tests {
         assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "from-init");
     }
 
+    /// G-CROSS-686: each routine way a session ends on the native host.
+    #[derive(Clone, Copy, Debug)]
+    enum Ending {
+        HostFree,
+        StreamDropped,
+        UnconnectedExpiry,
+    }
+
+    /// `ask` run on a thread of its own: `None` when it has not returned within the bound, a request left hanging.
+    fn returns<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ask());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30)).ok()
+    }
+
+    /// tab-b mounted on its open stream with `cli` set, then tab-a mounted with `app` set (on a stream of its own unless it
+    /// is to expire unconnected), ended by `ending` and its end run. Answers the streams still open, which the caller keeps.
+    fn tab_a_ended_beside_tab_b(runtime: &Arc<Host>, ending: Option<Ending>) -> Vec<orbital_core::runtime::native_host::SubstrateSource> {
+        let b_stream = open_client_stream(runtime, "tab-b");
+        mount_session(runtime, "tab-b");
+        session_dispatch(runtime, "Viewer", "SET_TOPIC", Some("cli"), as_tab("tab-b")).unwrap();
+        let mut a_stream = (!matches!(ending, Some(Ending::UnconnectedExpiry))).then(|| open_client_stream(runtime, "tab-a"));
+        mount_session(runtime, "tab-a");
+        session_dispatch(runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
+        match ending {
+            None => {}
+            Some(Ending::HostFree) => runtime.kernel.free_session("tab-a"),
+            Some(Ending::StreamDropped) => drop(a_stream.take()),
+            Some(Ending::UnconnectedExpiry) => {
+                runtime.kernel.set_unconnected_session_expiry(Some(std::time::Duration::ZERO));
+                runtime.tick_pass(1000, orbital_core::Calendar::local_now());
+            }
+        }
+        owner_work_drained(runtime);
+        if let Some(ending) = ending {
+            assert!(runtime.kernel.session_ended("tab-a"), "{ending:?} did not end tab-a");
+            assert!(!runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "{ending:?} left tab-a's frame");
+        }
+        std::iter::once(b_stream).chain(a_stream).collect()
+    }
+
+    /// The native twin of the embedded server's `g_cross_686_*`: after `ending`, tab-a's request is refused 409 and
+    /// returns, its reconnecting mount runs INIT and is answered with its frame, and both tabs are served after it.
+    fn tab_a_reconnects_and_tab_b_is_served(ending: Option<Ending>) {
+        let runtime = revive_host();
+        let _streams = tab_a_ended_beside_tab_b(&runtime, ending);
+        let first = {
+            let runtime = Arc::clone(&runtime);
+            returns(move || session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")).map_err(|(_, errors)| errors))
+        };
+        let first = first.unwrap_or_else(|| panic!("{ending:?}: tab-a's request was left hanging"));
+        match ending {
+            Some(ending) => {
+                let errors = first.expect_err("a request to the ended tab-a is refused");
+                assert_eq!((errors[0]["code"].as_str(), errors[0]["status"].as_u64()), (Some("SESSION_ENDED"), Some(409)), "{ending:?}: {errors}");
+            }
+            None => assert!(first.is_ok(), "{first:?}"),
+        }
+        let _a_stream = open_client_stream(&runtime, "tab-a");
+        let mounted = {
+            let runtime = Arc::clone(&runtime);
+            returns(move || reconnect_mount(&runtime, "tab-a", None).map_err(|(message, _)| message))
+        };
+        let mounted = mounted.unwrap_or_else(|| panic!("{ending:?}: tab-a's reconnecting mount was left hanging")).unwrap_or_else(|error| panic!("{ending:?}: {error}"));
+        assert_eq!(frames_in(&mounted)["Viewer"]["topic"], "from-init", "{ending:?}: the reconnecting mount's INIT did not run or its frame was not answered: {mounted}");
+        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "from-init", "{ending:?}");
+        let b_seen = {
+            let runtime = Arc::clone(&runtime);
+            returns(move || seen_by(&runtime, "Viewer", "READ_BACK", "tab-b"))
+        };
+        assert_eq!(b_seen.unwrap_or_else(|| panic!("{ending:?}: tab-b's request was left hanging")), "cli", "{ending:?}");
+    }
+
+    #[test]
+    fn g_cross_686_a_tab_its_host_freed_reconnects_and_another_tab_is_still_served() {
+        tab_a_reconnects_and_tab_b_is_served(Some(Ending::HostFree));
+    }
+
+    #[test]
+    fn g_cross_686_a_tab_whose_stream_dropped_reconnects_and_another_tab_is_still_served() {
+        tab_a_reconnects_and_tab_b_is_served(Some(Ending::StreamDropped));
+    }
+
+    #[test]
+    fn g_cross_686_a_tab_expired_unconnected_reconnects_and_another_tab_is_still_served() {
+        tab_a_reconnects_and_tab_b_is_served(Some(Ending::UnconnectedExpiry));
+    }
+
+    #[test]
+    fn g_cross_686_control_a_tab_never_freed_is_served_mounts_again_and_another_tab_is_served() {
+        tab_a_reconnects_and_tab_b_is_served(None);
+    }
+
+    /// G-CROSS-686: the tab comes back at once after its stream dropped, its end asked for and not waited out: whichever of
+    /// the end and the request reaches the session first, the request is refused, the mount revives the session after the
+    /// end and is never left hanging, and the other tab is served. The order itself is pinned under a controlled schedule
+    /// by `exec_conc::session_ends`.
+    #[test]
+    fn g_cross_686_a_tab_reconnecting_at_once_after_its_stream_dropped_is_refused_then_revived_and_another_tab_is_served() {
+        let runtime = revive_host();
+        let _b_stream = open_client_stream(&runtime, "tab-b");
+        mount_session(&runtime, "tab-b");
+        session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("cli"), as_tab("tab-b")).unwrap();
+        let a_stream = open_client_stream(&runtime, "tab-a");
+        mount_session(&runtime, "tab-a");
+        session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
+        drop(a_stream);
+        let refused = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")).expect_err("a request after the end was asked for is refused");
+        assert_eq!(refused.1[0]["code"], "SESSION_ENDED", "{}", refused.1);
+        let _a_stream = open_client_stream(&runtime, "tab-a");
+        let mounted = {
+            let runtime = Arc::clone(&runtime);
+            returns(move || reconnect_mount(&runtime, "tab-a", None).map_err(|(message, _)| message))
+        };
+        let mounted = mounted.expect("the reconnecting mount was left hanging behind the session's end").expect("the reconnecting mount runs");
+        assert_eq!(frames_in(&mounted)["Viewer"]["topic"], "from-init", "{mounted}");
+        owner_work_drained(&runtime);
+        assert!(!runtime.kernel.session_ended("tab-a"), "the end ran after the reviving mount");
+        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "from-init");
+        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-b"), "cli");
+    }
+
     #[test]
     fn a_row_literally_named_singleton_keeps_its_own_state_beside_the_unaddressed_instance() {
         let runtime = stepper_host();
