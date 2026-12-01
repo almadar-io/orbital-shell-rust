@@ -2158,7 +2158,8 @@ impl Host {
 
     /// [`Self::finish_in`] for a start that owns what it reads (P-058 P5-3): a viewer's dispatch begun off the scheduler
     /// threads is a message to its session's owner, run by a scheduler thread in this thread's tab and route mount while
-    /// this thread waits; anywhere else it runs here.
+    /// this thread waits; one begun by a thread with no viewer is a message to the program's mailbox the same way (P-058
+    /// L8); anywhere else it runs here.
     fn finish_sent(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
@@ -2173,7 +2174,8 @@ impl Host {
             let (origin, mount) = (origin.clone(), mount.clone());
             Arc::new(move || -> Box<dyn std::any::Any> { Box::new((origin_entered(&origins, origin.as_deref()), mount_entered(&mounts, mount.clone()))) })
         };
-        match self.kernel.send_viewer_dispatch(ViewerDispatch::new(origin, mount, Some(entry), start)) {
+        let sent = self.kernel.send_viewer_dispatch(ViewerDispatch::new(origin, mount, Some(entry), start)).or_else(|dispatch| self.kernel.send_program_dispatch(dispatch));
+        match sent {
             Ok(reply) => reply.wait().map_err(dispatch_host_error),
             Err(dispatch) => self.finish_in(dispatch.into_start(), lineage),
         }
@@ -2224,10 +2226,25 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return failed,
         };
-        match self.finish(|| self.kernel.start_inbound(&route, headers, raw_body, credential.as_deref())) {
+        match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), None) {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
             Err(error) => dispatch_failed(&error.to_string()),
         }
+    }
+
+    /// The start of an inbound delivery, owning what it reads (P-058 L8): sent to the program's mailbox from a host's
+    /// thread, run in place anywhere else.
+    fn inbound_start<'a>(
+        &self,
+        route: &orbital_core::runtime::inbound::InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<String>,
+    ) -> orbital_core::runtime::kernel::viewer_dispatch::DispatchStart {
+        let kernel = Arc::clone(&self.kernel);
+        let (route, raw_body) = (route.clone(), raw_body.to_string());
+        let headers: Vec<(String, String)> = headers.into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        Box::new(move || kernel.start_inbound(&route, headers.iter().map(|(name, value)| (name.as_str(), value.as_str())), &raw_body, credential.as_deref()))
     }
 
     /// [`Self::deliver_inbound`] for a host that serves one caller at a time (the `orb` command runner): a delivery
@@ -2253,7 +2270,7 @@ impl Host {
         let (sender, receiver) = std::sync::mpsc::channel();
         let failures: Arc<Mutex<Vec<String>>> = Arc::default();
         self.inbound_waiters.lock().push((route.clone(), sender, failures.clone()));
-        let outcomes = match self.finish(|| self.kernel.start_inbound(&route, headers, raw_body, credential.as_deref())) {
+        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), None) {
             Ok(outcomes) => outcomes,
             Err(error) => {
                 self.inbound_waiters
