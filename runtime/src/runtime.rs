@@ -922,7 +922,7 @@ pub enum LegStart {
 /// The scope an open `.lolo` leg runs in, held while its steps and answer run.
 enum OpenLegScope {
     Request { _scope: LegScope },
-    Completion { _origin: OriginGuard, _parked: Option<orbital_core::runtime::os_host::completion::ParkedScope> },
+    Completion { _origin: OriginGuard, _parked: Option<orbital_core::runtime::kernel::viewer_dispatch::ContextGuard> },
     Plain,
 }
 
@@ -2625,9 +2625,17 @@ impl std::fmt::Debug for Host {
 mod tests {
     use super::*;
 
+    /// What the opener does once it has presented.
+    enum Then {
+        Nothing,
+        Finish(i64),
+        Close,
+    }
+
     /// A hosted guest whose `PRESENT` starts nothing and whose later `FINISH` emits `BOUND { requestId }`; the opener presents
-    /// with `present_options` (the dispatch options besides `guest`), then finishes with `finish_id`, and answers its row.
-    fn reply_guest(present_payload: serde_json::Value, present_options: serde_json::Value, finish_id: Option<i64>) -> serde_json::Value {
+    /// with `present_options` (the dispatch options besides `guest`), then finishes, closes the guest or does nothing, and
+    /// answers its row.
+    fn reply_guest(present_payload: serde_json::Value, present_options: serde_json::Value, then: Then) -> serde_json::Value {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let guest = serde_json::json!({
             "name": "BindGuest", "typeContractVersion": 1,
@@ -2658,7 +2666,7 @@ mod tests {
             "name": "Opener", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Opener",
-                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "reply", "type": "string" }, { "name": "failed", "type": "string" }] },
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "reply", "type": "string" }, { "name": "failed", "type": "string" }, { "name": "closed", "type": "string" }, { "name": "closeFailed", "type": "string" }] },
                 "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "declared"] }] },
                 "traits": [{
                     "name": "Opener", "linkedEntity": "Box",
@@ -2666,7 +2674,8 @@ mod tests {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
                             { "key": "OPENED", "name": "Opened" }, { "key": "ANSWERED", "name": "Answered" }, { "key": "FAILED", "name": "Failed" },
-                            { "key": "FIN", "name": "Fin", "payloadSchema": [{ "name": "n", "type": "number", "required": true }] }, { "key": "FINISHED", "name": "Finished" }],
+                            { "key": "FIN", "name": "Fin", "payloadSchema": [{ "name": "n", "type": "number", "required": true }] }, { "key": "FINISHED", "name": "Finished" },
+                            { "key": "CLOSE", "name": "Close" }, { "key": "CLOSED", "name": "Closed" }, { "key": "CLOSE_FAILED", "name": "CloseFailed" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [
@@ -2674,7 +2683,11 @@ mod tests {
                                 ["program/dispatch", "Binds.Binder.PRESENT", present_payload, options, { "key": "present", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "FIN", "effects": [["program/dispatch", "Binds.Binder.FINISH", { "requestId": "@payload.n" }, { "guest": "@entity.guest" }, { "key": "finish", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [] },
-                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.reply", ["object/get", "@payload.result.reply", "event", "none"]]] },
+                            { "from": "idle", "to": "idle", "event": "CLOSE", "effects": [["program/close", "@entity.guest", { "emit": { "success": "CLOSED", "failure": "CLOSE_FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "CLOSED", "effects": [["set", "@entity.closed", "yes"]] },
+                            { "from": "idle", "to": "idle", "event": "CLOSE_FAILED", "effects": [["set", "@entity.closeFailed", ["json/stringify", "@payload"]]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "guard": ["!=", ["object/get", "@payload.result", "reply", null], null], "effects": [["set", "@entity.reply", ["object/get", "@payload.result.reply", "event", "none"]]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "guard": ["=", ["object/get", "@payload.result", "reply", null], null], "effects": [["set", "@entity.reply", "unawaited"]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failed", ["json/stringify", "@payload"]]] }]
                     }
                 }]
@@ -2686,8 +2699,14 @@ mod tests {
         let snapshot = || serde_json::to_value(&runtime.kernel.snapshot_trait("Opener", Some("default")).entity).unwrap();
         let settled = |e: &serde_json::Value| e["reply"].is_string() || e["failed"].as_str().is_some_and(|f| !f.is_empty());
         std::thread::sleep(std::time::Duration::from_millis(200));
-        if let Some(n) = finish_id {
-            runtime.dispatch("Opener", "default", "FIN", serde_json::from_value(serde_json::json!({ "n": n })).unwrap()).unwrap();
+        match then {
+            Then::Nothing => {}
+            Then::Finish(n) => {
+                runtime.dispatch("Opener", "default", "FIN", serde_json::from_value(serde_json::json!({ "n": n })).unwrap()).unwrap();
+            }
+            Then::Close => {
+                runtime.dispatch("Opener", "default", "CLOSE", Value::Null).unwrap();
+            }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -2831,21 +2850,39 @@ mod tests {
 
     #[test]
     fn a_guest_dispatch_waiting_on_a_reply_answers_when_a_later_dispatch_emits_it_for_the_same_request() {
-        let entity = reply_guest(serde_json::json!({ "requestId": 7 }), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 3000 } }), Some(7));
+        let entity = reply_guest(serde_json::json!({ "requestId": 7 }), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 3000 } }), Then::Finish(7));
         assert_eq!(entity["reply"], "BOUND", "the later BOUND for request 7 answered the presentation: {entity}");
     }
 
     #[test]
     fn control_a_reply_for_another_request_does_not_answer_and_the_wait_fails_at_its_timeout() {
-        let entity = reply_guest(serde_json::json!({ "requestId": 7 }), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 600 } }), Some(8));
+        let entity = reply_guest(serde_json::json!({ "requestId": 7 }), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 600 } }), Then::Finish(8));
         assert!(entity["reply"].is_null(), "BOUND for request 8 is not the reply to request 7: {entity}");
         assert!(entity["failed"].as_str().unwrap_or_default().contains("no BOUND"), "the wait ends at its timeout and says so: {entity}");
     }
 
     #[test]
     fn edge_a_reply_wait_whose_payload_lacks_the_match_field_is_refused() {
-        let entity = reply_guest(serde_json::json!({}), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 3000 } }), None);
+        let entity = reply_guest(serde_json::json!({}), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 3000 } }), Then::Nothing);
         assert!(entity["failed"].as_str().unwrap_or_default().contains("requestId"), "{entity}");
+    }
+
+    /// EXEC-CONC-7 (waits survey D8): a dispatch awaiting a guest's reply fails naming the guest's end once the guest is
+    /// closed, within `reply_guest`'s 5 s bound and long before its 30 s `timeoutMs`.
+    #[test]
+    fn a_reply_wait_on_a_guest_closed_meanwhile_fails_naming_the_guests_end() {
+        let entity = reply_guest(serde_json::json!({ "requestId": 7 }), serde_json::json!({ "reply": { "events": ["BOUND"], "match": "requestId", "timeoutMs": 30000 } }), Then::Close);
+        assert_eq!(entity["closed"], "yes", "the guest did not close: {entity}");
+        let failed = entity["failed"].as_str().unwrap_or_default();
+        assert!(failed.contains("closed") && !failed.contains("no BOUND"), "the wait did not fail naming the guest's end: {entity}");
+    }
+
+    /// Control: the same guest closed with no reply awaited closes, and the presentation was answered.
+    #[test]
+    fn control_a_guest_with_no_reply_awaited_closes() {
+        let entity = reply_guest(serde_json::json!({ "requestId": 7 }), serde_json::json!({}), Then::Close);
+        assert_eq!(entity["closed"], "yes", "{entity}");
+        assert_eq!(entity["reply"], "unawaited", "{entity}");
     }
 
     /// A guest program whose `boot` singleton `Sender` sends `TOUCH` per key to the keyed row `Line`; a row touched again
