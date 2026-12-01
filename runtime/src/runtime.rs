@@ -1170,7 +1170,7 @@ pub struct Host {
     live_tx: broadcast::Sender<LiveBroadcastItem>,
     /// Each client's numbered live frames, kept across its streams so a reopened stream resumes (`program/live { since }`).
     live_mail: live_replay::LiveMailboxes,
-    /// Hook deliveries waiting for an answer a later completion dispatch carries ([`Self::deliver_inbound_awaiting`]).
+    /// Hook deliveries waiting for an answer a later dispatch carries ([`Self::deliver_inbound_awaiting`]).
     inbound_waiters: InboundWaiters,
     /// Background ticks between their dispatch and the hand-off of their outcomes to `inbound_waiters`: a delivery waiting on a tick is not unanswered while its answer is in flight.
     ticks_in_flight: std::sync::atomic::AtomicUsize,
@@ -1635,9 +1635,6 @@ impl Host {
             self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let started = self.kernel.start_dispatch_tick(&trait_name, None, &tick);
             let finished = self.finish(started);
-            if let Ok(outcomes) = &finished {
-                feed_inbound_waiters(&self.inbound_waiters, outcomes);
-            }
             self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             match finished {
                 Ok(outcomes) => {
@@ -2025,8 +2022,21 @@ impl Host {
         self.trace.log.lock().iter().cloned().collect()
     }
 
-    /// Run a started dispatch to its end with the native host, recording its trace when tracing is on.
+    /// Run a started dispatch to its end with the native host, recording its trace when tracing is on; a hook delivery
+    /// waiting for its answer hears it from whichever dispatch carries it.
     fn finish(
+        &self,
+        started: Result<Progress<DispatchOutcomes>, DispatchError>,
+    ) -> Result<DispatchOutcomes, HostError> {
+        let finished = self.run_to_end(started);
+        if let Ok(outcomes) = &finished {
+            feed_inbound_waiters(&self.inbound_waiters, outcomes);
+        }
+        finished
+    }
+
+    /// [`Self::finish`] without telling waiting hook deliveries: for a delivering dispatch, which reads its own answer.
+    fn run_to_end(
         &self,
         started: Result<Progress<DispatchOutcomes>, DispatchError>,
     ) -> Result<DispatchOutcomes, HostError> {
@@ -2093,7 +2103,7 @@ impl Host {
         let started = self
             .kernel
             .start_inbound(&route, headers, raw_body, credential.as_deref());
-        match self.finish(started) {
+        match self.run_to_end(started) {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
             Err(error) => dispatch_failed(&error.to_string()),
         }
@@ -2125,7 +2135,7 @@ impl Host {
         let started = self
             .kernel
             .start_inbound(&route, headers, raw_body, credential.as_deref());
-        let outcomes = match self.finish(started) {
+        let outcomes = match self.run_to_end(started) {
             Ok(outcomes) => outcomes,
             Err(error) => {
                 self.inbound_waiters
@@ -3620,6 +3630,62 @@ mod tests {
         let (state, unanswered) = go_keyed_hook("silent");
         assert_eq!(state, "done", "{unanswered}");
         assert_eq!(unanswered, serde_json::json!({ "status": 500, "body": "{\"error\":\"inbound-unanswered\"}" }));
+    }
+
+    /// A hook whose handler asks a keyed `program/dispatch` of a sibling's input: the handler answers either inside that
+    /// dispatch's cascade (it listens for what the sibling emits) or from the call's own completion.
+    fn relay_program(answer_in_cascade: bool) -> orbital_core::OrbitalSchema {
+        let answer = |body: &str| serde_json::json!([["emit", "ASK_ANSWERED", { "status": 200, "body": body }]]);
+        let (on_seen, on_worked) = if answer_in_cascade { (answer("cascade"), serde_json::json!([])) } else { (serde_json::json!([]), answer("completion")) };
+        serde_json::from_value(serde_json::json!({
+            "name": "Relay",
+            "inbound": ["ask"],
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Relay",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Agent", "linkedEntity": "Run",
+                    "emits": [{ "event": "ASK_ANSWERED" }],
+                    "listens": [{ "event": "WORK_DONE", "triggers": "WORK_SEEN", "source": { "kind": "trait", "trait": "Worker" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                        "events": [{ "key": "ASK", "inbound": { "name": "ask", "answers": "ASK_ANSWERED" } }, { "key": "WORK_SEEN" }, { "key": "WORKED" }, { "key": "WORK_FAILED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "waiting", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.WORK", {}, { "key": "work-1", "emit": { "success": "WORKED", "failure": "WORK_FAILED" } }]] },
+                            { "from": "waiting", "to": "waiting", "event": "WORK_SEEN", "effects": on_seen },
+                            { "from": "waiting", "to": "idle", "event": "WORKED", "effects": on_worked },
+                            { "from": "waiting", "to": "idle", "event": "WORK_FAILED", "effects": [["emit", "ASK_ANSWERED", { "status": 500, "body": "@payload.error" }]] }]
+                    }
+                }, {
+                    "name": "Worker", "linkedEntity": "Run",
+                    "emits": [{ "event": "WORK_DONE" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "WORK", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "WORK", "effects": [["emit", "WORK_DONE", {}]] }]
+                    }
+                }]
+            }]
+        }))
+        .expect("the relay program parses")
+    }
+
+    fn await_relay(answer_in_cascade: bool) -> (u16, String) {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(relay_program(answer_in_cascade)).unwrap();
+        let answer = runtime.deliver_inbound_awaiting("ask", [], "{}", Some(std::time::Duration::from_secs(10)));
+        (answer.status, answer.body)
+    }
+
+    #[test]
+    fn an_awaited_hook_answered_inside_a_keyed_program_dispatchs_cascade_reaches_its_caller() {
+        assert_eq!(await_relay(true), (200, "cascade".to_string()));
+    }
+
+    #[test]
+    fn control_an_awaited_hook_answered_by_its_keyed_program_dispatchs_completion_reaches_its_caller() {
+        assert_eq!(await_relay(false), (200, "completion".to_string()));
     }
 
     #[test]
