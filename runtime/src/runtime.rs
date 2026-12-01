@@ -6528,7 +6528,7 @@ mod tests {
             "name": "Opener", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Opener",
-                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "object" }, { "name": "refused", "type": "string" }] },
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "object", "properties": { "emitted": { "type": "array", "items": { "type": "object", "properties": { "event": { "type": "string" } } } } } }, { "name": "refused", "type": "string" }] },
                 "osGrants": { "kernel": [{ "target": "guest", "kinds": kinds }] },
                 "traits": [{
                     "name": "Opener", "linkedEntity": "Box",
@@ -7550,7 +7550,7 @@ mod tests {
         orbital["entity"]["fields"] = serde_json::json!([
             { "name": "id", "type": "string" },
             { "name": "count", "type": "number", "default": 0 },
-            { "name": "items", "type": "array", "default": items }
+            { "name": "items", "type": "array", "items": { "type": "object", "properties": { "k": { "type": "string" } } }, "default": items }
         ]);
         orbital["traits"][0]["stateMachine"]["transitions"][1]["effects"] = serde_json::Value::Array(done);
         // The page shows both fields, so a frame carries them (EXEC-DIST-7: a frame ships only what the browser reads).
