@@ -816,6 +816,16 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         outcomes.extend(host.drain_completions().into_iter().filter_map(|completion| completion.outcomes.ok()).flatten());
         Ok(outcomes)
     }
+
+    fn send_tick_pass(&self) -> Result<(), String> {
+        let host = &self.0;
+        host.send_due_ticks(host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64));
+        if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
+            lolo.ran.clear();
+        }
+        drop(host.drain_completions());
+        Ok(())
+    }
 }
 
 impl Default for HostConfig {
@@ -4885,6 +4895,39 @@ mod tests {
         serde_json::json!({ "name": "Beat", "persistence": "persistent", "collection": "beats", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] })
     }
 
+    // P-058 L4, G-ORBITAL-CORE-290: an unwatched guest's tick pass sends each due tick to the guest kernel's mailbox as a
+    // message of its own, which parks on a call it must wait for. Red under the pass that ran every due tick in place
+    // inside its own message, which cannot park, so a tick whose store call had to wait was refused on the box.
+    #[test]
+    fn an_unwatched_guests_due_tick_is_a_message_of_the_guests_kernel() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost;
+        use orbital_core::runtime::kernel::owners::GuestTickSent;
+        use orbital_core::runtime::kernel::schedule::Schedule;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(serde_json::from_value(row_ticking_program(stored_beats(), false)).unwrap()).unwrap();
+        host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
+        let schedule = Schedule::new();
+        schedule.run_free();
+        host.kernel.follow_schedule(schedule.clone(), "guest");
+        let guest: Arc<dyn GuestHost> = Arc::new(GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live())));
+        let until = |what: &str, ready: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "never reached: {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let passes = || schedule.passed().iter().filter(|point| point.starts_with("guest:message:guest-tick-pass")).count();
+        assert_eq!(host.kernel.send_guest_tick_pass("g", &guest), GuestTickSent::Sent, "the first pass only captures the clock");
+        until("the first pass ran", &|| passes() == 1 && !host.kernel.owner_work_in_flight());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(host.kernel.send_guest_tick_pass("g", &guest), GuestTickSent::Sent);
+        let logs = || host.persistence.list("Log").unwrap().len();
+        until("the due tick ran as the guest kernel's message", &|| {
+            schedule.passed().iter().any(|point| point == "guest:message:due-tick:Pulse:beat") && logs() == 1 && !host.kernel.owner_work_in_flight()
+        });
+    }
+
     #[test]
     fn a_tick_run_by_a_lolo_leg_covers_the_rows_its_native_run_covers() {
         let native = tick_answers(row_ticking_program(stored_beats(), false), &[1.0, 2.0], false);
@@ -5220,36 +5263,66 @@ mod tests {
         assert_eq!(keeper_leg_emits(true), native);
     }
 
+    /// `steps`, each a `(guest, request)`, committed into a guest one after another as a `.lolo` kernel commits them: each
+    /// keyed and routed, so the opener's turn never waits on the guest in place (G-ORBITAL-CORE-290), the next run on
+    /// the success of the one before and `then` on the last's. The first step's effect, and the events and transitions
+    /// that carry the rest.
+    fn committed_chain(name: &str, steps: &[(&str, serde_json::Value)], then: serde_json::Value) -> (serde_json::Value, Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let event = |at: usize| format!("{}_{at}", name.to_uppercase());
+        let commit = |at: usize| {
+            let (guest, request) = &steps[at];
+            serde_json::json!(["kernel/commit", guest, request, { "key": format!("{name}-{at}"), "emit": { "success": event(at), "failure": "FAILED" } }])
+        };
+        let events = (0..steps.len()).map(|at| serde_json::json!({ "key": event(at), "name": event(at) })).collect();
+        let transitions = (0..steps.len())
+            .map(|at| {
+                let next = if at + 1 < steps.len() { commit(at + 1) } else { then.clone() };
+                serde_json::json!({ "from": "idle", "to": "idle", "event": event(at), "effects": [next] })
+            })
+            .collect();
+        (commit(0), events, transitions)
+    }
+
     /// The keeper program opened as a `.lolo`-kernel split guest by an opener that runs it through the operators a
     /// `.lolo` kernel uses: INIT kept with `kernel/commit` (the boot), then a viewer's READ leg (begin, one step in the leg,
     /// finish). The events the leg answers.
     fn keeper_through_the_operators() -> Vec<String> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let transitions = serde_json::json!([
-                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": [
-                            ["set", "@entity.guest", "@payload.value.guest"],
-                            ["kernel/commit", "@payload.value.guest", { "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} }, { "emit": { "failure": "FAILED" } }],
-                            ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "$MOUNT", "mount": [], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "MOUNT_BEGUN", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "MOUNT_BEGUN", "effects": [
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "MOUNTED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "MOUNTED", "effects": [
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "BEGUN", "effects": [
-                            ["kernel/commit", "@entity.guest", { "trait": "Keeper", "from": "idle", "event": "READ", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" }, { "emit": { "failure": "FAILED" } }],
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
-                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]);
+        let (boot, boot_events, boot_transitions) = committed_chain(
+            "boot",
+            &[("@payload.value.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} }))],
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "$MOUNT", "mount": [], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "MOUNT_BEGUN", "failure": "FAILED" } }]),
+        );
+        let (read, read_events, read_transitions) = committed_chain(
+            "read",
+            &[("@entity.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "READ", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" }))],
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@entity.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]),
+        );
+        let mut transitions = vec![
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], boot] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "MOUNT_BEGUN", "effects": [
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "MOUNTED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "MOUNTED", "effects": [
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], read] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] })];
+        transitions.extend(boot_transitions);
+        transitions.extend(read_transitions);
+        let mut events = vec![serde_json::json!({ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }),
+                        serde_json::json!({ "key": "OPENED", "name": "Opened" }), serde_json::json!({ "key": "MOUNT_BEGUN", "name": "Mount begun" }), serde_json::json!({ "key": "MOUNTED", "name": "Mounted" }), serde_json::json!({ "key": "BEGUN", "name": "Begun" }), serde_json::json!({ "key": "FINISHED", "name": "Finished" }), serde_json::json!({ "key": "FAILED", "name": "Failed" })];
+        events.extend(boot_events);
+        events.extend(read_events);
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Opener",
-                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "stepped", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "leg", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "stepped", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
                 "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
-                    "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
-                        { "key": "OPENED", "name": "Opened" }, { "key": "MOUNT_BEGUN", "name": "Mount begun" }, { "key": "MOUNTED", "name": "Mounted" }, { "key": "BEGUN", "name": "Begun" }, { "key": "FINISHED", "name": "Finished" }, { "key": "FAILED", "name": "Failed" }],
+                    "events": events,
                     "transitions": transitions
                 } }]
             }]
@@ -5333,38 +5406,50 @@ mod tests {
 
     fn mount_keeper_steps_of(program: serde_json::Value, lolo: bool) -> Vec<(String, String)> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let step = |guest: &str, request: serde_json::Value| serde_json::json!(["kernel/commit", guest, request, { "emit": { "failure": "FAILED" } }]);
+        let (boot, boot_events, boot_transitions) = committed_chain(
+            "boot",
+            &[("@payload.value.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} }))],
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "lolo": "begin", "key": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]),
+        );
+        let (leg, leg_events, leg_transitions) = committed_chain(
+            "leg",
+            &[
+                ("@entity.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
+                ("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@entity.leg", "entityId": "@entity.legRow" })),
+            ],
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@entity.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]),
+        );
         let effects = if lolo {
-            serde_json::json!([
-                ["set", "@entity.guest", "@payload.value.guest"],
-                step("@payload.value.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} })),
-                ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]])
+            serde_json::json!([["set", "@entity.guest", "@payload.value.guest"], boot])
         } else {
             serde_json::json!([
                 ["set", "@entity.guest", "@payload.value.guest"],
-                ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]])
+                ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "key": "native", "emit": { "success": "FINISHED", "failure": "FAILED" } }]])
         };
+        let mut transitions = vec![
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": effects }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "BOOTED", "effects": [
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Keeper", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], ["set", "@entity.legRow", "@payload.value.run.entityId"], leg] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] })];
+        transitions.extend(boot_transitions);
+        transitions.extend(leg_transitions);
+        let mut events = vec![serde_json::json!({ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }),
+                        serde_json::json!({ "key": "OPENED", "name": "Opened" }), serde_json::json!({ "key": "BOOTED", "name": "Booted" }), serde_json::json!({ "key": "BEGUN", "name": "Begun" }), serde_json::json!({ "key": "FINISHED", "name": "Finished" }), serde_json::json!({ "key": "FAILED", "name": "Failed" })];
+        events.extend(boot_events);
+        events.extend(leg_events);
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Opener",
-                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "leg", "type": "string" }, { "name": "legRow", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
                 "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
-                    "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
-                        { "key": "OPENED", "name": "Opened" }, { "key": "BOOTED", "name": "Booted" }, { "key": "BEGUN", "name": "Begun" }, { "key": "FINISHED", "name": "Finished" }, { "key": "FAILED", "name": "Failed" }],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": effects },
-                        { "from": "idle", "to": "idle", "event": "BOOTED", "effects": [
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Keeper", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "BEGUN", "effects": [
-                            step("@entity.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
-                            step("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
-                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]
+                    "events": events,
+                    "transitions": transitions
                 } }]
             }]
         }))
@@ -5507,43 +5592,60 @@ mod tests {
     /// The delivered keeper's mount leg steps after its boot: native, or the boot and the leg through the operators.
     fn delivered_keeper_steps(lolo: bool) -> Vec<(String, String)> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let step = |guest: &str, request: serde_json::Value| serde_json::json!(["kernel/commit", guest, request, { "emit": { "failure": "FAILED" } }]);
         let leg = serde_json::json!({ "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" });
+        let mut begin = leg.clone();
+        begin["guest"] = serde_json::json!("@entity.guest");
+        begin["lolo"] = serde_json::json!("begin");
+        begin["key"] = serde_json::json!("begin");
+        begin["emit"] = serde_json::json!({ "success": "BEGUN", "failure": "FAILED" });
+        let (boot, boot_events, boot_transitions) = committed_chain(
+            "boot",
+            &[
+                ("@payload.value.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "event": "INIT", "payload": {} })),
+                ("@entity.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "event": "INIT", "payload": {} })),
+                ("@entity.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "delivery": { "at": 0 }, "emitter": "Asker", "payload": {} })),
+                ("@entity.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 1 }, "emitter": "Answerer", "payload": {} })),
+            ],
+            serde_json::json!(["program/dispatch", "", {}, begin]),
+        );
+        let (leg_step, leg_events, leg_transitions) = committed_chain(
+            "leg",
+            &[
+                ("@entity.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
+                ("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@entity.leg", "entityId": "@entity.legRow" })),
+            ],
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@entity.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]),
+        );
         let opened = if lolo {
-            let mut begin = leg.clone();
-            begin["lolo"] = serde_json::json!("begin");
-            begin["emit"] = serde_json::json!({ "success": "BEGUN", "failure": "FAILED" });
-            serde_json::json!([
-                ["set", "@entity.guest", "@payload.value.guest"],
-                step("@payload.value.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "event": "INIT", "payload": {} })),
-                step("@payload.value.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "event": "INIT", "payload": {} })),
-                step("@payload.value.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "delivery": { "at": 0 }, "emitter": "Asker", "payload": {} })),
-                step("@payload.value.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 1 }, "emitter": "Answerer", "payload": {} })),
-                ["program/dispatch", "", {}, begin]])
+            serde_json::json!([["set", "@entity.guest", "@payload.value.guest"], boot])
         } else {
             let mut native = leg.clone();
+            native["key"] = serde_json::json!("native");
             native["emit"] = serde_json::json!({ "success": "FINISHED", "failure": "FAILED" });
             serde_json::json!([["set", "@entity.guest", "@payload.value.guest"], ["program/dispatch", "", {}, native]])
         };
+        let mut transitions = vec![
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": opened }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], ["set", "@entity.legRow", "@payload.value.run.entityId"], leg_step] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] })];
+        transitions.extend(boot_transitions);
+        transitions.extend(leg_transitions);
+        let mut events = vec![serde_json::json!({ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }),
+                        serde_json::json!({ "key": "OPENED", "name": "Opened" }), serde_json::json!({ "key": "BEGUN", "name": "Begun" }), serde_json::json!({ "key": "FINISHED", "name": "Finished" }), serde_json::json!({ "key": "FAILED", "name": "Failed" })];
+        events.extend(boot_events);
+        events.extend(leg_events);
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Opener",
-                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "leg", "type": "string" }, { "name": "legRow", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
                 "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
-                    "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
-                        { "key": "OPENED", "name": "Opened" }, { "key": "BEGUN", "name": "Begun" }, { "key": "FINISHED", "name": "Finished" }, { "key": "FAILED", "name": "Failed" }],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": opened },
-                        { "from": "idle", "to": "idle", "event": "BEGUN", "effects": [
-                            step("@entity.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
-                            step("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
-                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]
+                    "events": events,
+                    "transitions": transitions
                 } }]
             }]
         }))
