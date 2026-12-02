@@ -780,7 +780,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                                 "clientId": client,
                                 "target": "origin",
                                 "orbitalName": dispatch.orbital_name,
-                                "request": orbital_core::json_value::value_to_json(&dispatch.request),
+                                "request": &dispatch.request,
                                 "response": dispatch.response,
                             })
                         }
@@ -1584,7 +1584,6 @@ impl Host {
             live_send(&self.live_tx, item);
         }
     }
-    }
 
     /// Why the credential store `ALMADAR_CREDENTIAL_MASTER_KEY` asks for could not be opened, when it could not.
     pub fn credential_store_failure(&self) -> Option<&str> {
@@ -1952,6 +1951,7 @@ impl Host {
 
     /// Start a dispatch with `start` in this host's scope for it and run it to its end with the native host, recording
     /// its trace when tracing is on.
+    #[cfg(test)]
     fn finish(
         &self,
         start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
@@ -2412,7 +2412,7 @@ mod tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Binder" }] }]
             }]
         });
-        let mut options = serde_json::json!({ "guest": "@payload.result.guest" });
+        let mut options = serde_json::json!({ "guest": "@payload.value.guest" });
         if let (Some(into), Some(extra)) = (options.as_object_mut(), present_options.as_object()) {
             into.extend(extra.clone());
         }
@@ -2433,15 +2433,15 @@ mod tests {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [
-                                ["set", "@entity.guest", "@payload.result.guest"],
+                                ["set", "@entity.guest", "@payload.value.guest"],
                                 ["program/dispatch", "Binds.Binder.PRESENT", present_payload, options, { "key": "present", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "FIN", "effects": [["program/dispatch", "Binds.Binder.FINISH", { "requestId": "@payload.n" }, { "guest": "@entity.guest" }, { "key": "finish", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [] },
                             { "from": "idle", "to": "idle", "event": "CLOSE", "effects": [["program/close", "@entity.guest", { "emit": { "success": "CLOSED", "failure": "CLOSE_FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "CLOSED", "effects": [["set", "@entity.closed", "yes"]] },
                             { "from": "idle", "to": "idle", "event": "CLOSE_FAILED", "effects": [["set", "@entity.closeFailed", ["json/stringify", "@payload"]]] },
-                            { "from": "idle", "to": "idle", "event": "ANSWERED", "guard": ["!=", ["object/get", "@payload.result", "reply", null], null], "effects": [["set", "@entity.reply", ["object/get", "@payload.result.reply", "event", "none"]]] },
-                            { "from": "idle", "to": "idle", "event": "ANSWERED", "guard": ["=", ["object/get", "@payload.result", "reply", null], null], "effects": [["set", "@entity.reply", "unawaited"]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "guard": ["!=", ["object/get", "@payload.value", "reply", null], null], "effects": [["set", "@entity.reply", ["object/get", "@payload.value.reply", "event", "none"]]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "guard": ["=", ["object/get", "@payload.value", "reply", null], null], "effects": [["set", "@entity.reply", "unawaited"]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failed", ["json/stringify", "@payload"]]] }]
                     }
                 }]
@@ -3254,7 +3254,7 @@ mod tests {
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/live", {}, { "key": "feed", "emit": { "onMessage": "ITEM", "failure": "LIVE_FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPEN_UNKEYED", "effects": [["program/live", {}, { "emit": { "onMessage": "ITEM", "failure": "LIVE_FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "STOP", "effects": [["cancel-call", "feed"]] },
-                            { "from": "idle", "to": "idle", "event": "ITEM", "effects": [["set", "@entity.seen", ["str/concat", "@entity.seen", "@payload.event"]]] },
+                            { "from": "idle", "to": "idle", "event": "ITEM", "effects": [["set", "@entity.seen", ["str/concat", "@entity.seen", "@payload.value.event"]]] },
                             { "from": "idle", "to": "idle", "event": "LIVE_FAILED", "effects": [["set", "@entity.error", "@payload.error"]] }
                         ]
                     }
@@ -3652,7 +3652,7 @@ mod tests {
         );
         server.mount_client("tab-1", "Clock", vec!["Pulse".to_string()]);
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Clock", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Pulse", "event": "INIT" }] })).unwrap() else { panic!() };
-        host.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap_or_else(|f| panic!("the mount leg begins: {}", f.message));
+        host.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap_or_else(|f| panic!("the mount leg begins: {}", f.0));
         assert_eq!(
             due(2000),
             [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())],
@@ -3840,7 +3840,7 @@ mod tests {
                         "events": [{ "key": "GO", "name": "Go" }, { "key": "DONE", "name": "Done" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", { "inbound": "@payload.hook", "body": "{}", "headers": {} }, { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.result.status"], ["set", "@entity.body", "@payload.result.body"]] },
+                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.value.status"], ["set", "@entity.body", "@payload.value.body"]] },
                             { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }]
                     }
                 }, {
@@ -5129,17 +5129,17 @@ mod tests {
         let transitions = serde_json::json!([
                         { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                         { "from": "idle", "to": "idle", "event": "OPENED", "effects": [
-                            ["set", "@entity.guest", "@payload.result.guest"],
-                            ["kernel/commit", "@payload.result.guest", { "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} }, { "emit": { "failure": "FAILED" } }],
-                            ["program/dispatch", "", {}, { "guest": "@payload.result.guest", "wire": true, "orbital": "Keep", "event": "$MOUNT", "mount": [], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "MOUNT_BEGUN", "failure": "FAILED" } }]] },
+                            ["set", "@entity.guest", "@payload.value.guest"],
+                            ["kernel/commit", "@payload.value.guest", { "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} }, { "emit": { "failure": "FAILED" } }],
+                            ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "$MOUNT", "mount": [], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "MOUNT_BEGUN", "failure": "FAILED" } }]] },
                         { "from": "idle", "to": "idle", "event": "MOUNT_BEGUN", "effects": [
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.result.leg", "emit": { "success": "MOUNTED", "failure": "FAILED" } }]] },
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "MOUNTED", "failure": "FAILED" } }]] },
                         { "from": "idle", "to": "idle", "event": "MOUNTED", "effects": [
                             ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]] },
                         { "from": "idle", "to": "idle", "event": "BEGUN", "effects": [
-                            ["kernel/commit", "@entity.guest", { "trait": "Keeper", "from": "idle", "event": "READ", "payload": {}, "leg": "@payload.result.leg", "entityId": "@payload.result.run.entityId" }, { "emit": { "failure": "FAILED" } }],
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.result.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result"]]] },
+                            ["kernel/commit", "@entity.guest", { "trait": "Keeper", "from": "idle", "event": "READ", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" }, { "emit": { "failure": "FAILED" } }],
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
                         { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]);
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -5237,13 +5237,13 @@ mod tests {
         let step = |guest: &str, request: serde_json::Value| serde_json::json!(["kernel/commit", guest, request, { "emit": { "failure": "FAILED" } }]);
         let effects = if lolo {
             serde_json::json!([
-                ["set", "@entity.guest", "@payload.result.guest"],
-                step("@payload.result.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} })),
-                ["program/dispatch", "", {}, { "guest": "@payload.result.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]])
+                ["set", "@entity.guest", "@payload.value.guest"],
+                step("@payload.value.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} })),
+                ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]])
         } else {
             serde_json::json!([
-                ["set", "@entity.guest", "@payload.result.guest"],
-                ["program/dispatch", "", {}, { "guest": "@payload.result.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]])
+                ["set", "@entity.guest", "@payload.value.guest"],
+                ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]])
         };
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -5261,10 +5261,10 @@ mod tests {
                         { "from": "idle", "to": "idle", "event": "BOOTED", "effects": [
                             ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Keeper", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
                         { "from": "idle", "to": "idle", "event": "BEGUN", "effects": [
-                            step("@entity.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.result.leg", "entityId": "@payload.result.run.entityId" })),
-                            step("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@payload.result.leg", "entityId": "@payload.result.run.entityId" })),
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.result.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result"]]] },
+                            step("@entity.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
+                            step("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
                         { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]
                 } }]
             }]
@@ -5409,22 +5409,22 @@ mod tests {
     fn delivered_keeper_steps(lolo: bool) -> Vec<(String, String)> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let step = |guest: &str, request: serde_json::Value| serde_json::json!(["kernel/commit", guest, request, { "emit": { "failure": "FAILED" } }]);
-        let leg = serde_json::json!({ "guest": "@payload.result.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" });
+        let leg = serde_json::json!({ "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" });
         let opened = if lolo {
             let mut begin = leg.clone();
             begin["lolo"] = serde_json::json!("begin");
             begin["emit"] = serde_json::json!({ "success": "BEGUN", "failure": "FAILED" });
             serde_json::json!([
-                ["set", "@entity.guest", "@payload.result.guest"],
-                step("@payload.result.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "event": "INIT", "payload": {} })),
-                step("@payload.result.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "event": "INIT", "payload": {} })),
-                step("@payload.result.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "delivery": { "at": 0 }, "emitter": "Asker", "payload": {} })),
-                step("@payload.result.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 1 }, "emitter": "Answerer", "payload": {} })),
+                ["set", "@entity.guest", "@payload.value.guest"],
+                step("@payload.value.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "event": "INIT", "payload": {} })),
+                step("@payload.value.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "event": "INIT", "payload": {} })),
+                step("@payload.value.guest", serde_json::json!({ "trait": "Answerer", "from": "idle", "delivery": { "at": 0 }, "emitter": "Asker", "payload": {} })),
+                step("@payload.value.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 1 }, "emitter": "Answerer", "payload": {} })),
                 ["program/dispatch", "", {}, begin]])
         } else {
             let mut native = leg.clone();
             native["emit"] = serde_json::json!({ "success": "FINISHED", "failure": "FAILED" });
-            serde_json::json!([["set", "@entity.guest", "@payload.result.guest"], ["program/dispatch", "", {}, native]])
+            serde_json::json!([["set", "@entity.guest", "@payload.value.guest"], ["program/dispatch", "", {}, native]])
         };
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -5440,10 +5440,10 @@ mod tests {
                         { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                         { "from": "idle", "to": "idle", "event": "OPENED", "effects": opened },
                         { "from": "idle", "to": "idle", "event": "BEGUN", "effects": [
-                            step("@entity.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.result.leg", "entityId": "@payload.result.run.entityId" })),
-                            step("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@payload.result.leg", "entityId": "@payload.result.run.entityId" })),
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.result.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result"]]] },
+                            step("@entity.guest", serde_json::json!({ "trait": "Asker", "from": "idle", "delivery": { "at": 0 }, "mount": { "route": "/" }, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
+                            step("@entity.guest", serde_json::json!({ "trait": "Viewer", "from": "idle", "event": "INIT", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" })),
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
                         { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]
                 } }]
             }]
@@ -5542,13 +5542,13 @@ mod tests {
             .into_iter()
             .map(|leg| {
                 if let Some(file) = leg.get("lazyFile") {
-                    return serde_json::json!(["program/lazy", { "guest": "@payload.result.guest", "file": file }, { "emit": { "success": "LEGGED", "failure": "FAILED" } }]);
+                    return serde_json::json!(["program/lazy", { "guest": "@payload.value.guest", "file": file }, { "emit": { "success": "LEGGED", "failure": "FAILED" } }]);
                 }
                 if leg.get("inbound").is_some() {
-                    return serde_json::json!(["program/dispatch", leg, {}, { "guest": "@payload.result.guest" }, { "emit": { "success": "LEGGED", "failure": "FAILED" } }]);
+                    return serde_json::json!(["program/dispatch", leg, {}, { "guest": "@payload.value.guest" }, { "emit": { "success": "LEGGED", "failure": "FAILED" } }]);
                 }
                 let mut options = leg.clone();
-                options["guest"] = serde_json::json!("@payload.result.guest");
+                options["guest"] = serde_json::json!("@payload.value.guest");
                 let address = format!("Split.{}.{}", leg["targetTrait"].as_str().unwrap_or("Back"), leg["event"].as_str().unwrap_or_default());
                 serde_json::json!(["program/dispatch", address, {}, options, { "emit": { "success": "LEGGED", "failure": "FAILED" } }])
             })
@@ -5579,7 +5579,7 @@ mod tests {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", opened_program, open, open_routes]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": opened_effects },
-                            { "from": "idle", "to": "idle", "event": "LEGGED", "effects": [["set", "@entity.legs", ["array/concat", "@entity.legs", [["json/stringify", "@payload.result"]]]]] },
+                            { "from": "idle", "to": "idle", "event": "LEGGED", "effects": [["set", "@entity.legs", ["array/concat", "@entity.legs", [["json/stringify", "@payload.value"]]]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]
                     }
                 }]
@@ -5622,7 +5622,7 @@ mod tests {
         assert!(!opened.is_empty(), "the open answered: {failures:?}");
         let opened: serde_json::Value = serde_json::from_str(&opened).unwrap();
         let legs = entity["legs"].as_array().cloned().unwrap_or_default().iter().map(|leg| serde_json::from_str(leg.as_str().unwrap()).unwrap()).collect();
-        (opened["result"].clone(), legs, failures)
+        (opened["value"].clone(), legs, failures)
     }
 
     /// Each leg's answer of the split program served by a host of its own.
@@ -5983,9 +5983,9 @@ mod tests {
     /// catalog's stage dispatches a viewer's press (`program/dispatch address payload { guest }`).
     fn guest_tick_items_after(program: serde_json::Value, then: Option<&str>, wait: std::time::Duration) -> Vec<String> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let mut opened_effects = vec![serde_json::json!(["program/live", { "kind": "guest", "guest": "@payload.result.guest" }, { "key": "guest-ticks", "emit": { "onMessage": "TICKED", "failure": "FAILED" } }])];
+        let mut opened_effects = vec![serde_json::json!(["program/live", { "kind": "guest", "guest": "@payload.value.guest" }, { "key": "guest-ticks", "emit": { "onMessage": "TICKED", "failure": "FAILED" } }])];
         if let Some(address) = then {
-            opened_effects.push(serde_json::json!(["program/dispatch", address, {}, { "guest": "@payload.result.guest", "emit": { "success": "DISPATCHED", "failure": "FAILED" } }]));
+            opened_effects.push(serde_json::json!(["program/dispatch", address, {}, { "guest": "@payload.value.guest", "emit": { "success": "DISPATCHED", "failure": "FAILED" } }]));
         }
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener",
@@ -6003,7 +6003,7 @@ mod tests {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": opened_effects },
-                            { "from": "idle", "to": "idle", "event": "TICKED", "effects": [["set", "@entity.items", ["array/concat", "@entity.items", [["json/stringify", "@payload.rendered"]]]]] },
+                            { "from": "idle", "to": "idle", "event": "TICKED", "effects": [["set", "@entity.items", ["array/concat", "@entity.items", [["json/stringify", "@payload.value.rendered"]]]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failed", ["json/stringify", "@payload"]]] },
                             { "from": "idle", "to": "idle", "event": "DISPATCHED", "effects": [] }]
                     }
@@ -6061,7 +6061,7 @@ mod tests {
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result.rendered"]]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value.rendered"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
                         ]
                     }
@@ -6108,10 +6108,10 @@ mod tests {
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live", "env": env }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result.rendered"]]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value.rendered"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
                         ]
                     }
@@ -6177,9 +6177,9 @@ mod tests {
             }]
         });
         let dispatch_options = if dispatch_keyed {
-            serde_json::json!({ "guest": "@payload.result.guest", "key": "ask-guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } })
+            serde_json::json!({ "guest": "@payload.value.guest", "key": "ask-guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } })
         } else {
-            serde_json::json!({ "guest": "@payload.result.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } })
+            serde_json::json!({ "guest": "@payload.value.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } })
         };
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
@@ -6192,11 +6192,11 @@ mod tests {
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live", "env": { "ORB_GUEST_ENV_PROBE": "demo" } }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["program/dispatch", "PRESENT", {}, dispatch_options]] },
-                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result.emitted"]]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value.emitted"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
                         ]
                     }
@@ -6349,7 +6349,7 @@ mod tests {
                     "name": "Signer", "linkedEntity": "SignBox",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "PRESENTED", "name": "Presented", "payloadSchema": [{ "name": "token", "type": "string", "required": true }] }, { "key": "VERIFIED", "name": "Verified", "payloadSchema": [{ "name": "value", "type": "string" }] }],
+                        "events": [{ "key": "PRESENTED", "name": "Presented", "payloadSchema": [{ "name": "token", "type": "string", "required": true }] }, { "key": "VERIFIED", "name": "Verified" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "PRESENTED", "effects": presented },
                             { "from": "idle", "to": "idle", "event": "VERIFIED", "effects": [sign_in] }
@@ -6379,13 +6379,13 @@ mod tests {
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "NAV", "name": "Nav" }, { "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }, { "name": "token", "type": "string", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "NAVIGATED", "name": "Navigated", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "NAV", "name": "Nav" }, { "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }, { "name": "token", "type": "string", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "NAVIGATED", "name": "Navigated", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["set", "@entity.answer", "@payload.token"], ["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live", "env": { "ORB_GUEST_ENV_PROBE": "demo" } }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"], ["program/dispatch", "Signer.PRESENTED", { "token": "@entity.answer" }, { "guest": "@payload.result.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["program/dispatch", "Signer.PRESENTED", { "token": "@entity.answer" }, { "guest": "@payload.value.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [] },
                             { "from": "idle", "to": "idle", "event": "NAV", "effects": [["program/navigate", { "guest": "@entity.guest", "route": "/me", "remount": true }, { "emit": { "success": "NAVIGATED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "NAVIGATED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result.access"]]] },
+                            { "from": "idle", "to": "idle", "event": "NAVIGATED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value.access"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
                         ]
                     }
@@ -6491,10 +6491,10 @@ mod tests {
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"], ["program/dispatch", "PRESENT", {}, { "guest": "@payload.result.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["program/dispatch", "PRESENT", {}, { "guest": "@payload.value.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [] }
                         ]
@@ -6569,11 +6569,11 @@ mod tests {
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "grants": {}, "program": asked }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["program/dispatch", "ASK", {}, { "guest": "@payload.result.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.seen", "@payload.result"]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["program/dispatch", "ASK", {}, { "guest": "@payload.value.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.seen", "@payload.value"]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.refused", "@payload.error"]] }
                         ]
                     }
@@ -6644,11 +6644,11 @@ mod tests {
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["program/dispatch", "Sayer.SAY", arguments, { "guest": "@payload.result.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result.rendered"]]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["program/dispatch", "Sayer.SAY", arguments, { "guest": "@payload.value.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value.rendered"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
                         ]
                     }
@@ -6806,9 +6806,9 @@ mod tests {
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened" }, { "key": "FAILED", "name": "Failed" }, { "key": "INSPECT", "name": "Inspect" }, { "key": "SEEN", "name": "Seen" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                             { "from": "idle", "to": "idle", "event": "INSPECT", "effects": [["program/inputs", ask, { "emit": { "success": "SEEN", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.result"]]] },
+                            { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
                         ]
                     }
@@ -6931,10 +6931,10 @@ mod tests {
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "result", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"], ["program/dispatch", "LOOK", {}, { "guest": "@payload.result.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["program/dispatch", "LOOK", {}, { "guest": "@payload.value.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [] }
                         ]
@@ -7242,9 +7242,9 @@ mod tests {
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened" }, { "key": "RETURN", "name": "Return" }, { "key": "RETURNED", "name": "Returned" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"], ["set", "@entity.ask", ["object/get", ["array/first", "@payload.result.hostAsks"], "ask", ""]]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["set", "@entity.ask", ["object/get", ["array/first", "@payload.value.hostAsks"], "ask", ""]]] },
                             { "from": "idle", "to": "idle", "event": "RETURN", "effects": [["program/dispatch", returned, {}, { "guest": "@entity.guest", "emit": { "success": "RETURNED", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "RETURNED", "effects": [["set", "@entity.painted", ["json/stringify", "@payload.result.rendered"]]] },
+                            { "from": "idle", "to": "idle", "event": "RETURNED", "effects": [["set", "@entity.painted", ["json/stringify", "@payload.value.rendered"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failed", ["json/stringify", "@payload"]]] }]
                     } }] }]
         })).unwrap();
@@ -7514,7 +7514,7 @@ mod tests {
         .unwrap();
         let made = runtime.kernel.live_items_of(&response, Some("tab-1"));
         assert_eq!(made.len(), 2);
-        let mut kernel_frames = orbital_core::LiveFrames::new("twin", 16);
+        let mut kernel_frames = orbital_core::runtime::kernel::LiveFrames::new("twin", 16);
         for item in made.iter().cloned() {
             kernel_frames.admit(item);
         }
@@ -8001,7 +8001,7 @@ mod tests {
                         { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", "Tickets.Desk.LOOK", { "id": "t1" },
                             { "orbital": "Tickets", "targetTrait": "Desk", "event": "LOOK", "clientId": "tab-1", "wire": true },
                             { "key": "look-1", "emit": { "success": "DONE", "failure": "FAILED" } }]] },
-                        { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.got", ["json/stringify", "@payload.result"]]] },
+                        { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.got", ["json/stringify", "@payload.value"]]] },
                         { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }] } }]
         }));
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -8472,7 +8472,7 @@ mod tests {
     #[test]
     fn a_request_naming_a_reserved_session_is_refused_400_not_session_ended() {
         let runtime = session_host(false);
-        let (_, errors) = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("")).unwrap_err();
+        let (_, errors) = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("$program")).unwrap_err();
         assert_eq!((errors[0]["code"].as_str(), errors[0]["status"].as_u64()), (Some("INVALID_REQUEST"), Some(400)), "{errors}");
     }
 

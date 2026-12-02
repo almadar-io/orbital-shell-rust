@@ -196,11 +196,11 @@ mod tests {
         let kernel = kernel();
         let mail = LiveMailboxes::new();
         let mut stream = mail.open(&kernel, "c1", None, || tx.subscribe(), never);
-        for n in 0..(orbital_core::SENT_KEPT + 40) {
+        for n in 0..(orbital_core::runtime::kernel::SENT_KEPT + 40) {
             let _ = tx.send(item(&format!("E{n}")));
             assert!(frame(&kernel, &mut stream).is_some());
         }
-        assert_eq!(kernel.live_kept("c1") as u64, orbital_core::SENT_KEPT);
+        assert_eq!(kernel.live_kept("c1") as u64, orbital_core::runtime::kernel::SENT_KEPT);
     }
 
     #[test]

@@ -7,7 +7,9 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-SHELL-RUST-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-SHELL-RUST-076`
+Next code: `G-ORBITAL-SHELL-RUST-077`
+
+- **G-ORBITAL-SHELL-RUST-076** [mechanical] — `take_host_dispatches` (`runtime/src/runtime.rs`, the guest-host answer) builds the wire of a live item by hand, `{ kind: "dispatch" | "push", clientId, target, orbitalName, request, response }` or `{ kind: "push", emitted: { event, payload, source } }`, a second shape beside the kernel's `LiveBroadcastItem::frame_value` (`orbital-core` `effects/live_push.rs`, the `program/live` frame). The two can drift (a field added to the kernel's frame is missing from the guest-host's, as `target` and `emitted` already differ in spelling), and the shell decides what a viewer is sent, which the shell must not (CLAUDE.md Boundaries). Fix: the kernel owns one wire for a live item and the shell passes it on. orbital-shell-rust runtime, with orbital-core. Prevention rung: (3) a twin test that the guest-host's items equal `frame_value` of the same item. Severity: medium. Root cause: one-off.
 
 - **G-ORBITAL-SHELL-RUST-075** [mechanical] — The Dioxus audio host loads an `audio/schedule` source only from http(s), `file://` or a bundled asset (`renderers/dioxus/src/audio.rs` `load_audio`); a `data:` URL, which the web host plays through fetch, is refused, so a voice note cannot be heard before it is uploaded (std-voice-recorder's preview). Not reachable today because the native host has no `os/audio-in` answer either (P-052 compromises); it must land with the native microphone. Prevention rung: (3) the verifiers (a twin test of a `data:` source on both hosts). Severity: medium. Root cause: one-off.
 
