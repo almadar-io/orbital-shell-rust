@@ -113,7 +113,8 @@ impl SelfSubstrate {
     /// thread served, so what that dispatch defers in turn completes on the asking tab (EXEC-QUEUE-10).
     fn later(self: &Arc<Self>, op: &str, args: &[Value]) -> orbital_core::runtime::native_host::SubstrateWork {
         let (this, op, args) = (Arc::clone(self), op.to_string(), args.to_vec());
-        let session = this.shared().and_then(|runtime| runtime.kernel.thread_session());
+        // In a program step the asking session is the step's asker (EXEC-FIELD-3), not the program session.
+        let session = this.shared().and_then(|runtime| runtime.kernel.asking_session());
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
         let origin = this
             .shared()
@@ -7368,6 +7369,111 @@ mod tests {
     fn control_the_askers_own_completion_is_still_pushed_once_beside_the_tool_dispatch() {
         let (_runtime, mut live) = tool_painter_asked_by(Some("tab-1"));
         assert_eq!(items_of(&mut live, "DONE").len(), 1);
+    }
+
+    /// A boot trait whose completion step (a program step, as std-mock-seed's chunks are) defers a keyed `program/dispatch`
+    /// that writes a row only a signed-in viewer may create (G-CROSS-966): it runs as whoever asked (EXEC-FIELD-3).
+    fn deferred_guarded_writer() -> orbital_core::OrbitalSchema {
+        deferred_guarded_writer_with(None)
+    }
+
+    /// [`deferred_guarded_writer`] whose write names its request `options`, as std-mock-seed's chunk does.
+    fn deferred_guarded_writer_with(options: Option<serde_json::Value>) -> orbital_core::OrbitalSchema {
+        let write = match options {
+            Some(options) => serde_json::json!(["program/dispatch", "Store.Writer.WRITE", {}, options, { "key": "w1", "emit": { "success": "WROTE", "failure": "REFUSED" } }]),
+            None => serde_json::json!(["program/dispatch", "Store.Writer.WRITE", {}, { "key": "w1", "emit": { "success": "WROTE", "failure": "REFUSED" } }]),
+        };
+        let machine = |states: serde_json::Value, events: serde_json::Value, transitions: serde_json::Value| serde_json::json!({ "states": states, "events": events, "transitions": transitions });
+        serde_json::from_value(serde_json::json!({
+            "name": "Seeding",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Seed",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Seeder", "linkedEntity": "Run",
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "idle", "isInitial": true }]),
+                        serde_json::json!([{ "key": "GO", "name": "Go", "input": true }, { "key": "NEXT", "name": "Next" }, { "key": "WROTE", "name": "Wrote" }, { "key": "REFUSED", "name": "Refused" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                                ["program/dispatch", "Store.Writer.PING", {}, { "key": "p1", "emit": { "success": "NEXT", "failure": "REFUSED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "NEXT", "effects": [write] },
+                            { "from": "idle", "to": "idle", "event": "WROTE", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] }]))
+                }],
+                "pages": [{ "name": "Seed", "path": "", "protocol": "boot", "traits": [{ "ref": "Seeder" }] }]
+            }, {
+                "name": "Store",
+                "entity": { "name": "Kind", "persistence": "persistent", "create_policy": ["!=", "@user.role", "anonymous"],
+                    "fields": [{ "name": "id", "type": "string", "primaryKey": true }] },
+                "traits": [{
+                    "name": "Writer", "linkedEntity": "Kind",
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "idle", "isInitial": true }]),
+                        serde_json::json!([{ "key": "PING", "name": "Ping", "input": true }, { "key": "WRITE", "name": "Write", "input": true }]),
+                        serde_json::json!([{ "from": "idle", "to": "idle", "event": "PING", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "WRITE", "effects": [["persist", "create", "Kind", { "id": "k1" }]] }]))
+                }],
+                "pages": []
+            }]
+        }))
+        .expect("the program parses")
+    }
+
+    /// The `Kind` rows once the deferred write asked by `client` (signed in as `subject` when one is given) has settled.
+    fn kinds_written_for(client: Option<&str>, subject: Option<&str>) -> Vec<String> {
+        kinds_written_with(deferred_guarded_writer(), client, subject)
+    }
+
+    fn kinds_written_with(program: orbital_core::OrbitalSchema, client: Option<&str>, subject: Option<&str>) -> Vec<String> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(program).unwrap();
+        if let (Some(client), Some(subject)) = (client, subject) {
+            sign_in(&runtime, client, subject);
+        }
+        let mut live = runtime.subscribe_live();
+        let mut request = serde_json::json!({ "orbital": "Seed", "targetTrait": "Seeder", "event": "GO" });
+        if let Some(client) = client {
+            request["clientId"] = serde_json::json!(client);
+        }
+        dispatch_request(&runtime, request).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match live.try_recv() {
+                Ok(item) if item.event == "WROTE" || item.event == "REFUSED" => break,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        runtime.persistence.list("Kind").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["id"].as_str().map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn a_boot_steps_deferred_event_request_naming_no_session_writes_as_the_signed_in_viewer_who_asked() {
+        let program = deferred_guarded_writer_with(Some(serde_json::json!({ "orbital": "Store", "targetTrait": "Writer", "event": "WRITE" })));
+        assert_eq!(kinds_written_with(program, Some("s-alice"), Some("alice")), ["k1"]);
+    }
+
+    #[test]
+    fn control_a_boot_steps_deferred_event_request_into_an_unbound_session_writes_as_no_one() {
+        let program = deferred_guarded_writer_with(Some(serde_json::json!({ "orbital": "Store", "targetTrait": "Writer", "event": "WRITE", "clientId": "seed-anonymous", "wire": true })));
+        assert!(kinds_written_with(program, Some("s-alice"), Some("alice")).is_empty());
+    }
+
+    #[test]
+    fn a_boot_steps_deferred_dispatch_writes_as_the_signed_in_viewer_who_asked() {
+        assert_eq!(kinds_written_for(Some("s-alice"), Some("alice")), ["k1"]);
+    }
+
+    #[test]
+    fn control_a_boot_steps_deferred_dispatch_asked_by_an_anonymous_viewer_is_refused() {
+        assert!(kinds_written_for(Some("tab-anon"), None).is_empty());
+    }
+
+    #[test]
+    fn control_a_boot_step_no_viewer_asked_for_defers_its_dispatch_as_no_one() {
+        assert!(kinds_written_for(None, None).is_empty());
     }
 
     fn tool_that_reads_later(dir: &std::path::Path) -> orbital_core::OrbitalSchema {
