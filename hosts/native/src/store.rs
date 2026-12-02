@@ -12,28 +12,13 @@ use orbital_core::runtime::row_query::{
     WriteCapabilities,
 };
 use orbital_core::{PersistenceHandler, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 
 /// Server storage operations; deliberately not a `FetchHandler` — reads go through the kernel's `@read`-enforcing owner.
 pub trait PersistenceAdapter: PersistenceHandler + Send + Sync {
-    /// List entities with filtering
-    fn list_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, String>;
-
     /// Count entities of a given type
     fn count(&self, entity_type: &str) -> Result<usize, String>;
-
-    /// Count entities with filtering
-    fn count_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<usize, String>;
 
     /// Check if an entity exists
     fn exists(&self, entity_type: &str, id: &str) -> Result<bool, String>;
@@ -111,14 +96,6 @@ impl DriverAdapter {
     }
 }
 
-fn row_matches(row: &Value, filter: &HashMap<String, Value>) -> bool {
-    row.as_object().is_some_and(|obj| {
-        filter
-            .iter()
-            .all(|(key, expected)| obj.get(key) == Some(expected))
-    })
-}
-
 impl PersistenceHandler for DriverAdapter {
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
         self.source.create(entity_type, data)
@@ -173,28 +150,8 @@ impl PersistenceAdapter for DriverAdapter {
         self.source.bind_collection(entity_type, collection);
     }
 
-    fn list_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, String> {
-        Ok(self
-            .list(entity_type)?
-            .into_iter()
-            .filter(|row| row_matches(row, filter))
-            .collect())
-    }
-
     fn count(&self, entity_type: &str) -> Result<usize, String> {
         Ok(self.list(entity_type)?.len())
-    }
-
-    fn count_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<usize, String> {
-        Ok(self.list_filtered(entity_type, filter)?.len())
     }
 
     fn exists(&self, entity_type: &str, id: &str) -> Result<bool, String> {
@@ -271,9 +228,6 @@ mod tests {
         assert!(store
             .exists("User", &orbital_core::runtime::row_query::row_id(&minted))
             .unwrap());
-        let active = HashMap::from([("status".to_string(), Value::String("active".into()))]);
-        assert_eq!(store.list_filtered("User", &active).unwrap().len(), 2);
-        assert_eq!(store.count_filtered("User", &active).unwrap(), 2);
         assert_eq!(store.count("User").unwrap(), 4);
         assert_eq!(
             store.get_many("User", &["u1", "u2", "u9"]).unwrap().len(),

@@ -32,7 +32,7 @@ pub enum RunEnd {
 pub fn hold(host: &Host, stop: &std::sync::mpsc::Receiver<()>) -> RunEnd {
     const CHECK: std::time::Duration = std::time::Duration::from_millis(50);
     loop {
-        host.tick_pass(host.monotonic_ms(), orbital_core::Calendar::local_now());
+        host.tick_pass(host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64));
         if host.open_calls().is_empty() && host.kernel().pending_background_ticks().is_empty() && !host.kernel().owner_work_in_flight() {
             return RunEnd::Idle;
         }
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
         let start = host.monotonic_ms();
         for step in 0..5 {
-            host.tick_pass(start + step * 20, orbital_core::Calendar::local_now());
+            host.tick_pass(start + step * 20, orbital_core::Calendar::at(host.kernel().clock_now() as i64));
         }
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"), "the tick read the frame INIT wrote");
     }
@@ -197,7 +197,7 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         let start = host.monotonic_ms();
         for step in 0..5 {
-            host.tick_pass(start + step * 20, orbital_core::Calendar::local_now());
+            host.tick_pass(start + step * 20, orbital_core::Calendar::at(host.kernel().clock_now() as i64));
         }
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"), "a boot trait is endpoint-mounted (EXEC-ENDPOINT-3)");
     }

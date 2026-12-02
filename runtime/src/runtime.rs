@@ -46,6 +46,7 @@ use tokio::sync::broadcast;
 const LIVE_BROADCAST_CAPACITY: usize = 4096;
 
 use super::error::HostError;
+use orbital_core::failure::Refusal;
 use super::store::PersistenceAdapter;
 
 /// Host configuration
@@ -197,7 +198,7 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
             runtime.kernel.session_viewer().is_ok_and(|viewer| runtime.live_item_visible_to(item, &viewer))
         };
         if item.delivered_to(client_id.as_deref(), readable) {
-            return StreamPoll::Item(live_item_value(&item));
+            return StreamPoll::Item(item.frame_value());
         }
     })
 }
@@ -206,7 +207,7 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
 /// opened with `since` resumes after that frame, so what was made while the client had no stream is not lost.
 fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>) -> orbital_core::runtime::native_host::SubstrateSource {
     use orbital_core::runtime::os_host::completion::StreamPoll;
-    let mut mail = runtime.live_mail.open(&client, since.as_deref(), || runtime.subscribe_live(), |session| runtime.kernel.session_ended(session));
+    let mut mail = runtime.live_mail.open(&runtime.kernel, &client, since.as_deref(), || runtime.subscribe_live(), |session| runtime.kernel.session_ended(session));
     let host = Arc::downgrade(runtime);
     let _stream = runtime.kernel.open_session_stream(&client);
     Box::new(move || {
@@ -218,9 +219,9 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
                 runtime.kernel.session_viewer().is_ok_and(|viewer| runtime.live_item_visible_to(item, &viewer))
             })
         };
-        match mail.poll(admit) {
+        match mail.poll(&runtime.kernel, admit) {
             live_replay::MailPoll::Frame(id, item) => {
-                let Value::Object(fields) = live_item_value(&item) else { return StreamPoll::Idle };
+                let Value::Object(fields) = item.frame_value() else { return StreamPoll::Idle };
                 let mut fields = ValueMap::clone(&fields);
                 fields.insert("id".to_string().into(), Value::string(id));
                 StreamPoll::Item(Value::object(fields))
@@ -229,27 +230,6 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
             live_replay::MailPoll::Ended => StreamPoll::Ended,
         }
     })
-}
-
-/// One live item as a `program/live` stream event: `{ event, payload?, source }`, the `/api/events` frame without its
-/// transport fields, or `{ type: dispatch, orbitalName, request, response }` for a dispatch the host ran on its own.
-fn live_item_value(item: &LiveBroadcastItem) -> Value {
-    let mut fields = ValueMap::new();
-    if let Some(dispatch) = &item.dispatch {
-        fields.insert("type".to_string().into(), Value::string("dispatch"));
-        fields.insert("orbitalName".to_string().into(), Value::string(dispatch.orbital_name.clone()));
-        fields.insert("request".to_string().into(), dispatch.request.clone());
-        let response = serde_json::to_value(&dispatch.response).ok().and_then(|json| serde_json::from_value::<Value>(json).ok());
-        fields.insert("response".to_string().into(), response.unwrap_or(Value::Null));
-        return Value::object(fields);
-    }
-    fields.insert("event".to_string().into(), Value::string(item.event.clone()));
-    if let Some(payload) = &item.payload {
-        fields.insert("payload".to_string().into(), payload.clone());
-    }
-    let source = serde_json::to_value(&item.source).ok().and_then(|json| serde_json::from_value::<Value>(json).ok());
-    fields.insert("source".to_string().into(), source.unwrap_or(Value::Null));
-    Value::object(fields)
 }
 
 impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
@@ -308,9 +288,11 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
         let mut pushed = response.clone();
         runtime.kernel.stamp_emitted_sources(&mut pushed);
         runtime.kernel.seal_outcomes(&mut pushed, &outcomes, None, false);
-        stamp_hops(&mut pushed, &outcomes);
-        let ran = HostRan { orbital: None, trait_name, event, payload, entity_id: orbital_core::RUNTIME_SINGLETON };
-        push_host_dispatch(&runtime.live_tx, Some(&runtime.kernel), &ran, pushed, asker.as_deref());
+        pushed.stamp_hops(&outcomes);
+        let ran = orbital_core::HostRan { orbital: None, trait_name, event, payload, entity_id: orbital_core::RUNTIME_SINGLETON };
+        if let Some(item) = runtime.kernel.host_dispatch_item(&ran, pushed, asker.as_deref()) {
+            live_send(&runtime.live_tx, item);
+        }
         serde_json::to_value(&response)
             .and_then(serde_json::from_value)
             .map_err(|e| failure(format!("program/dispatch: the response does not serialize: {e}")))
@@ -456,7 +438,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn mount(&self, route: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
         host.kernel
-            .run_route_mount(route, seeds, None, payload, |started, lineage| host.finish_guest(started, lineage.cloned(), None))
+            .run_route_mount(route, None, seeds, None, payload, |started, lineage| host.finish_guest(started, lineage.cloned(), None))
             .map_err(|e| e.to_string())
     }
 
@@ -537,7 +519,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                         if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
                             lolo.held.remove(&(trait_name.clone(), tick.clone()));
                         }
-                        return Err(failure((format!("program/dispatch: tick {tick} of {trait_name}: {message}"), "EVENT_PROCESSING_ERROR", 500)));
+                        return Err(failure(leg_failure(format!("program/dispatch: tick {tick} of {trait_name}: {message}"), Refusal::EVENT_PROCESSING_ERROR)));
                     }
                 };
                 let mut states: std::collections::BTreeMap<String, String> = host
@@ -560,9 +542,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                 let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
                 host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Tick { trait_name, tick }));
                 return serde_json::from_value(serde_json::json!({ "leg": leg, "run": described, "states": states }))
-                    .map_err(|e| failure((e.to_string(), "EVENT_PROCESSING_ERROR", 500)));
+                    .map_err(|e| failure(leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR)));
             }
-            let parked = host.parked_runs.lock().remove(run).ok_or_else(|| failure((format!("program/dispatch: no held completion {run}"), "INVALID_REQUEST", 400)))?;
+            let parked = host.parked_runs.lock().remove(run).ok_or_else(|| failure(leg_failure(format!("program/dispatch: no held completion {run}"), Refusal::INVALID_REQUEST)))?;
             let states = {
                 let _scope = host.sink.enter_parked(&parked);
                 let traits = host.kernel.orbital_of_trait(&parked.site.trait_name).and_then(|orbital| host.kernel.get_orbital(&orbital)).map(|detail| detail.traits).unwrap_or_default();
@@ -580,7 +562,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
             host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Completion(parked)));
             return serde_json::from_value(serde_json::json!({ "leg": leg, "run": described, "states": states }))
-                .map_err(|e| failure((e.to_string(), "EVENT_PROCESSING_ERROR", 500)));
+                .map_err(|e| failure(leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR)));
         }
         let begun = match self.0.begin_leg(payload, options).map_err(failure)? {
             LegStart::Answered(answered) => {
@@ -589,20 +571,20 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             }
             LegStart::Begun(begun) => begun,
         };
-        if begun.session.is_none() {
-            return Err(failure(("program/dispatch: a .lolo leg names its client (clientId)".to_string(), "INVALID_REQUEST", 400)));
+        if begun.session().is_none() {
+            return Err(failure(leg_failure("program/dispatch: a .lolo leg names its client (clientId)".to_string(), Refusal::INVALID_REQUEST)));
         }
         let request = &begun.request;
         let payload = orbital_core::json_value::value_to_json(&begun.payload);
-        let run = match &begun.run {
-            LegRun::Targeted { delivery: Some(_), .. } | LegRun::Targeted { log: Some(_), .. } => {
+        let run = match &begun.plan {
+            RequestPlan::Targeted { delivery: Some(_), .. } | RequestPlan::Targeted { log: Some(_), .. } => {
                 return Err(failure(("program/dispatch: a leg continuing a delivered dispatch does not run on the .lolo kernel yet".to_string(), "UNSUPPORTED", 400)))
             }
-            LegRun::Input { trait_name } | LegRun::Targeted { trait_name, .. } => serde_json::json!({
+            RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => serde_json::json!({
                 "kind": "targeted", "trait": trait_name, "event": request.event, "payload": payload, "entityId": begun.entity_id }),
-            LegRun::Mount { unseeded, .. } => serde_json::json!({
+            RequestPlan::Mount { unseeded, .. } => serde_json::json!({
                 "kind": "mount", "seeds": unseeded, "route": request.route, "payload": payload, "entityId": begun.entity_id }),
-            LegRun::Discover { handlers, .. } => serde_json::json!({
+            RequestPlan::Discover { handlers, .. } => serde_json::json!({
                 "kind": "discover", "traits": handlers, "event": request.event, "payload": payload, "entityId": begun.entity_id }),
         };
         let traits = self.0.get_orbital(&begun.orbital).map(|detail| detail.traits).unwrap_or_default();
@@ -613,7 +595,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let leg = format!("leg-{}", self.0.leg_count.fetch_add(1, Ordering::SeqCst));
         self.0.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Request(begun)));
         serde_json::from_value(serde_json::json!({ "leg": leg, "run": run, "states": states }))
-            .map_err(|e| failure((e.to_string(), "EVENT_PROCESSING_ERROR", 500)))
+            .map_err(|e| failure(leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR)))
     }
 
     fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>) -> Result<Value, String> {
@@ -704,7 +686,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             errors: vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)],
             message,
         };
-        let open = self.0.legs.lock().remove(leg).ok_or_else(|| failure((format!("program/dispatch: no open leg {leg}"), "INVALID_REQUEST", 400)))?;
+        let open = self.0.legs.lock().remove(leg).ok_or_else(|| failure(leg_failure(format!("program/dispatch: no open leg {leg}"), Refusal::INVALID_REQUEST)))?;
         let _scope = self.0.enter_open_leg(&open.begun).map_err(failure)?;
         match &open.begun {
             LegOf::Request(begun) => self.0.finish_leg(begun, open.outcomes).map_err(failure),
@@ -714,7 +696,6 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             }
             LegOf::Tick { trait_name, tick } => {
                 let host = &self.0;
-                feed_inbound_waiters(&host.inbound_waiters, &open.outcomes);
                 let response = orbital_core::EventResponse::from_process_results(&open.outcomes, "", &orbital_core::tick_event_key(tick));
                 host.broadcast_persisted(&response, None);
                 if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
@@ -723,7 +704,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                 }
                 Ok(serde_json::from_value(serde_json::json!({ "completed": true })).unwrap_or(Value::Null))
             }
-            LegOf::Plain { .. } => Err(failure((format!("program/dispatch: leg {leg} is a plain dispatch; finish it with plain: true"), "INVALID_REQUEST", 400))),
+            LegOf::Plain { .. } => Err(failure(leg_failure(format!("program/dispatch: leg {leg} is a plain dispatch; finish it with plain: true"), Refusal::INVALID_REQUEST))),
         }
     }
 
@@ -827,7 +808,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
-        let mut outcomes: DispatchOutcomes = host.tick_pass_moving(host.monotonic_ms(), orbital_core::Calendar::local_now()).into_iter().flat_map(|(_, moved)| moved).collect();
+        let mut outcomes: DispatchOutcomes = host.tick_pass_moving(host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64)).into_iter().flat_map(|(_, moved)| moved).collect();
         if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
             outcomes.extend(std::mem::take(&mut lolo.ran));
         }
@@ -879,6 +860,10 @@ impl From<HostConfig> for KernelConfig {
 /// A leg's failure: its message, code and HTTP status.
 pub type LegFailure = (String, &'static str, u16);
 
+fn leg_failure(message: String, refusal: Refusal) -> LegFailure {
+    (message, refusal.code, refusal.status)
+}
+
 /// How a leg's answer is shaped: the browser's view, stream items, framed bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct LegFlags {
@@ -887,30 +872,21 @@ pub struct LegFlags {
     framed: bool,
 }
 
-/// What a leg's dispatch runs (EXEC-DIST): [`Host::begin_leg`] finds it, [`Host::run_leg`] runs it natively (a `.lolo`
-/// kernel may run it instead, stepping the guest), and [`Host::finish_leg`] answers it.
-pub enum LegRun {
-    /// A declared external input of the trait.
-    Input { trait_name: String },
-    /// The event to the trait the request names.
-    Targeted { trait_name: String, delivery: Option<DeliveryRecord>, log: Option<DispatchLog> },
-    /// A mount batch: the seeds asked for, those the session has not already seeded, and the rows it restored.
-    Mount { seeds: Vec<orbital_core::effects::MountSeed>, unseeded: Vec<orbital_core::effects::MountSeed>, restored_rows: ValueMap },
-    /// The event to each trait of the orbital whose held state handles it.
-    Discover { handlers: Vec<String>, held: std::collections::HashMap<String, String> },
+use orbital_core::runtime::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
+
+/// A leg begun: the kernel's opened request (what its dispatch runs: [`Host::run_leg`] runs it natively, a `.lolo`
+/// kernel may step the guest instead, and [`Host::finish_leg`] answers it) and how the answer is shaped.
+pub struct LegBegun {
+    open: RequestRun,
+    flags: LegFlags,
 }
 
-/// A leg begun: its request admitted, its carried states and rows seeded, and what its dispatch runs.
-pub struct LegBegun {
-    pub orbital: String,
-    pub request: orbital_core::EventRequest,
-    pub entity_id: String,
-    pub payload: Value,
-    pub run: LegRun,
-    session: Option<String>,
-    flags: LegFlags,
-    /// The admitted session, held for the leg's life: a scratch session's frames go when it drops.
-    _admitted: orbital_core::runtime::kernel::RequestSession,
+impl std::ops::Deref for LegBegun {
+    type Target = RequestRun;
+
+    fn deref(&self) -> &RequestRun {
+        &self.open
+    }
 }
 
 /// An events request answered before any dispatch, or begun.
@@ -922,14 +898,14 @@ pub enum LegStart {
 /// The scope an open `.lolo` leg runs in, held while its steps and answer run.
 enum OpenLegScope {
     Request { _scope: LegScope },
-    Completion { _origin: OriginGuard, _parked: Option<orbital_core::runtime::kernel::viewer_dispatch::ContextGuard> },
+    Completion { _origin: OriginGuard, _parked: Option<orbital_core::runtime::kernel::viewer_dispatch::RunEntry> },
     Plain,
 }
 
 /// The origin, session and locale a begun leg runs in, held while it runs.
 pub struct LegScope {
     _origin: OriginGuard,
-    _session: Option<orbital_core::runtime::kernel::SessionGuard>,
+    _session: Option<orbital_core::runtime::kernel::SessionEntry>,
     _locale: Option<orbital_core::runtime::kernel::LocaleGuard>,
 }
 
@@ -992,8 +968,15 @@ fn origin_entered(slot: &Arc<RwLock<std::collections::HashMap<std::thread::Threa
 fn dispatch_host_error(error: DispatchError) -> HostError {
     match error {
         DispatchError::Kernel(e) => host_error(e),
-        DispatchError::Resume(e) => HostError::Internal(e.to_string()),
+        other => HostError::Refused { message: other.to_string(), refusal: other.refusal(), kind: other.failure_kind() },
     }
+}
+
+/// An inbound delivery whose dispatch failed: the failure's `(code, status)` and `kind` as every host names them.
+fn inbound_dispatch_failed(error: &HostError) -> orbital_core::runtime::inbound::InboundAnswer {
+    let refusal = error.refusal();
+    let body = serde_json::json!({ "error": error.to_string(), "code": refusal.code, "kind": error.kind().as_str() });
+    orbital_core::runtime::inbound::InboundAnswer { status: refusal.status, body: body.to_string(), stderr: None, headers: None, exit: None }
 }
 
 /// A dispatch's stream items in execution order: each outcome's effect results in declaration order, a client effect or
@@ -1032,65 +1015,10 @@ pub struct TraceAsk {
     pub answer: String,
 }
 
-/// Fan the `persist` effect's success emits of `response` out to every other connected `/api/events` client.
-/// A dispatch the host ran on its own: a deferred completion, or the input a `program/dispatch` named.
-struct HostRan<'a> {
-    orbital: Option<String>,
-    trait_name: &'a str,
-    event: &'a str,
-    payload: &'a Value,
-    entity_id: &'a str,
-}
-
-/// The steps the host ran, on a response a tab folds: a tab adopts a client-run trait's state only from a step the host
-/// ran from the state it holds (EXEC-DIST-4).
-fn stamp_hops(response: &mut orbital_core::EventResponse, outcomes: &[(String, ProcessEventResult)]) {
-    let hops = orbital_core::effects::response::TransitionHop::of_outcomes(outcomes);
-    response.transitions = (!hops.is_empty()).then_some(hops);
-}
-
-/// Send the tab whose request caused `ran` the client view of its sealed `response`, as a dispatch it folds
-/// (EXEC-QUEUE-10, EXEC-AGENT-1). With no asking tab, a trait of no orbital, or a completion that stepped nothing a browser
-/// runs ([`RuntimeKernel::completion_push`]), nothing is sent.
-fn push_host_dispatch(
-    tx: &broadcast::Sender<LiveBroadcastItem>,
-    kernel: Option<&RuntimeKernel>,
-    ran: &HostRan<'_>,
-    response: orbital_core::EventResponse,
-    client_id: Option<&str>,
-) {
-    let orbital = ran.orbital.clone().or_else(|| kernel.and_then(|k| k.orbital_of_trait(ran.trait_name)));
-    let (Some(client_id), Some(orbital)) = (client_id, orbital) else {
-        return;
-    };
-    let response = match kernel {
-        Some(kernel) => match kernel.completion_push(ran.trait_name, response) {
-            Some(response) => response,
-            None => return,
-        },
-        None => response,
-    };
-    let (response, payload) = match kernel {
-        Some(kernel) => (kernel.client_view(response), kernel.browser_completion_payload(ran.trait_name, ran.payload)),
-        None => (response, ran.payload.clone()),
-    };
-    live_send(tx, LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, orbital_core::public_entity_id(ran.entity_id), response, client_id));
-}
-
 /// Send `item` to the live broadcast and wake the streams waiting on it (their sources answer `Waiting`).
 fn live_send(tx: &broadcast::Sender<LiveBroadcastItem>, item: LiveBroadcastItem) {
     let _ = tx.send(item);
     orbital_core::runtime::os_host::stream_pump::wake_streams();
-}
-
-fn broadcast_persisted(
-    tx: &broadcast::Sender<LiveBroadcastItem>,
-    response: &orbital_core::EventResponse,
-    client_id: Option<&str>,
-) {
-    for item in LiveBroadcastItem::persisted(response, client_id) {
-        live_send(tx, item);
-    }
 }
 
 fn host_of(
@@ -1169,9 +1097,11 @@ impl EntitySource for PersistenceEntitySource {
             Some(Ok(RowWriteOutcome::Updated { row, .. })) => return Ok(row),
             Some(Ok(RowWriteOutcome::Failed { message })) => return Err(message),
             Some(Err(e)) => return Err(e),
-            Some(Ok(_)) => {}
+            Some(Ok(RowWriteOutcome::NotFound)) => {}
+            Some(Ok(other)) => return Err(format!("update of {entity_type}:{id} answered {other:?}")),
             None => {
-                if self.adapter.update(entity_type, id, data).is_ok() {
+                if self.adapter.find(entity_type, id)?.is_some() {
+                    self.adapter.update(entity_type, id, data)?;
                     return self.adapter.read(entity_type, id);
                 }
             }
@@ -1205,7 +1135,7 @@ impl EntitySource for PersistenceEntitySource {
 
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
         self.adapter
-            .list_filtered(entity_type, &std::collections::HashMap::new())
+            .list(entity_type)
             .map(|rows| rows.into_iter().map(Arc::new).collect())
     }
 
@@ -1263,10 +1193,8 @@ pub struct Host {
     live_tx: broadcast::Sender<LiveBroadcastItem>,
     /// Each client's numbered live frames, kept across its streams so a reopened stream resumes (`program/live { since }`).
     live_mail: live_replay::LiveMailboxes,
-    /// Hook deliveries waiting for an answer a later completion dispatch carries ([`Self::deliver_inbound_awaiting`]).
-    inbound_waiters: InboundWaiters,
-    /// Background ticks between their dispatch and the hand-off of their outcomes to `inbound_waiters`: a delivery waiting on a tick is not unanswered while its answer is in flight.
-    ticks_in_flight: std::sync::atomic::AtomicUsize,
+    /// Background ticks mid-dispatch: a delivery waiting on a tick is not unanswered while its answer is in flight ([`Self::deliver_inbound_awaiting`]).
+    ticks_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     substrate: Arc<SelfSubstrate>,
     /// Why the encrypted credential store a master key asks for could not be opened (the environment answers instead).
     credential_store_failure: Option<String>,
@@ -1325,31 +1253,6 @@ enum LegOf {
     Tick { trait_name: String, tick: String },
 }
 
-/// Hand a later dispatch's outcomes to the hook deliveries waiting for an answer: a delivery the outcomes answer
-/// is answered and leaves, the others collect the cascade's failures.
-fn feed_inbound_waiters(waiters: &InboundWaiters, outcomes: &DispatchOutcomes) {
-    waiters.lock().retain(|(route, answer, failures)| match RuntimeKernel::inbound_late_answer(route, outcomes) {
-        Some(late) => {
-            let _ = answer.send(late);
-            false
-        }
-        None => {
-            failures.lock().extend(RuntimeKernel::cascade_failures(outcomes));
-            true
-        }
-    });
-}
-
-type InboundWaiters = Arc<
-    Mutex<
-        Vec<(
-            orbital_core::runtime::inbound::InboundRoute,
-            std::sync::mpsc::Sender<orbital_core::runtime::inbound::InboundAnswer>,
-            Arc<Mutex<Vec<String>>>,
-        )>,
-    >,
->;
-
 fn declare_persistence_capabilities(
     kernel: &RuntimeKernel,
     persistence: &dyn PersistenceAdapter,
@@ -1380,17 +1283,7 @@ fn declare_persistence_capabilities(
 /// The host's error for a kernel refusal.
 fn host_error(e: KernelError) -> HostError {
     match e {
-        KernelError::TraitNotFound(name) => HostError::TraitNotFound(name),
-        KernelError::Internal(msg) => HostError::Internal(msg),
-        KernelError::PayloadInvalid(msg) => HostError::Validation(msg),
-        e @ (KernelError::LaneHeldByParkedDispatch { .. }
-        | KernelError::UnresolvedProgram { .. }
-        | KernelError::LazyLoad { .. }
-        | KernelError::LanguageData(_)
-        | KernelError::NestedCrossing(_)
-        | KernelError::LoadRefused(_)) => {
-            HostError::Internal(e.to_string())
-        }
+        e => HostError::Refused { message: e.to_string(), refusal: e.refusal(), kind: e.failure() },
     }
 }
 
@@ -1426,11 +1319,12 @@ impl Host {
         kernel_config.substrate_handler =
             Some(Arc::clone(&substrate) as Arc<dyn orbital_core::effects::executor::SubstrateHandler>);
 
-        let kernel = Arc::new(RuntimeKernel::new(
+        let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             entity_source.clone(),
             kernel_config,
-        ));
+        )
+        .shared();
         kernel.set_stateful(true);
         kernel.set_guest_hosting(Arc::new(HostGuests {
             substrate: config.substrate.clone(),
@@ -1452,8 +1346,12 @@ impl Host {
         };
         let (secrets, credential_store_failure) = credentials_with_rows(environment, rows);
         let egress_of = Arc::clone(&kernel);
+        let clock_of = Arc::clone(&kernel);
         let secrets = Arc::new(secrets.with_grant_transport(Arc::new(
-            orbital_core::runtime::credential_transport::TlsFormTransport::new(Arc::new(move || egress_of.egress())),
+            orbital_core::runtime::credential_transport::TlsFormTransport::new(
+                Arc::new(move || egress_of.egress()),
+                Arc::new(move || clock_of.clock_now() as i64),
+            ),
         )));
         let origin_by_thread: Arc<
             RwLock<std::collections::HashMap<std::thread::ThreadId, String>>,
@@ -1502,12 +1400,10 @@ impl Host {
                 None => IoAnswer::Service(Err("the host has stopped".to_string())),
             })
         };
-        let inbound_waiters: InboundWaiters = Arc::default();
         let completion_tap: Arc<Mutex<Option<Vec<orbital_core::step_replay::StepCompletion>>>> = Arc::default();
         let done: Arc<CompletionDone> = {
             let tx = live_tx.clone();
             let stamping = Arc::downgrade(&kernel);
-            let waiters = inbound_waiters.clone();
             let substrate = substrate.clone();
             let tap = completion_tap.clone();
             Arc::new(
@@ -1527,7 +1423,6 @@ impl Host {
                     match result
                 {
                     Ok(outcomes) => {
-                        feed_inbound_waiters(&waiters, &outcomes);
                         let mut response = orbital_core::EventResponse::from_process_results(
                             &outcomes,
                             &site.trait_name,
@@ -1538,16 +1433,12 @@ impl Host {
                             kernel.stamp_emitted_sources(&mut response);
                             let _session = client_id.map(|client| kernel.enter_session(client));
                             kernel.seal_outcomes(&mut response, &outcomes, None, false);
-                        }
-                        broadcast_persisted(&tx, &response, client_id);
-                        if let Some(kernel) = &kernel {
-                            for item in LiveBroadcastItem::program_wide_completion(kernel.program_wide_emits(&response), client_id) {
-                                let _ = tx.send(item);
+                            response.stamp_hops(&outcomes);
+                            let ran = orbital_core::HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: &site.entity_id };
+                            for item in kernel.live_items_of_completion(&ran, response, client_id) {
+                                live_send(&tx, item);
                             }
                         }
-                        stamp_hops(&mut response, &outcomes);
-                        let ran = HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: &site.entity_id };
-                        push_host_dispatch(&tx, kernel.as_deref(), &ran, response, client_id);
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -1557,8 +1448,8 @@ impl Host {
                             %error,
                             "deferred completion dispatch failed",
                         );
-                        for (_, _, failures) in waiters.lock().iter() {
-                            failures.lock().push(format!("{} {event}: {error}", site.trait_name));
+                        if let Some(kernel) = stamping.upgrade() {
+                            kernel.note_inbound_failure(&format!("{} {event}: {error}", site.trait_name));
                         }
                     }
                 }
@@ -1589,9 +1480,8 @@ impl Host {
             persistence,
             entity_source,
             live_tx,
-            live_mail: live_replay::LiveMailboxes::new(LIVE_BROADCAST_CAPACITY),
-            inbound_waiters,
-            ticks_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            live_mail: live_replay::LiveMailboxes::new(),
+            ticks_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             substrate,
             credential_store_failure,
             ticks: Mutex::new(orbital_core::TickClock::from_orbitals(&[])),
@@ -1638,7 +1528,7 @@ impl Host {
     ) -> Result<orbital_core::runtime::kernel::LocaleGuard, HostError> {
         self.kernel
             .enter_locale(locale)
-            .map_err(|e| HostError::Internal(e.to_string()))
+            .map_err(host_error)
     }
 
     /// Register a schema with the runtime
@@ -1669,7 +1559,7 @@ impl Host {
         }
         self.kernel
             .register_schema(schema)
-            .map_err(|e| HostError::Internal(e.to_string()))?;
+            .map_err(host_error)?;
         *self.ticks.lock() = orbital_core::TickClock::from_programs(&self.kernel.registered_programs());
         self.trace.version.fetch_add(1, Ordering::SeqCst);
         *self.host.write() = Arc::new(host_of(
@@ -1690,10 +1580,10 @@ impl Host {
         response: &orbital_core::EventResponse,
         client_id: Option<&str>,
     ) {
-        broadcast_persisted(&self.live_tx, response, client_id);
-        for item in LiveBroadcastItem::program_wide(self.kernel.program_wide_emits(response), client_id) {
+        for item in self.kernel.live_items_of(response, client_id) {
             live_send(&self.live_tx, item);
         }
+    }
     }
 
     /// Why the credential store `ALMADAR_CREDENTIAL_MASTER_KEY` asks for could not be opened, when it could not.
@@ -1760,7 +1650,7 @@ impl Host {
         due
     }
 
-    /// One due tick run here to its end: what it moved is handed to the hook deliveries waiting and broadcast.
+    /// One due tick run here to its end: what it moved is broadcast.
     fn run_due_tick(&self, trait_name: &str, tick: &str) -> Option<DispatchOutcomes> {
         self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
@@ -1768,9 +1658,6 @@ impl Host {
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move || kernel.start_dispatch_tick(&owned_trait, None, &owned_tick));
         let program = &self.kernel;
         let finished = self.finish_sent_by(start, None, None, |dispatch| program.send_program_dispatch(dispatch));
-        if let Ok(outcomes) = &finished {
-            feed_inbound_waiters(&self.inbound_waiters, outcomes);
-        }
         self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match finished {
             Ok(outcomes) => {
@@ -1790,7 +1677,7 @@ impl Host {
         if !args.is_empty() {
             return Err("program/tick: takes no arguments, only its { emit } options".to_string());
         }
-        let ran = self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::local_now());
+        let ran = self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::at(self.kernel.clock_now() as i64));
         let ran: Vec<serde_json::Value> =
             ran.into_iter().map(|(trait_name, tick)| serde_json::json!({ "trait": trait_name, "tick": tick })).collect();
         serde_json::from_value(serde_json::json!({ "ran": ran })).map_err(|e| e.to_string())
@@ -1862,104 +1749,33 @@ impl Host {
     /// An events request up to its dispatch: parsed, refused or released, its session admitted and its carried states
     /// and rows seeded, and what its dispatch runs (EXEC-DIST); a request answered before any dispatch is `Answered`.
     pub fn begin_leg(&self, payload: &Value, options: &ValueMap) -> Result<LegStart, LegFailure> {
-        use orbital_core::EventResponse;
         let json = |key: &str| options.get(key).map(orbital_core::json_value::value_to_json);
         let text = |key: &str| json(key).and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string));
         let flag = |key: &str| json(key).and_then(|v| v.as_bool()).unwrap_or(false);
         let flags = LegFlags { wire: flag("wire"), stream: flag("stream"), framed: flag("framed") };
         let mut request = orbital_core::EventRequest::from_dispatch(orbital_core::json_value::value_to_json(payload), &json)
-            .map_err(|message| (message, "INVALID_REQUEST", 400))?;
+            .map_err(|message| leg_failure(message, Refusal::INVALID_REQUEST))?;
         if request.mount.is_none() && json("mount").is_some_and(|mount| mount.as_array().is_some_and(Vec::is_empty)) {
             request.mount = Some(Vec::new());
         }
         let Some(orbital) = text("orbital") else {
-            return Err(("program/dispatch: an event request names its orbital".to_string(), "INVALID_REQUEST", 400));
+            return Err(leg_failure("program/dispatch: an event request names its orbital".to_string(), Refusal::INVALID_REQUEST));
         };
-        if let Some(refused) = self.kernel.refusal(&request) {
-            let locale = refused.rejections.as_ref().and_then(|r| r.first()).is_some_and(|r| r.code == orbital_core::effects::response::TransitionRejectionCode::LocaleNotDeclared);
-            if locale {
-                return Err((refused.error.unwrap_or_default(), "LOCALE_NOT_DECLARED", 400));
-            }
-            return serde_json::to_value(&refused)
-                .and_then(serde_json::from_value)
-                .map(LegStart::Answered)
-                .map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500));
-        }
-        if let Some(released) = self.kernel.release_request(&orbital, &request) {
-            return serde_json::to_value(&released)
-                .and_then(serde_json::from_value)
-                .map(LegStart::Answered)
-                .map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500));
-        }
-        let payload = request.payload.clone().unwrap_or(Value::Null);
         let _origin = self.enter_origin(request.client_id.as_deref());
-        let admitted = self
-            .kernel
-            .admit_request(request.client_id.as_deref(), RuntimeKernel::request_mounts(&request), flags.wire)
-            .map_err(|ended| (ended.to_string(), "SESSION_ENDED", 409))?;
-        let restored = match &admitted {
-            orbital_core::runtime::kernel::RequestSession::Client { restored, .. } => restored.clone(),
-            _ => Default::default(),
-        };
-        let session = match &admitted {
-            orbital_core::runtime::kernel::RequestSession::Client { active, .. } => Some(active.session().to_string()),
-            _ => None,
-        };
-        let _session = session.as_deref().map(|session| self.kernel.enter_session(session));
-        let payload = self.kernel.request_payload(&request, payload);
-        if let Some(since) = request.frames_since {
-            let answer = match self.kernel.frames_since(since) {
-                Some(frames) => EventResponse { success: true, frames: Some(frames), ..Default::default() },
-                None => EventResponse::error("this host keeps no frames for the session: mount again"),
-            };
-            let answer = if flags.wire { self.kernel.client_view(answer) } else { answer };
-            return serde_json::to_value(&answer)
-                .and_then(serde_json::from_value)
-                .map(LegStart::Answered)
-                .map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500));
+        let caller = RequestCaller { wire: flags.wire, input: flag("input") };
+        match self.kernel.open_request(&orbital, &request, caller).map_err(RequestFailure::into_parts)? {
+            Opened::Answered(answer) => self.respond_leg(&[], answer, flags).map(LegStart::Answered),
+            Opened::Run(open) => Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags }))),
         }
-        self.kernel.ensure_orbital_loaded(&orbital).map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500))?;
-        let entity_id = self.kernel.seed_carried_request(&request).unwrap_or_else(|| orbital_core::RUNTIME_SINGLETON.to_string());
-        let Some(detail) = self.get_orbital(&orbital) else {
-            return Err((format!("Orbital not found: {orbital}"), "ORBITAL_NOT_FOUND", 404));
-        };
-        let run = if flag("input") {
-            let Some(trait_name) = request.target_trait.clone() else {
-                return Err(("program/dispatch: an input request names its trait".to_string(), "NO_TRAIT", 400));
-            };
-            let declared = self.external_inputs().iter().any(|i| i.orbital == orbital && i.trait_name == trait_name && i.event == request.event);
-            if !declared {
-                return self.respond_leg(&[], EventResponse::not_an_external_input(&trait_name, &request.event), flags).map(LegStart::Answered);
-            }
-            LegRun::Input { trait_name }
-        } else {
-            if let Some(trait_name) = self.inbound_only_trait(&orbital, request.target_trait.as_deref(), &request.event) {
-                return self.respond_leg(&[], EventResponse::inbound_only(&trait_name, &request.event), flags).map(LegStart::Answered);
-            }
-            if let Some(seeds) = request.mount.as_deref().filter(|seeds| !seeds.is_empty()) {
-                let plan = self.kernel.prepare_mount(&restored, seeds, request.traits.as_deref(), request.entity_by_trait.as_ref(), Some(&entity_id));
-                LegRun::Mount { seeds: seeds.to_vec(), unseeded: plan.unseeded, restored_rows: plan.restored_rows }
-            } else if request.mount.is_some() {
-                LegRun::Mount { seeds: Vec::new(), unseeded: Vec::new(), restored_rows: ValueMap::new() }
-            } else if let Some(trait_name) = request.target_trait.clone() {
-                LegRun::Targeted { trait_name, delivery: request.delivery.clone(), log: request.dispatch_log.clone() }
-            } else {
-                let handlers = self.discover_handlers(&detail.traits, &entity_id, &request.event);
-                let held = self.held_states(&detail.traits, &entity_id);
-                LegRun::Discover { handlers, held }
-            }
-        };
-        drop(_session);
-        Ok(LegStart::Begun(Box::new(LegBegun { orbital, request, entity_id, payload, run, session, flags, _admitted: admitted })))
     }
 
     /// The origin, session and locale a begun leg's dispatch and answer run in.
     pub fn enter_leg(&self, begun: &LegBegun) -> Result<LegScope, LegFailure> {
         let origin = self.enter_origin(begun.request.client_id.as_deref());
-        let session = begun.session.as_deref().map(|session| self.kernel.enter_session(session));
-        let locale = match begun.run {
-            LegRun::Input { .. } => None,
-            _ => Some(self.enter_locale(begun.request.locale.as_deref()).map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", e.status_code()))?),
+        let session = begun.session().map(|session| self.kernel.enter_session(session));
+        let locale = match begun.plan {
+            RequestPlan::Input { .. } => None,
+            _ => Some(self.enter_locale(begun.request.locale.as_deref()).map_err(|e| leg_failure(e.to_string(), e.refusal()))?),
         };
         Ok(LegScope { _origin: origin, _session: session, _locale: locale })
     }
@@ -1991,89 +1807,61 @@ impl Host {
 
     /// A begun leg's dispatch, run natively.
     pub fn run_leg(&self, begun: &LegBegun) -> Result<Vec<(String, ProcessEventResult)>, LegFailure> {
-        let failed = |e: HostError| (e.to_string(), "EVENT_PROCESSING_ERROR", e.status_code());
-        let LegBegun { request, entity_id, payload, run, .. } = begun;
-        match run {
-            LegRun::Input { trait_name } => self.dispatch_continuing(trait_name, entity_id, &request.event, payload.clone(), None, None).map_err(failed),
-            LegRun::Targeted { trait_name, delivery, log } => {
+        let failed = |e: HostError| {
+            let refusal = e.refusal();
+            (e.to_string(), refusal.code, refusal.status)
+        };
+        let RequestRun { request, entity_id, payload, plan, .. } = &begun.open;
+        match plan {
+            RequestPlan::Input { trait_name } => self.dispatch_continuing(trait_name, entity_id, &request.event, payload.clone(), None, None).map_err(failed),
+            RequestPlan::Targeted { trait_name, delivery, log } => {
                 self.dispatch_continuing(trait_name, entity_id, &request.event, payload.clone(), delivery.as_ref(), log.as_ref()).map_err(failed)
             }
-            LegRun::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => self.dispatch_mount(request.route.as_deref(), &[], entity_id, payload.clone()).map_err(failed),
-            LegRun::Mount { unseeded, .. } if unseeded.is_empty() => Ok(Vec::new()),
-            LegRun::Mount { unseeded, .. } => self.dispatch_mount(request.route.as_deref(), unseeded, entity_id, payload.clone()).map_err(failed),
-            LegRun::Discover { handlers, .. } if handlers.is_empty() => Ok(Vec::new()),
-            LegRun::Discover { handlers, .. } => self.dispatch_each(handlers, entity_id, &request.event, payload.clone()).map_err(failed),
+            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => self.dispatch_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone()).map_err(failed),
+            RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => Ok(Vec::new()),
+            RequestPlan::Mount { unseeded, .. } => self.dispatch_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload.clone()).map_err(failed),
+            RequestPlan::Discover { handlers, .. } if handlers.is_empty() => Ok(Vec::new()),
+            RequestPlan::Discover { handlers, .. } => self.dispatch_each(handlers, entity_id, &request.event, payload.clone()).map_err(failed),
         }
     }
 
     /// A begun leg's answer, from the outcomes its dispatch made (run natively or stepped by a `.lolo` kernel).
     pub fn finish_leg(&self, begun: &LegBegun, outcomes: Vec<(String, ProcessEventResult)>) -> Result<Value, LegFailure> {
-        use orbital_core::EventResponse;
-        let LegBegun { request, entity_id, run, flags, .. } = begun;
-        let targeted = |trait_name: &str| {
-            let mut response = EventResponse::from_process_results(&outcomes, trait_name, &request.event);
-            self.kernel.seal_outcomes(&mut response, &outcomes, Some(entity_id), false);
-            self.echo_held_states(&mut response, trait_name, entity_id);
-            response
+        let response = self.kernel.finish_request(&begun.open, &outcomes);
+        let client = match begun.plan {
+            RequestPlan::Input { .. } => None,
+            _ => begun.request.client_id.as_deref(),
         };
-        let response = match run {
-            LegRun::Input { trait_name } => {
-                let response = targeted(trait_name);
-                self.broadcast_persisted(&response, None);
-                return self.respond_leg(&outcomes, response, *flags);
-            }
-            LegRun::Targeted { trait_name, .. } => targeted(trait_name),
-            LegRun::Mount { seeds, restored_rows, .. } => {
-                let (seed_trait, seed_event) = seeds.first().map_or(("", request.event.as_str()), |seed| (seed.r#trait.as_str(), seed.event.as_str()));
-                let mut response = EventResponse::from_process_results(&outcomes, seed_trait, seed_event);
-                let mut writes = self.kernel.frame_writes(&outcomes, Some(entity_id), true);
-                writes.extend(restored_rows.iter().filter_map(|(trait_name, row)| {
-                    Some((self.kernel.trait_frame_key(trait_name), orbital_core::runtime::kernel::FrameWrite::Fields(row.as_object()?.clone())))
-                }));
-                self.kernel.seal_frames(&mut response, writes);
-                if !seed_trait.is_empty() {
-                    self.echo_held_states(&mut response, seed_trait, entity_id);
-                }
-                response
-            }
-            LegRun::Discover { handlers, held } => {
-                let mut response = EventResponse::from_discovery(&outcomes, handlers, &request.event, held.clone());
-                self.kernel.seal_outcomes(&mut response, &outcomes, Some(entity_id), false);
-                response
-            }
-        };
-        self.broadcast_persisted(&response, request.client_id.as_deref());
-        self.respond_leg(&outcomes, response, *flags)
+        self.broadcast_persisted(&response, client);
+        self.respond_leg(&outcomes, response, begun.flags)
     }
 
-    /// A leg's response as its options ask for it: transitions and emit sources stamped, stream items, the browser's
-    /// client view (`wire`), and framed bytes (`framed`).
-    fn respond_leg(&self, outcomes: &[(String, ProcessEventResult)], mut response: orbital_core::EventResponse, flags: LegFlags) -> Result<Value, LegFailure> {
-        stamp_hops(&mut response, outcomes);
-        self.kernel.stamp_emitted_sources(&mut response);
+    /// A leg's response as its options ask for it: stream items, the browser's client view (`wire`), and framed bytes
+    /// (`framed`).
+    fn respond_leg(&self, outcomes: &[(String, ProcessEventResult)], response: orbital_core::EventResponse, flags: LegFlags) -> Result<Value, LegFailure> {
         let items = if flags.stream {
             let mut items = stream_items(outcomes, &response);
             self.kernel.redact_stream_items(&mut items);
-            Some(serde_json::to_value(items).map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500))?)
+            Some(serde_json::to_value(items).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?)
         } else {
             None
         };
         let response = if flags.wire { self.kernel.client_view(response) } else { response };
         if flags.framed {
-            let (head, body) = self.kernel.framed_answer(&response).map_err(|e| (e, "EVENT_PROCESSING_ERROR", 500))?;
+            let (head, body) = self.kernel.framed_answer(&response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
             let mut answer = serde_json::to_value(&head)
                 .and_then(serde_json::from_value::<Value>)
-                .map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500))?;
+                .map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?;
             if let Value::Object(fields) = &mut answer {
                 fields.insert("framed".to_string().into(), Value::bytes(body));
             }
             return Ok(answer);
         }
-        let mut answer = serde_json::to_value(&response).map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500))?;
+        let mut answer = serde_json::to_value(&response).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?;
         if let (Some(items), serde_json::Value::Object(fields)) = (items, &mut answer) {
             fields.insert("items".to_string(), items);
         }
-        serde_json::from_value(answer).map_err(|e| (e.to_string(), "EVENT_PROCESSING_ERROR", 500))
+        serde_json::from_value(answer).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))
     }
 
     /// `program/resolve-rows`: a row-set reference resolved for the identity bound to the asking session, `@read`
@@ -2088,11 +1876,11 @@ impl Host {
         for (name, value) in options.into_iter().flat_map(|options| options.iter()) {
             match (name.as_str(), value) {
                 ("clientId", Value::String(id)) if !id.is_empty() => client = Some(id.to_string()),
-                _ => return Err(("program/resolve-rows: the only option is `clientId`, a non-empty session id".to_string(), Some(("INVALID_REQUEST", 400)))),
+                _ => return Err(("program/resolve-rows: the only option is `clientId`, a non-empty session id".to_string(), Some((Refusal::INVALID_REQUEST.code, Refusal::INVALID_REQUEST.status)))),
             }
         }
         let _admitted = match client.as_deref() {
-            Some(id) => Some(self.kernel.admit_request(Some(id), false, false).map_err(|ended| (ended.to_string(), Some(("SESSION_ENDED", 409))))?),
+            Some(id) => Some(self.kernel.admit_or_refuse(Some(id), false, false).map_err(|failure| (failure.message, Some((failure.code, failure.status))))?),
             None => None,
         };
         let _session = _admitted.as_ref().and_then(|admitted| match admitted {
@@ -2100,7 +1888,7 @@ impl Host {
             _ => None,
         });
         let reference: RowSetRef = serde_json::from_value(orbital_core::json_value::value_to_json(reference))
-            .map_err(|e| (format!("program/resolve-rows: not a row-set reference: {e}"), Some(("INVALID_REQUEST", 400))))?;
+            .map_err(|e| (format!("program/resolve-rows: not a row-set reference: {e}"), Some((Refusal::INVALID_REQUEST.code, Refusal::INVALID_REQUEST.status))))?;
         let page = self.kernel.resolve_rows(&reference).map_err(|e| (e, None))?;
         serde_json::to_value(page).and_then(serde_json::from_value).map_err(|e| (e.to_string(), None))
     }
@@ -2260,7 +2048,7 @@ impl Host {
 
     /// [`Self::finish_guest`], judged by the guest's own owners (`RuntimeKernel::send_guest_dispatch`): an opener's owner
     /// turn sends it too unless this guest calls back into its opener (opened with `program: true`); `program_only` for a
-    /// start that never looks for its viewer's owner (an isolated step). Every run here is counted.
+    /// start that never looks for its viewer's owner (an isolated step).
     fn finish_guest_by(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
@@ -2269,7 +2057,6 @@ impl Host {
         program_only: bool,
     ) -> Result<DispatchOutcomes, HostError> {
         if DrivingInPlace::here() {
-            self.kernel.note_guest_in_place();
             return self.finish_in(start, lineage);
         }
         let (kernel, calls_back) = (&self.kernel, self.substrate.host.is_some());
@@ -2318,7 +2105,6 @@ impl Host {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         raw_body: &str,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
-        use orbital_core::runtime::inbound::dispatch_failed;
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
             Err(refused) => return refused,
@@ -2329,7 +2115,7 @@ impl Host {
         };
         match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), None) {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
-            Err(error) => dispatch_failed(&error.to_string()),
+            Err(error) => inbound_dispatch_failed(&error),
         }
     }
 
@@ -2350,8 +2136,8 @@ impl Host {
 
     /// [`Self::deliver_inbound`] for a host that serves one caller at a time (the `orb` command runner): a delivery
     /// whose handler asked for keyed I/O and did not answer in the delivering dispatch waits for the answer a later
-    /// dispatch of the handler carries, as its completions arrive, up to `timeout` (`None` waits as long as a call is open;
-    /// the host runs tick passes itself while it waits (the command runner starts no tick driver); with none left, and no `[background]` tick waiting in a state it names, the delivery is `inbound-unanswered`, `RuntimeKernel::await_inbound_answer`).
+    /// dispatch of the handler carries, as its completions arrive, up to `timeout` (`None` waits as long as work the delivery caused is open;
+    /// the host runs tick passes itself while it waits (the command runner starts no tick driver); with none left, and no `[background]` tick waiting in a state it names, the delivery is `inbound-unanswered`, `InboundWait::answer`).
     pub fn deliver_inbound_awaiting<'a>(
         &self,
         name: &str,
@@ -2359,7 +2145,6 @@ impl Host {
         raw_body: &str,
         timeout: Option<std::time::Duration>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
-        use orbital_core::runtime::inbound::dispatch_failed;
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
             Err(refused) => return refused,
@@ -2368,47 +2153,29 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return failed,
         };
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let failures: Arc<Mutex<Vec<String>>> = Arc::default();
-        self.inbound_waiters.lock().push((route.clone(), sender, failures.clone()));
-        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), None) {
+        let wait = self.kernel.await_inbound(&route);
+        let lineage = wait.lineage();
+        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), Some(lineage.clone())) {
             Ok(outcomes) => outcomes,
-            Err(error) => {
-                self.inbound_waiters
-                    .lock()
-                    .retain(|(waiting, _, _)| waiting != &route);
-                return dispatch_failed(&error.to_string());
-            }
+            Err(error) => return inbound_dispatch_failed(&error),
         };
         if RuntimeKernel::inbound_answered(&route, &outcomes) {
-            self.inbound_waiters
-                .lock()
-                .retain(|(waiting, _, _)| waiting != &route);
             return RuntimeKernel::inbound_answer(&route, &outcomes);
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let answer = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::local_now());
+                    self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::at(self.kernel.clock_now() as i64));
+                    lineage.notify();
                     std::thread::sleep(std::time::Duration::from_millis(16));
                 }
             });
-            let answer = RuntimeKernel::await_inbound_answer(
-                &route,
-                &outcomes,
-                &receiver,
-                || !self.open_calls().is_empty() || self.ticks_wanted() || self.kernel.owner_work_in_flight(),
-                &|| failures.lock().clone(),
-                timeout,
-            );
+            let (kernel, in_flight) = (Arc::clone(&self.kernel), Arc::clone(&self.ticks_in_flight));
+            let answer = wait.answer(&outcomes, move || in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 || !kernel.pending_background_ticks().is_empty(), timeout);
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             answer
-        });
-        self.inbound_waiters
-            .lock()
-            .retain(|(waiting, _, _)| waiting != &route);
-        answer
+        })
     }
 
     /// The trait that handles `event` as an inbound hook in `orbital`, when a client route's request names
@@ -2475,26 +2242,6 @@ impl Host {
         self.kernel.held_states(traits, Some(entity_id))
     }
 
-    /// The whole orbital's held states under `states` (`OrbitalEventResponse.states` is the whole-orbital snapshot): every trait of
-    /// the orbital `seed_trait` belongs to, at its current state or its initial one while nothing has touched it; the states the
-    /// dispatch produced stay as they are. The twin of the embedded server's `echo_held_states`.
-    pub fn echo_held_states(
-        &self,
-        response: &mut orbital_core::EventResponse,
-        seed_trait: &str,
-        entity_id: &str,
-    ) {
-        let Some(orbital) = self.kernel.orbital_of_trait(seed_trait) else {
-            return;
-        };
-        let Some(detail) = self.kernel.get_orbital(&orbital) else {
-            return;
-        };
-        for (name, state) in self.kernel.held_states(&detail.traits, Some(entity_id)) {
-            response.states.entry(name).or_insert(state);
-        }
-    }
-
     /// [`Self::dispatch`] to each of `traits` as its own seed — see `RuntimeKernel::dispatch_each`.
     pub fn dispatch_each(
         &self,
@@ -2525,13 +2272,20 @@ impl Host {
         entity_id: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.kernel
-            .run_route_mount(route, seeds, Some(entity_id), payload, |started, lineage| self.finish_sent(started, lineage.cloned()))
+        self.dispatch_mount_crumbed(route, None, seeds, entity_id, payload)
     }
 
-    /// A `[background]` tick still wants to run (its trait waits in a state it names) or is mid-dispatch.
-    fn ticks_wanted(&self) -> bool {
-        self.ticks_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 || !self.kernel.pending_background_ticks().is_empty()
+    /// [`Self::dispatch_mount`] for a route a `(navigate path payload { crumb })` opened: `$MOUNT` carries `crumb`.
+    pub fn dispatch_mount_crumbed(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[orbital_core::effects::MountSeed],
+        entity_id: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.kernel
+            .run_route_mount(route, crumb, seeds, Some(entity_id), payload, |started, lineage| self.finish_sent(started, lineage.cloned()))
     }
 
     /// The keyed calls whose completion is still wanted: open streams (a listener, a watch) and deferred answers.
@@ -2812,7 +2566,7 @@ mod tests {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
                             { "from": "idle", "to": "idle", "event": "GO", "effects": [["os/spawn", "/bin/sleep", ["30"], { "stdin": "null", "stdout": "null", "stderr": "null", "detached": true }, { "emit": { "success": "SPAWNED", "failure": "BAD" } }]] },
-                            { "from": "idle", "to": "idle", "event": "SPAWNED", "effects": [["set", "@entity.pid", "@payload.pid"]] },
+                            { "from": "idle", "to": "idle", "event": "SPAWNED", "effects": [["set", "@entity.pid", "@payload.value.pid"]] },
                             { "from": "idle", "to": "idle", "event": "BAD", "effects": [["set", "@entity.failed", "@payload.error"]] }
                         ]
                     }
@@ -2963,7 +2717,7 @@ mod tests {
     // P-058 L8b, the box's shape (project-friday-m1-2, a guest the central host opens): the opener's keyed
     // `program/dispatch { guest }` runs on the host's worker (`run_session`), which hands it to the guest's host. It is a
     // message to the guest's program mailbox: the singleton's step calls the keyed row's kernel and parks, a direct
-    // delivery to a keyed row is that row's call, no worker thread enters the guest's lanes or steps a row in place, and
+    // delivery to a keyed row is that row's call, no worker thread steps a row in place, and
     // both end as the same dispatches on a kernel with no owners, in order.
     #[test]
     fn a_keyed_guest_dispatch_from_the_hosts_worker_is_a_message_to_the_guests_program_mailbox() {
@@ -2977,15 +2731,13 @@ mod tests {
     }
 
     // Control: a thread that drives another dispatch in place (an outer kernel's unit, whose guest may call back into it)
-    // runs the guest's dispatch where it is, as before, with the same outcomes.
+    // runs the guest's dispatch where it is, with the same outcomes.
     #[test]
     fn control_a_guest_dispatch_from_a_thread_driving_a_dispatch_in_place_runs_there() {
         let (guest, kernel) = opened_keyed_guest();
-        let before = guest_lock_path(&kernel);
+        let _ = &kernel;
         let first = guest_dispatch_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", true);
         let second = guest_dispatch_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", true);
-        let deltas = guest_lock_path_deltas(&kernel, &before);
-        assert!(deltas.iter().any(|(name, delta)| *name == "lockPathHostEntries" && *delta > 0), "the guest's dispatch was not run on the driving thread: {deltas:?}");
         assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_unserved());
     }
 
@@ -3016,7 +2768,7 @@ mod tests {
     }
 
     // P-058: a guest's isolated step (`kernel/step`) taken by its host's worker is the guest's program mailbox's message,
-    // as its dispatch is: its step of a keyed row is a call, no worker enters the guest's lanes or steps its state in place,
+    // as its dispatch is: its step of a keyed row is a call, no worker steps its state in place,
     // and both steps end as on a kernel with no owners.
     #[test]
     fn a_guest_step_from_the_hosts_worker_is_a_message_to_the_guests_program_mailbox() {
@@ -3028,16 +2780,12 @@ mod tests {
         assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_steps_unserved());
     }
 
-    // Control: a step from a thread driving another dispatch in place runs there, counted as a held-lane fallback, with
-    // the same outcomes.
+    // Control: a step from a thread driving another dispatch in place runs there, with the same outcomes.
     #[test]
-    fn control_a_guest_step_from_a_thread_driving_in_place_runs_there_counted() {
-        let (guest, kernel) = opened_keyed_guest();
-        let before = guest_lock_path(&kernel);
+    fn control_a_guest_step_from_a_thread_driving_in_place_runs_there() {
+        let (guest, _kernel) = opened_keyed_guest();
         let first = guest_step_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", true);
         let second = guest_step_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", true);
-        let deltas = guest_lock_path_deltas(&kernel, &before);
-        assert!(deltas.contains(&("lockPathHeldLaneFallbacks", 2)), "the in-place steps were not counted: {deltas:?}");
         assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_steps_unserved());
     }
 
@@ -3129,7 +2877,7 @@ mod tests {
         .expect("the signing program parses")
     }
 
-    /// Set `client`'s session up as a client's first mount does, before a request that is no mount (EXEC-DIST-9,
+    /// Set `client`'s session up as a client's first mount does, before a request that is no mount (EXEC-DIST-19,
     /// G-CROSS-706).
     fn mount_session(runtime: &Host, client: &str) {
         drop(runtime.kernel.admit_request(Some(client), true, false).expect("a mount sets the session up"));
@@ -3705,7 +3453,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_stream_records_under_the_kernel_lane_before_a_delayed_host_finish() {
+    fn trace_stream_records_before_a_delayed_host_finish() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let mut schema = serde_json::to_value(live_program()).unwrap();
         schema["orbitals"][0]["id"] = serde_json::json!("o-trace");
@@ -3717,7 +3465,7 @@ mod tests {
         let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         trace_poll(&mut source);
         let delayed = runtime.kernel.start_dispatch("Watch", Some("A"), "NOOP", Value::Null, None, None);
-        assert!(matches!(&delayed, Ok(orbital_core::runtime::resumable::Progress::Done(_))), "NOOP must complete before another dispatch enters the lane");
+        assert!(matches!(&delayed, Ok(orbital_core::runtime::resumable::Progress::Done(_))), "NOOP must complete before another dispatch starts");
         runtime.dispatch_continuing("Watch", "B", "NOOP", Value::Null, None, None).unwrap();
         runtime.finish(|| delayed).unwrap();
         let first = trace_poll(&mut source);
@@ -3872,7 +3620,7 @@ mod tests {
     }
 
     // P-058: a tick pass a host's thread runs itself (`tick_pass`, `program/tick`) fires each due tick as the program's
-    // mailbox's message: the thread enters no owner's lane and nothing steps in place, and the pass answers and lands what
+    // mailbox's message: the thread steps no owner's state and nothing steps in place, and the pass answers and lands what
     // the in-place pass did.
     #[test]
     fn a_host_threads_tick_pass_fires_its_due_ticks_as_the_programs_messages() {
@@ -3883,7 +3631,7 @@ mod tests {
         assert!(runtime.tick_pass(0, noon()).is_empty(), "the first pass only captures the clock");
         let before = guest_lock_path(&runtime.kernel);
         assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
-        assert_eq!(guest_lock_path_deltas(&runtime.kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's thread entered an owner's lane or stepped one in place");
+        assert_eq!(guest_lock_path_deltas(&runtime.kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's thread stepped an owner's state in place");
         let ns: Vec<f64> = runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect();
         assert_eq!(ns.iter().filter(|n| **n == 1.0).count(), 1, "{ns:?}");
     }
@@ -3900,19 +3648,91 @@ mod tests {
         assert_eq!(
             due(1000),
             host.tick_pass(1000, noon()),
-            "the same background tick fires on both, and `screen` (a client's tick) on neither"
+            "with no mount the same background tick fires on both, and `screen` (a client's tick) on neither"
         );
         server.mount_client("tab-1", "Clock", vec!["Pulse".to_string()]);
+        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Clock", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Pulse", "event": "INIT" }] })).unwrap() else { panic!() };
+        host.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap_or_else(|f| panic!("the mount leg begins: {}", f.message));
         assert_eq!(
             due(2000),
             [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())],
             "control: a mounted trait's client tick is the server's too"
         );
-        assert_eq!(host.tick_pass(2000, noon()), [("Pulse".to_string(), "beat".to_string())], "control: the native host tracks no mounts");
+        assert_eq!(host.tick_pass(2000, noon()), [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())], "the native host records the client's mount as the embedded server does (EXEC-TICK-6)");
         server.tick_pause();
         assert!(server.tick_paused() && due(9000).is_empty());
         server.tick_resume();
         assert!(!server.tick_paused());
+    }
+
+    /// A store with no conditional writes whose `update` fails with the disk's error and whose creates are counted.
+    struct DiskFailsOnUpdate {
+        rows: DriverAdapter,
+        creates: std::sync::atomic::AtomicUsize,
+        fail_update: bool,
+    }
+
+    impl orbital_core::effects::executor::PersistenceHandler for DiskFailsOnUpdate {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.creates.fetch_add(1, Ordering::SeqCst);
+            self.rows.create(entity_type, data)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.rows.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.rows.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            if self.fail_update {
+                return Err("I/O error: disk full".to_string());
+            }
+            self.rows.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.rows.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.rows.list(entity_type)
+        }
+    }
+
+    impl PersistenceAdapter for DiskFailsOnUpdate {
+        fn count(&self, entity_type: &str) -> Result<usize, String> {
+            self.rows.count(entity_type)
+        }
+        fn exists(&self, entity_type: &str, id: &str) -> Result<bool, String> {
+            self.rows.exists(entity_type, id)
+        }
+        fn get_many(&self, entity_type: &str, ids: &[&str]) -> Result<Vec<Value>, String> {
+            self.rows.get_many(entity_type, ids)
+        }
+        fn delete_all(&self, entity_type: &str) -> Result<usize, String> {
+            self.rows.delete_all(entity_type)
+        }
+        fn entity_types(&self) -> Vec<String> {
+            self.rows.entity_types()
+        }
+    }
+
+    #[test]
+    fn a_failed_update_is_the_writes_error_never_a_create() {
+        use orbital_core::runtime::entity_source::EntitySource as _;
+        use orbital_core::effects::executor::PersistenceHandler as _;
+        let row = |n: f64| -> Value { serde_json::from_value(serde_json::json!({ "id": "r1", "n": n })).unwrap() };
+        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: true });
+        store.rows.create("Beat", &row(1.0)).unwrap();
+        let source = PersistenceEntitySource::new(store.clone());
+        let failed = source.write("Beat", "r1", &row(2.0)).expect_err("the disk's error is the write's");
+        assert!(failed.contains("disk full"), "{failed}");
+        assert_eq!(store.creates.load(Ordering::SeqCst), 0, "a failed update must not become a create");
+        let control = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false });
+        let source = PersistenceEntitySource::new(control.clone());
+        source.write("Beat", "fresh", &row(3.0)).expect("control: a write to an absent row creates it");
+        assert_eq!(control.creates.load(Ordering::SeqCst), 1, "control: the explicit absence creates");
+        control.rows.create("Beat", &row(1.0)).unwrap();
+        source.write("Beat", "r1", &row(4.0)).expect("control: a write to a present row updates it");
+        assert_eq!(control.creates.load(Ordering::SeqCst), 1);
     }
 
     fn ask(runtime: &Host, op: &str, args: &[serde_json::Value]) -> Result<serde_json::Value, String> {
@@ -4123,7 +3943,35 @@ mod tests {
     fn control_a_keyed_inbound_dispatch_whose_handler_never_answers_is_500_inbound_unanswered() {
         let (state, unanswered) = go_keyed_hook("silent");
         assert_eq!(state, "done", "{unanswered}");
-        assert_eq!(unanswered, serde_json::json!({ "status": 500, "body": "{\"error\":\"inbound-unanswered\"}" }));
+        assert_eq!(unanswered["status"], 500, "{unanswered}");
+        let body: serde_json::Value = serde_json::from_str(unanswered["body"].as_str().expect("the body is text")).expect("the body is JSON");
+        assert_eq!((body["code"].as_str(), body["trait"].as_str()), (Some("inbound-unanswered"), Some("Silent")), "{body}");
+    }
+
+    /// EXEC-CALL-1, EXEC-DIST-9: the same kernel failure is the same `(code, status)` on every host; the node host's twin is
+    /// `hosts/node/test/kernel-refusal.test.ts`.
+    #[test]
+    fn a_kernel_failure_answers_its_own_code_and_status_and_an_internal_fault_the_generic_one() {
+        let control = host_error(KernelError::Internal("boom".to_string())).refusal();
+        assert_eq!((control.code, control.status), ("EVENT_PROCESSING_ERROR", 500), "control: an internal fault keeps the generic code");
+        let ended = dispatch_host_error(DispatchError::Down(orbital_core::runtime::resumable::Down::Crashed("the dispatch panicked".to_string())));
+        assert_eq!((ended.refusal().code, ended.kind()), ("DISPATCH_CRASHED", orbital_core::failure::FailureKind::Crashed), "a crash is told as a crash");
+    }
+
+    #[test]
+    fn every_kernel_failure_answers_the_code_and_status_the_kernels_table_names() {
+        for failure in [
+            KernelError::TraitNotFound("Ghost".to_string()),
+            KernelError::PayloadInvalid("bad".to_string()),
+            KernelError::Internal("boom".to_string()),
+        ] {
+            let table = failure.refusal();
+            let error = host_error(failure);
+            assert_eq!(error.refusal(), table, "{error}");
+        }
+        assert_eq!(host_error(KernelError::TraitNotFound("Ghost".to_string())).refusal(), Refusal::TRAIT_NOT_FOUND);
+        assert_eq!((Refusal::TRAIT_NOT_FOUND.code, Refusal::TRAIT_NOT_FOUND.status), ("TRAIT_NOT_FOUND", 404));
+        assert_eq!(host_error(KernelError::PayloadInvalid("bad".to_string())).refusal().status, 400);
     }
 
     #[test]
@@ -4270,6 +4118,25 @@ mod tests {
         let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         let hops = answer["transitions"].as_array().unwrap_or_else(|| panic!("no transitions: {answer}"));
         assert!(hops.iter().any(|hop| hop["trait"] == "Notes" && hop["event"] == "ADD_NOTE"), "{answer}");
+    }
+
+    // EXEC-DIST-7: a client declares frame protocol 2 on its requests, and the frames the native host answers name their epoch.
+    #[test]
+    fn a_request_declaring_frames_protocol_2_is_answered_frames_that_name_their_epoch() {
+        let runtime = desk();
+        let mount = serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "framesProtocol": 2, "mount": [{ "trait": "Notes", "event": "INIT" }] });
+        dispatch_request(&runtime, mount).unwrap();
+        let since = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "SYNC", "clientId": "tab-1", "framesProtocol": 2, "framesSince": 0 })).unwrap();
+        assert!(since["frames"]["epoch"].is_object(), "{since}");
+    }
+
+    #[test]
+    fn control_a_request_declaring_no_frames_protocol_is_answered_frames_without_an_epoch() {
+        let runtime = desk();
+        let mount = serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Notes", "event": "INIT" }] });
+        dispatch_request(&runtime, mount).unwrap();
+        let since = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "SYNC", "clientId": "tab-1", "framesSince": 0 })).unwrap();
+        assert!(since["frames"].is_object() && since["frames"].get("epoch").is_none(), "{since}");
     }
 
     #[test]
@@ -4508,14 +4375,19 @@ mod tests {
 
     /// `dispatching_program` with its traits on the route page `/desk` and a `Seeder` that hears the route mount's `$MOUNT`.
     fn desk_with_a_mount_listener() -> Arc<Host> {
+        desk_hearing_mount("route")
+    }
+
+    /// The desk whose `Seeder` writes the `$MOUNT` payload's `field` to `got`.
+    fn desk_hearing_mount(field: &str) -> Arc<Host> {
         let mut program = serde_json::to_value(dispatching_program()).unwrap();
         program["orbitals"][0]["traits"].as_array_mut().unwrap().push(serde_json::json!({
             "name": "Seeder", "linkedEntity": "Note",
             "listens": [{ "event": "$MOUNT", "triggers": "SEED_PAGE" }],
             "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
-                "events": [{ "key": "SEED_PAGE", "name": "Seed page", "payloadSchema": [{ "name": "route", "type": "string", "required": true }] }],
-                "transitions": [{ "from": "idle", "to": "idle", "event": "SEED_PAGE", "effects": [["set", "@entity.got", "@payload.route"]] }]
+                "events": [{ "key": "SEED_PAGE", "name": "Seed page", "payloadSchema": [{ "name": "route", "type": "string", "required": true }, { "name": "crumb", "type": "string" }] }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SEED_PAGE", "effects": [["set", "@entity.got", format!("@payload.{field}")]] }]
             }
         }));
         program["orbitals"][0]["pages"] = serde_json::json!([{ "name": "DeskPage", "path": "/desk", "traits": [{ "ref": "Agent" }, { "ref": "Notes" }] }]);
@@ -4531,6 +4403,21 @@ mod tests {
         let _tab = runtime.kernel.enter_session("tab-m");
         let got = serde_json::to_value(&runtime.kernel.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
         assert_eq!(got, "/desk", "the $MOUNT listener heard the route (EXEC-SEED-7, twin of the embedded server host)");
+    }
+
+    #[test]
+    fn a_mount_request_carries_its_crumb_to_the_mount_listener() {
+        let runtime = desk_hearing_mount("crumb");
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-c", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk", "crumb": "Desk home" })).unwrap();
+        let _tab = runtime.kernel.enter_session("tab-c");
+        let got = serde_json::to_value(&runtime.kernel.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
+        assert_eq!(got, "Desk home", "the $MOUNT listener heard the request's crumb (G-ORB-646)");
+
+        let plain = desk_hearing_mount("crumb");
+        dispatch_request(&plain, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-d", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk" })).unwrap();
+        let _tab = plain.kernel.enter_session("tab-d");
+        let got = serde_json::to_value(&plain.kernel.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
+        assert_ne!(got, "Desk home", "control: a request with no crumb delivers none");
     }
 
     /// A `Seeder` whose `$MOUNT` listener writes a `Card` through a keyed self `program/dispatch` (a deferred ask whose
@@ -5924,7 +5811,7 @@ mod tests {
     }
 
     #[test]
-    fn a_split_guest_opened_by_path_off_the_lane_answers_its_legs_as_one_opened_by_value() {
+    fn a_split_guest_opened_by_path_off_the_dispatch_answers_its_legs_as_one_opened_by_value() {
         let (port, asked) = reading_split();
         let (_, legs, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true, "key": "open" }), split_legs(), Some(port));
         assert!(failures.is_empty(), "{failures:?}");
@@ -6199,10 +6086,10 @@ mod tests {
                     "name": "Reader", "linkedEntity": "Doc",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "READ_OK", "name": "Ok", "payloadSchema": [{ "name": "value", "type": "string" }] }, { "key": "READ_NO", "name": "No", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "READ_OK", "name": "Ok", "payloadSchema": [{ "name": "value", "type": "object", "properties": [{ "name": "value", "type": "string" }] }] }, { "key": "READ_NO", "name": "No", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["os/getenv", "ORB_GUEST_ENV_PROBE", { "emit": { "success": "READ_OK", "failure": "READ_NO" } }]] },
-                            { "from": "idle", "to": "idle", "event": "READ_OK", "effects": [["render-ui", "main", { "type": "typography", "content": ["str/concat", "env=", ["default", "@payload.value", "unset"]] }]] },
+                            { "from": "idle", "to": "idle", "event": "READ_OK", "effects": [["render-ui", "main", { "type": "typography", "content": ["str/concat", "env=", ["default", "@payload.value.value", "unset"]] }]] },
                             { "from": "idle", "to": "idle", "event": "READ_NO", "effects": [["render-ui", "main", { "type": "typography", "content": ["str/concat", "no ", "@payload.error"] }]] }
                         ]
                     }
@@ -6278,7 +6165,7 @@ mod tests {
                     "name": "Binder", "linkedEntity": "Doc",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
-                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "PRESENT", "name": "Present" }, { "key": "GOT", "name": "Got", "payloadSchema": [{ "name": "value", "type": "string" }] }, { "key": "BOUND", "name": "Bound" }],
+                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "PRESENT", "name": "Present" }, { "key": "GOT", "name": "Got", "payloadSchema": [{ "name": "value", "type": "object", "properties": [{ "name": "value", "type": "string" }] }] }, { "key": "BOUND", "name": "Bound" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "ready" }]] },
                             { "from": "idle", "to": "idle", "event": "PRESENT", "effects": [["os/getenv", "ORB_GUEST_ENV_PROBE", ask_options]] },
@@ -7597,7 +7484,7 @@ mod tests {
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Main", "targetTrait": "Panel", "event": "GO", "clientId": "tab-1" })).unwrap();
         let pushed = items_of(&mut live, "DONE");
         assert_eq!(pushed.len(), 1, "the asking tab is sent the completion: {pushed:?}");
-        let frame = serde_json::to_value(live_item_value(&pushed[0])).unwrap();
+        let frame = serde_json::to_value(pushed[0].frame_value()).unwrap();
         let emitted: Vec<&str> = frame["response"]["emittedEvents"].as_array().map(|e| e.iter().filter_map(|e| e["event"].as_str()).collect()).unwrap_or_default();
         assert!(emitted.contains(&"SHOWN"), "the page trait's emit for the browser rides the push: {frame}");
     }
@@ -7610,6 +7497,51 @@ mod tests {
         let mut live = runtime.subscribe_live();
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Main", "targetTrait": "Panel", "event": "GO" })).unwrap();
         assert!(items_of(&mut live, "DONE").iter().all(|item| item.dispatch.is_none()), "no tab asked: no dispatch is pushed");
+    }
+
+    // G-CROSS-855: the host sends the items the kernel function makes, numbered by the kernel's frames, so the node host
+    // (which calls the same two) sends the same numbered frames for the same response.
+    #[test]
+    fn the_host_sends_the_items_the_kernel_makes_numbered_as_the_kernels_frames_number_them() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let response: orbital_core::EventResponse = serde_json::from_value(serde_json::json!({
+            "success": true,
+            "emittedEvents": [
+                { "event": "SAVED", "payload": { "id": "1" }, "source": { "trait": "Notes", "persistSuccess": true } },
+                { "event": "SAVED", "payload": { "id": "2" }, "source": { "trait": "Notes", "persistSuccess": true } }
+            ]
+        }))
+        .unwrap();
+        let made = runtime.kernel.live_items_of(&response, Some("tab-1"));
+        assert_eq!(made.len(), 2);
+        let mut kernel_frames = orbital_core::LiveFrames::new("twin", 16);
+        for item in made.iter().cloned() {
+            kernel_frames.admit(item);
+        }
+        let mut live = runtime.subscribe_live();
+        runtime.broadcast_persisted(&response, Some("tab-1"));
+        let sent = vec![live.try_recv().unwrap(), live.try_recv().unwrap()];
+        assert_eq!(sent, made);
+        let mut cursor = 0;
+        for (index, item) in sent.iter().enumerate() {
+            let (n, id, framed) = kernel_frames.next_after("tab-2", cursor).unwrap();
+            cursor = n;
+            assert_eq!(id, format!("twin-{}", index + 1));
+            assert_eq!(framed.frame_value(), item.frame_value());
+        }
+    }
+
+    #[test]
+    fn control_a_response_with_no_persisted_or_program_wide_emit_sends_nothing() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let response: orbital_core::EventResponse = serde_json::from_value(serde_json::json!({
+            "success": true,
+            "emittedEvents": [{ "event": "NOISE", "source": { "trait": "Notes" } }]
+        }))
+        .unwrap();
+        let mut live = runtime.subscribe_live();
+        runtime.broadcast_persisted(&response, Some("tab-1"));
+        assert!(live.try_recv().is_err());
     }
 
     fn items_of(live: &mut broadcast::Receiver<LiveBroadcastItem>, event: &str) -> Vec<LiveBroadcastItem> {
@@ -7639,7 +7571,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(live_item_value(&items[0])).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Reader");
         assert_eq!(frame["request"]["targetTrait"], "Files");
@@ -7663,7 +7595,7 @@ mod tests {
         assert_eq!(ran(&answer), vec![("Files".to_string(), "idle".to_string(), "READ".to_string())], "control: the request's own answer lists its step: {answer}");
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        let frame = serde_json::to_value(live_item_value(&items[0])).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
         assert_eq!(ran(&frame["response"]), vec![("Files".to_string(), "idle".to_string(), "READ_DONE".to_string())], "a tab adopts an optimistic trait's state only from a step the host ran from the state it holds (EXEC-DIST-4): {frame}");
     }
 
@@ -7758,7 +7690,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(live_item_value(&items[0])).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Desk");
         assert_eq!(frame["request"]["targetTrait"], "Panel");
@@ -7882,7 +7814,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(live_item_value(&items[0])).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("painted two hops later"), "{frame}");
     }
 
@@ -7897,7 +7829,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(live_item_value(&items[0])).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
         assert_eq!(frame["response"]["states"]["Panel"], "shown", "{frame}");
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("read after the tool"), "the tab is sent what the completion painted: {frame}");
     }
@@ -7916,7 +7848,7 @@ mod tests {
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ", "clientId": "tab-1" })).unwrap();
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        let frame = serde_json::to_value(live_item_value(&items[0])).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
         frames_in(&frame["response"])["Files"].clone()
     }
 
@@ -8181,7 +8113,7 @@ mod tests {
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ", "clientId": "tab-1" })).unwrap();
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        let frame = serde_json::to_value(live_item_value(&items[0])).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
         assert!(frame["request"].get("payload").is_none(), "the completion payload rode the push: {frame}");
         assert!(frame["response"]["emittedEvents"].as_array().is_none_or(|e| e.iter().all(|e| e["event"] != "SEEN")), "SEEN has no client listener: {frame}");
     }
@@ -8537,6 +8469,13 @@ mod tests {
         assert_eq!(errors[0]["status"], 409, "{errors}");
     }
 
+    #[test]
+    fn a_request_naming_a_reserved_session_is_refused_400_not_session_ended() {
+        let runtime = session_host(false);
+        let (_, errors) = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("")).unwrap_err();
+        assert_eq!((errors[0]["code"].as_str(), errors[0]["status"].as_u64()), (Some("INVALID_REQUEST"), Some(400)), "{errors}");
+    }
+
     fn expiring_session_host(expiry: Option<std::time::Duration>) -> Arc<Host> {
         let config = HostConfig { unconnected_session_expiry: expiry, ..HostConfig::default() };
         let runtime = Host::with_config(Arc::new(DriverAdapter::memory()), config).shared();
@@ -8553,7 +8492,7 @@ mod tests {
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "kept inside the expiry");
         std::thread::sleep(std::time::Duration::from_millis(60));
-        runtime.tick_pass(1000, orbital_core::Calendar::local_now());
+        runtime.tick_pass(1000, orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
         let (_, errors) = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")).unwrap_err();
         assert_eq!(errors[0]["code"], "SESSION_ENDED", "{errors}");
     }
@@ -8564,7 +8503,7 @@ mod tests {
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(60));
-        runtime.tick_pass(1000, orbital_core::Calendar::local_now());
+        runtime.tick_pass(1000, orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
         assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()));
     }
 
@@ -8686,7 +8625,7 @@ mod tests {
             Some(Ending::StreamDropped) => drop(a_stream.take()),
             Some(Ending::UnconnectedExpiry) => {
                 runtime.kernel.set_unconnected_session_expiry(Some(std::time::Duration::ZERO));
-                runtime.tick_pass(1000, orbital_core::Calendar::local_now());
+                runtime.tick_pass(1000, orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
             }
         }
         owner_work_drained(runtime);
