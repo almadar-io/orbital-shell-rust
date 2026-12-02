@@ -1735,7 +1735,14 @@ impl Host {
         let Some(orbital) = text("orbital") else {
             return Err(("program/dispatch: an event request names its orbital".to_string(), "INVALID_REQUEST", 400));
         };
-        if let Some(refused) = self.kernel.refusal(&request) {
+        let channel = if flag("input") {
+            orbital_core::effects::response::RequestChannel::Input
+        } else if flag("client") {
+            orbital_core::effects::response::RequestChannel::Client
+        } else {
+            orbital_core::effects::response::RequestChannel::Program
+        };
+        if let Some(refused) = self.kernel.refusal(&orbital, &request, channel) {
             let locale = refused.rejections.as_ref().and_then(|r| r.first()).is_some_and(|r| r.code == orbital_core::effects::response::TransitionRejectionCode::LocaleNotDeclared);
             if locale {
                 return Err((refused.error.unwrap_or_default(), "LOCALE_NOT_DECLARED", 400));
@@ -1787,15 +1794,8 @@ impl Host {
             let Some(trait_name) = request.target_trait.clone() else {
                 return Err(("program/dispatch: an input request names its trait".to_string(), "NO_TRAIT", 400));
             };
-            let declared = self.external_inputs().iter().any(|i| i.orbital == orbital && i.trait_name == trait_name && i.event == request.event);
-            if !declared {
-                return self.respond_leg(&[], EventResponse::not_an_external_input(&trait_name, &request.event), flags).map(LegStart::Answered);
-            }
             LegRun::Input { trait_name }
         } else {
-            if let Some(trait_name) = self.inbound_only_trait(&orbital, request.target_trait.as_deref(), &request.event) {
-                return self.respond_leg(&[], EventResponse::inbound_only(&trait_name, &request.event), flags).map(LegStart::Answered);
-            }
             if let Some(seeds) = request.mount.as_deref().filter(|seeds| !seeds.is_empty()) {
                 let plan = self.kernel.prepare_mount(&restored, seeds, request.traits.as_deref(), request.entity_by_trait.as_ref(), Some(&entity_id));
                 LegRun::Mount { seeds: seeds.to_vec(), unseeded: plan.unseeded, restored_rows: plan.restored_rows }
@@ -3887,6 +3887,46 @@ mod tests {
         assert_eq!(leg["success"], true, "control: a targeted leg is the delegated leg: {leg}");
         let plain = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "ADD_NOTE" })).unwrap();
         assert_ne!(plain["rejections"][0]["code"], "client-circuit-state-refused", "control: a request carrying nothing is admitted: {plain}");
+    }
+
+    fn reach() -> Arc<Host> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let schema = serde_json::from_value(serde_json::json!({
+            "name": "Reach", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Bucket",
+                "entity": { "name": "Obj", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "signed", "type": "string" }] },
+                "traits": [
+                    { "name": "Uploader", "linkedEntity": "Obj",
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Upload", "action": "UPLOAD" }]] },
+                          { "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [["emit", "SIGN_ASK", {}]] }] } },
+                    { "name": "Signer", "linkedEntity": "Obj",
+                      "listens": [{ "event": "SIGN_ASK", "triggers": "SIGN", "source": { "kind": "trait", "trait": "Uploader" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.signed", "yes"]] }] } }] }]
+        }))
+        .unwrap();
+        runtime.register_schema(schema).unwrap();
+        runtime
+    }
+
+    /// G-CROSS-959, twin of `exec_dist::server_client_reach`: a request its door marks `client` naming an event no client
+    /// can produce (EXEC-DIST-8) is refused before admission, on a native leg and on a `.lolo` leg's begin alike; the
+    /// program's own dispatch, `wire` or not (std-mock-seed and std-agent-identity ask with `wire`), still runs.
+    #[test]
+    fn a_native_host_refuses_an_event_no_client_can_send() {
+        let runtime = reach();
+        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "c1" })).unwrap();
+        assert_eq!(refused["rejections"][0]["code"], "not-client-sendable", "{refused}");
+        assert!(refused.get("transitions").is_none(), "nothing ran: {refused}");
+        let lolo = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "lolo": "begin", "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "c1" })).unwrap();
+        assert_eq!(lolo["rejections"][0]["code"], "not-client-sendable", "a .lolo leg begins through the same refusal: {lolo}");
+        let ui = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Uploader", "event": "UPLOAD", "clientId": "c1" })).unwrap();
+        assert_eq!(ui["success"], true, "control: an event a rendered control names: {ui}");
+        let program = dispatch_request(&runtime, serde_json::json!({ "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN" })).unwrap();
+        assert_eq!(program["success"], true, "control: an in-program dispatch is the program's own step: {program}");
+        let wired = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "seed-1" })).unwrap();
+        assert_eq!(wired["success"], true, "control: a program's own `wire` dispatch is no client's: {wired}");
     }
 
     fn gate() -> Arc<Host> {
