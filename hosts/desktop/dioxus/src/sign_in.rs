@@ -160,6 +160,61 @@ pub fn parse_refresh(text: &str) -> Result<Renewed, String> {
     }
 }
 
+/// The publisher's `/__/auth.json` when the app signs in on our own issuer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuerDeclaration {
+    pub issuer: String,
+    pub app: String,
+    pub google_client_id: String,
+}
+
+/// What the site's `/__/auth.json` selects: a 200 is the issuer, a 404 is Firebase; anything else is an error, never a fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Declared {
+    Issuer(IssuerDeclaration),
+    Firebase,
+}
+
+pub fn parse_declaration(status: u16, text: &str) -> Result<Declared, String> {
+    if status == 404 {
+        return Ok(Declared::Firebase);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("/__/auth.json answered {status}"));
+    }
+    let file: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("/__/auth.json: {e}"))?;
+    let field = |name: &str| {
+        file.get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("/__/auth.json has no {name}"))
+    };
+    Ok(Declared::Issuer(IssuerDeclaration { issuer: field("issuer")?, app: field("app")?, google_client_id: field("googleClientId")? }))
+}
+
+/// The issuer's refresh call: the URL and the JSON body, posted by the caller's HTTPS transport.
+pub fn issuer_refresh_request(declaration: &IssuerDeclaration, refresh_token: &str) -> (String, String) {
+    let body = serde_json::json!({ "app": declaration.app, "refreshToken": refresh_token }).to_string();
+    (format!("{}/v1/refresh", declaration.issuer.trim_end_matches('/')), body)
+}
+
+/// Read the issuer's refresh answer. A 401 means the refresh token is revoked, expired or reused: the viewer is signed out.
+pub fn parse_issuer_refresh(status: u16, text: &str) -> Result<Renewed, String> {
+    let answer: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("token refresh: {e}"))?;
+    if !(200..300).contains(&status) {
+        let name = answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("unnamed");
+        return Err(format!("token refresh refused ({status}): {name}"));
+    }
+    let text_of = |name: &str| answer.get(name).and_then(serde_json::Value::as_str).map(str::to_string);
+    match (text_of("idToken"), text_of("refreshToken"), answer.get("expiresIn").and_then(serde_json::Value::as_u64)) {
+        (Some(id_token), Some(refresh_token), Some(expires_in_secs)) => {
+            Ok(Renewed { tokens: DeviceTokens { id_token, refresh_token }, expires_in_secs })
+        }
+        _ => Err("token refresh: the answer carries no idToken, refreshToken or expiresIn".into()),
+    }
+}
+
 /// The viewer an ID token names, from its claims (`sub`, `email`, `name`, `exp`).
 pub fn viewer_of(id_token: &str) -> Result<Viewer, String> {
     let mut parts = id_token.split('.');
@@ -215,8 +270,34 @@ pub mod desktop {
         Ok((viewer_of(&tokens.id_token)?, tokens))
     }
 
-    /// Renew the pair with the refresh token, through the site's own Firebase web config.
+    fn body_of(outcome: Result<ureq::Response, ureq::Error>) -> Result<(u16, String), String> {
+        match outcome {
+            Ok(reply) => {
+                let status = reply.status();
+                Ok((status, reply.into_string().map_err(|e| e.to_string())?))
+            }
+            Err(ureq::Error::Status(status, reply)) => Ok((status, reply.into_string().map_err(|e| e.to_string())?)),
+            Err(e) => Err(format!("{e}")),
+        }
+    }
+
+    /// Renew the pair with the refresh token: through the issuer the site declares, or, when it declares none (404),
+    /// through the site's own Firebase web config.
     pub fn renew(site: &str, refresh_token: &str) -> Result<Renewed, String> {
+        let (status, declaration) = body_of(ureq::get(&format!("{}/__/auth.json", site.trim_end_matches('/'))).call())
+            .map_err(|e| format!("sign-in: the site's auth declaration: {e}"))?;
+        match parse_declaration(status, &declaration)? {
+            Declared::Issuer(issuer) => {
+                let (url, body) = issuer_refresh_request(&issuer, refresh_token);
+                let (status, answer) = body_of(ureq::post(&url).set("content-type", "application/json").send_string(&body))
+                    .map_err(|e| format!("token refresh: {e}"))?;
+                parse_issuer_refresh(status, &answer)
+            }
+            Declared::Firebase => renew_firebase(site, refresh_token),
+        }
+    }
+
+    fn renew_firebase(site: &str, refresh_token: &str) -> Result<Renewed, String> {
         let init = ureq::get(&format!("{}/__/firebase/init.json", site.trim_end_matches('/')))
             .call()
             .map_err(|e| format!("sign-in: the site's firebase config: {e}"))?
@@ -373,6 +454,42 @@ mod tests {
         let renewed = parse_refresh(r#"{"id_token":"id2","refresh_token":"r2","expires_in":"3600"}"#).unwrap();
         assert_eq!(renewed, Renewed { tokens: DeviceTokens { id_token: "id2".into(), refresh_token: "r2".into() }, expires_in_secs: 3600 });
         assert!(parse_refresh(r#"{"error":{"message":"TOKEN_EXPIRED"}}"#).is_err(), "control: a refused refresh is an error");
+    }
+
+    fn declaration() -> IssuerDeclaration {
+        IssuerDeclaration { issuer: "https://auth.example.io/".into(), app: "kflow".into(), google_client_id: "g".into() }
+    }
+
+    #[test]
+    fn a_200_declaration_selects_the_issuer_and_a_404_selects_firebase() {
+        let file = r#"{"issuer":"https://auth.example.io/","app":"kflow","googleClientId":"g"}"#;
+        assert_eq!(parse_declaration(200, file).unwrap(), Declared::Issuer(declaration()));
+        assert_eq!(parse_declaration(404, "").unwrap(), Declared::Firebase);
+    }
+
+    #[test]
+    fn control_any_other_answer_or_a_malformed_declaration_is_an_error_not_a_fallback() {
+        assert!(parse_declaration(500, "").is_err());
+        assert!(parse_declaration(403, "{}").is_err());
+        assert!(parse_declaration(200, "not json").is_err());
+        assert!(parse_declaration(200, r#"{"issuer":"https://auth.example.io","app":"kflow"}"#).is_err());
+        assert!(parse_declaration(200, r#"{"issuer":"","app":"kflow","googleClientId":"g"}"#).is_err());
+    }
+
+    #[test]
+    fn the_issuer_refresh_posts_app_and_token_and_reads_the_rotated_pair() {
+        let (url, body) = issuer_refresh_request(&declaration(), "r1");
+        assert_eq!(url, "https://auth.example.io/v1/refresh");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({ "app": "kflow", "refreshToken": "r1" }));
+        let renewed = parse_issuer_refresh(200, r#"{"idToken":"id2","refreshToken":"r2","expiresIn":3600,"user":{"uid":"u1"}}"#).unwrap();
+        assert_eq!(renewed, Renewed { tokens: DeviceTokens { id_token: "id2".into(), refresh_token: "r2".into() }, expires_in_secs: 3600 });
+    }
+
+    #[test]
+    fn control_a_revoked_refresh_token_is_refused_and_a_partial_answer_is_an_error() {
+        let refused = parse_issuer_refresh(401, r#"{"error":"invalid-refresh-token"}"#).unwrap_err();
+        assert!(refused.contains("401") && refused.contains("invalid-refresh-token"));
+        assert!(parse_issuer_refresh(200, r#"{"idToken":"id2","refreshToken":"r2"}"#).is_err());
     }
 
     #[test]

@@ -118,7 +118,8 @@ impl SelfSubstrate {
     /// thread served, so what that dispatch defers in turn completes on the asking tab (EXEC-QUEUE-10).
     fn later(self: &Arc<Self>, op: &str, args: &[Value], lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> orbital_core::runtime::native_host::SubstrateWork {
         let (this, op, args) = (Arc::clone(self), op.to_string(), args.to_vec());
-        let session = this.shared().and_then(|runtime| runtime.kernel.thread_session());
+        // In a program step the asking session is the step's asker (EXEC-FIELD-3), not the program session.
+        let session = this.shared().and_then(|runtime| runtime.kernel.asking_session());
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
         let origin = this
             .shared()
@@ -1761,7 +1762,7 @@ impl Host {
             return Err(leg_failure("program/dispatch: an event request names its orbital".to_string(), Refusal::INVALID_REQUEST));
         };
         let _origin = self.enter_origin(request.client_id.as_deref());
-        let caller = RequestCaller { wire: flags.wire, input: flag("input") };
+        let caller = RequestCaller { wire: flags.wire, input: flag("input"), client: flag("client") };
         match self.kernel.open_request(&orbital, &request, caller).map_err(RequestFailure::into_parts)? {
             Opened::Answered(answer) => self.respond_leg(&[], answer, flags).map(LegStart::Answered),
             Opened::Run(open) => Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags }))),
@@ -3974,6 +3975,62 @@ mod tests {
         assert_eq!(host_error(KernelError::PayloadInvalid("bad".to_string())).refusal().status, 400);
     }
 
+    /// A hook whose handler asks a keyed `program/dispatch` of a sibling's input: the handler answers either inside that
+    /// dispatch's cascade (it listens for what the sibling emits) or from the call's own completion.
+    fn relay_program(answer_in_cascade: bool) -> orbital_core::OrbitalSchema {
+        let answer = |body: &str| serde_json::json!([["emit", "ASK_ANSWERED", { "status": 200, "body": body }]]);
+        let (on_seen, on_worked) = if answer_in_cascade { (answer("cascade"), serde_json::json!([])) } else { (serde_json::json!([]), answer("completion")) };
+        serde_json::from_value(serde_json::json!({
+            "name": "Relay",
+            "inbound": ["ask"],
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Relay",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Agent", "linkedEntity": "Run",
+                    "emits": [{ "event": "ASK_ANSWERED" }],
+                    "listens": [{ "event": "WORK_DONE", "triggers": "WORK_SEEN", "source": { "kind": "trait", "trait": "Worker" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                        "events": [{ "key": "ASK", "inbound": { "name": "ask", "answers": "ASK_ANSWERED" } }, { "key": "WORK_SEEN" }, { "key": "WORKED" }, { "key": "WORK_FAILED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "waiting", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.WORK", {}, { "key": "work-1", "emit": { "success": "WORKED", "failure": "WORK_FAILED" } }]] },
+                            { "from": "waiting", "to": "waiting", "event": "WORK_SEEN", "effects": on_seen },
+                            { "from": "waiting", "to": "idle", "event": "WORKED", "effects": on_worked },
+                            { "from": "waiting", "to": "idle", "event": "WORK_FAILED", "effects": [["emit", "ASK_ANSWERED", { "status": 500, "body": "@payload.error" }]] }]
+                    }
+                }, {
+                    "name": "Worker", "linkedEntity": "Run",
+                    "emits": [{ "event": "WORK_DONE" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "WORK", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "WORK", "effects": [["emit", "WORK_DONE", {}]] }]
+                    }
+                }]
+            }]
+        }))
+        .expect("the relay program parses")
+    }
+
+    fn await_relay(answer_in_cascade: bool) -> (u16, String) {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(relay_program(answer_in_cascade)).unwrap();
+        let answer = runtime.deliver_inbound_awaiting("ask", [], "{}", Some(std::time::Duration::from_secs(10)));
+        (answer.status, answer.body)
+    }
+
+    #[test]
+    fn an_awaited_hook_answered_inside_a_keyed_program_dispatchs_cascade_reaches_its_caller() {
+        assert_eq!(await_relay(true), (200, "cascade".to_string()));
+    }
+
+    #[test]
+    fn control_an_awaited_hook_answered_by_its_keyed_program_dispatchs_completion_reaches_its_caller() {
+        assert_eq!(await_relay(false), (200, "completion".to_string()));
+    }
+
     #[test]
     fn a_program_inputs_trace_ask_answers_the_last_steps_this_host_traced() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -4192,6 +4249,48 @@ mod tests {
         assert_eq!(leg["success"], true, "control: a targeted leg is the delegated leg: {leg}");
         let plain = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "ADD_NOTE" })).unwrap();
         assert_ne!(plain["rejections"][0]["code"], "client-circuit-state-refused", "control: a request carrying nothing is admitted: {plain}");
+    }
+
+    fn reach() -> Arc<Host> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let schema = serde_json::from_value(serde_json::json!({
+            "name": "Reach", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Bucket",
+                "entity": { "name": "Obj", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "signed", "type": "string" }] },
+                "traits": [
+                    { "name": "Uploader", "linkedEntity": "Obj",
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Upload", "action": "UPLOAD" }]] },
+                          { "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [["emit", "SIGN_ASK", {}]] }] } },
+                    { "name": "Signer", "linkedEntity": "Obj",
+                      "listens": [{ "event": "SIGN_ASK", "triggers": "SIGN", "source": { "kind": "trait", "trait": "Uploader" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.signed", "yes"]] }] } }] }]
+        }))
+        .unwrap();
+        runtime.register_schema(schema).unwrap();
+        runtime
+    }
+
+    /// G-CROSS-959, twin of `exec_dist::server_client_reach`: a request its door marks `client` naming an event no client
+    /// can produce (EXEC-DIST-8) is refused before admission, on a native leg and on a `.lolo` leg's begin alike; the
+    /// program's own dispatch, `wire` or not (std-mock-seed and std-agent-identity ask with `wire`), still runs.
+    #[test]
+    fn a_native_host_refuses_an_event_no_client_can_send() {
+        let runtime = reach();
+        mount_session(&runtime, "c1");
+        mount_session(&runtime, "seed-1");
+        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "c1" })).unwrap();
+        assert_eq!(refused["rejections"][0]["code"], "not-client-sendable", "{refused}");
+        assert!(refused.get("transitions").is_none(), "nothing ran: {refused}");
+        let lolo = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "lolo": "begin", "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "c1" })).unwrap();
+        assert_eq!(lolo["rejections"][0]["code"], "not-client-sendable", "a .lolo leg begins through the same refusal: {lolo}");
+        let ui = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Uploader", "event": "UPLOAD", "clientId": "c1" })).unwrap();
+        assert_eq!(ui["success"], true, "control: an event a rendered control names: {ui}");
+        let program = dispatch_request(&runtime, serde_json::json!({ "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN" })).unwrap();
+        assert_eq!(program["success"], true, "control: an in-program dispatch is the program's own step: {program}");
+        let wired = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "seed-1" })).unwrap();
+        assert_eq!(wired["success"], true, "control: a program's own `wire` dispatch is no client's: {wired}");
     }
 
     fn gate() -> Arc<Host> {
@@ -7739,6 +7838,113 @@ mod tests {
     fn control_the_askers_own_completion_is_still_pushed_once_beside_the_tool_dispatch() {
         let (_runtime, mut live) = tool_painter_asked_by(Some("tab-1"));
         assert_eq!(items_of(&mut live, "DONE").len(), 1);
+    }
+
+    /// A boot trait whose completion step (a program step, as std-mock-seed's chunks are) defers a keyed `program/dispatch`
+    /// that writes a row only a signed-in viewer may create (G-CROSS-966): it runs as whoever asked (EXEC-FIELD-3).
+    fn deferred_guarded_writer() -> orbital_core::OrbitalSchema {
+        deferred_guarded_writer_with(None)
+    }
+
+    /// [`deferred_guarded_writer`] whose write names its request `options`, as std-mock-seed's chunk does.
+    fn deferred_guarded_writer_with(options: Option<serde_json::Value>) -> orbital_core::OrbitalSchema {
+        let write = match options {
+            Some(options) => serde_json::json!(["program/dispatch", "Store.Writer.WRITE", {}, options, { "key": "w1", "emit": { "success": "WROTE", "failure": "REFUSED" } }]),
+            None => serde_json::json!(["program/dispatch", "Store.Writer.WRITE", {}, { "key": "w1", "emit": { "success": "WROTE", "failure": "REFUSED" } }]),
+        };
+        let machine = |states: serde_json::Value, events: serde_json::Value, transitions: serde_json::Value| serde_json::json!({ "states": states, "events": events, "transitions": transitions });
+        serde_json::from_value(serde_json::json!({
+            "name": "Seeding",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Seed",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Seeder", "linkedEntity": "Run",
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "idle", "isInitial": true }]),
+                        serde_json::json!([{ "key": "GO", "name": "Go", "input": true }, { "key": "NEXT", "name": "Next" }, { "key": "WROTE", "name": "Wrote" }, { "key": "REFUSED", "name": "Refused" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                                ["program/dispatch", "Store.Writer.PING", {}, { "key": "p1", "emit": { "success": "NEXT", "failure": "REFUSED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "NEXT", "effects": [write] },
+                            { "from": "idle", "to": "idle", "event": "WROTE", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] }]))
+                }],
+                "pages": [{ "name": "Seed", "path": "", "protocol": "boot", "traits": [{ "ref": "Seeder" }] }]
+            }, {
+                "name": "Store",
+                "entity": { "name": "Kind", "persistence": "persistent", "create_policy": ["!=", "@user.role", "anonymous"],
+                    "fields": [{ "name": "id", "type": "string", "primaryKey": true }] },
+                "traits": [{
+                    "name": "Writer", "linkedEntity": "Kind",
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "idle", "isInitial": true }]),
+                        serde_json::json!([{ "key": "PING", "name": "Ping", "input": true }, { "key": "WRITE", "name": "Write", "input": true }]),
+                        serde_json::json!([{ "from": "idle", "to": "idle", "event": "PING", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "WRITE", "effects": [["persist", "create", "Kind", { "id": "k1" }]] }]))
+                }],
+                "pages": []
+            }]
+        }))
+        .expect("the program parses")
+    }
+
+    /// The `Kind` rows once the deferred write asked by `client` (signed in as `subject` when one is given) has settled.
+    fn kinds_written_for(client: Option<&str>, subject: Option<&str>) -> Vec<String> {
+        kinds_written_with(deferred_guarded_writer(), client, subject)
+    }
+
+    fn kinds_written_with(program: orbital_core::OrbitalSchema, client: Option<&str>, subject: Option<&str>) -> Vec<String> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(program).unwrap();
+        match (client, subject) {
+            (Some(client), Some(subject)) => sign_in(&runtime, client, subject),
+            (Some(client), None) => mount_session(&runtime, client),
+            _ => {}
+        }
+        let mut live = runtime.subscribe_live();
+        let mut request = serde_json::json!({ "orbital": "Seed", "targetTrait": "Seeder", "event": "GO" });
+        if let Some(client) = client {
+            request["clientId"] = serde_json::json!(client);
+        }
+        dispatch_request(&runtime, request).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match live.try_recv() {
+                Ok(item) if item.event == "WROTE" || item.event == "REFUSED" => break,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        runtime.persistence.list("Kind").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["id"].as_str().map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn a_boot_steps_deferred_event_request_naming_no_session_writes_as_the_signed_in_viewer_who_asked() {
+        let program = deferred_guarded_writer_with(Some(serde_json::json!({ "orbital": "Store", "targetTrait": "Writer", "event": "WRITE" })));
+        assert_eq!(kinds_written_with(program, Some("s-alice"), Some("alice")), ["k1"]);
+    }
+
+    #[test]
+    fn control_a_boot_steps_deferred_event_request_into_an_unbound_session_writes_as_no_one() {
+        let program = deferred_guarded_writer_with(Some(serde_json::json!({ "orbital": "Store", "targetTrait": "Writer", "event": "WRITE", "clientId": "seed-anonymous", "wire": true })));
+        assert!(kinds_written_with(program, Some("s-alice"), Some("alice")).is_empty());
+    }
+
+    #[test]
+    fn a_boot_steps_deferred_dispatch_writes_as_the_signed_in_viewer_who_asked() {
+        assert_eq!(kinds_written_for(Some("s-alice"), Some("alice")), ["k1"]);
+    }
+
+    #[test]
+    fn control_a_boot_steps_deferred_dispatch_asked_by_an_anonymous_viewer_is_refused() {
+        assert!(kinds_written_for(Some("tab-anon"), None).is_empty());
+    }
+
+    #[test]
+    fn control_a_boot_step_no_viewer_asked_for_defers_its_dispatch_as_no_one() {
+        assert!(kinds_written_for(None, None).is_empty());
     }
 
     fn tool_that_reads_later(dir: &std::path::Path) -> orbital_core::OrbitalSchema {
