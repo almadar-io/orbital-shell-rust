@@ -1251,7 +1251,7 @@ impl Host {
         kernel.set_memory_settler(Arc::new(|| {
             orbital_core::runtime::memory_release::release_freed_memory();
         }));
-        let (live_tx, _) = broadcast::channel(LIVE_BROADCAST_CAPACITY);
+        let live_tx = LiveTx(broadcast::channel(LIVE_BROADCAST_CAPACITY).0);
         let rows = persistence.durable().then(|| {
             Arc::new(orbital_core::runtime::credential_store::StoreCredentialRows(persistence.clone()))
                 as Arc<dyn orbital_core::runtime::credential_store::CredentialRows>
@@ -1613,7 +1613,7 @@ impl Host {
     }
 
     /// The `{ inbound, body, headers }` ask of a `program/dispatch`: [`Self::deliver_inbound`], answered `{ status, body }`.
-    /// The delivery runs inside the asking dispatch, so an answer only a later completion carries is not waited for.
+    /// A delivery whose handler left a call open waits for the answer a later dispatch carries ([`Self::deliver_inbound_awaiting`]).
     fn inbound_answer(&self, ask: &ValueMap) -> Result<Value, String> {
         self.inbound_answer_for(&Posted::default(), ask)
     }
@@ -3230,6 +3230,44 @@ mod tests {
         assert_eq!(feed(&runtime, |_| true)["seen"], "E1E2", "cancel-call stopped the stream");
     }
 
+    fn idle_feed() -> Arc<Host> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        runtime.dispatch_continuing("Watch", "default", "OPEN", Value::Null, None, None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        runtime
+    }
+
+    fn seen_within(runtime: &Host, wanted: &str, wait: std::time::Duration) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let entity = serde_json::to_value(&runtime.kernel.snapshot_trait("Watch", Some("default")).entity).unwrap();
+            if entity["seen"] == wanted || std::time::Instant::now() > deadline {
+                return entity;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_live_send_wakes_a_waiting_stream_so_its_item_arrives_at_once() {
+        let runtime = idle_feed();
+        runtime.live_tx.send(LiveBroadcastItem::program_wide_completion(
+            vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }],
+            None,
+        )
+        .remove(0));
+        let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
+        assert_eq!(entity["seen"], "DELTA", "a completion's program-wide emit reached the waiting stream well inside the pump's 5 s fallback: {entity}");
+    }
+
+    #[test]
+    fn control_a_waiting_stream_with_nothing_sent_stays_empty() {
+        let runtime = idle_feed();
+        let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
+        assert!(entity.get("seen").and_then(serde_json::Value::as_str).unwrap_or_default().is_empty(), "no item arrived: {entity}");
+    }
+
     fn trace_poll(source: &mut orbital_core::runtime::native_host::SubstrateSource) -> serde_json::Value {
         match source() {
             orbital_core::runtime::os_host::completion::StreamPoll::Item(item) => serde_json::to_value(item).unwrap(),
@@ -3959,6 +3997,23 @@ mod tests {
         assert_eq!(await_relay(false), (200, "completion".to_string()));
     }
 
+    fn hosted_relay(answer_in_cascade: bool) -> serde_json::Value {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(relay_program(answer_in_cascade)).unwrap();
+        ask(&runtime, "program/dispatch", &[serde_json::json!({ "inbound": "ask", "body": "{}", "headers": {} })]).unwrap()
+    }
+
+    #[test]
+    fn a_hosted_hook_answered_by_a_later_completion_reaches_its_host() {
+        // G-ORBITAL-SHELL-RUST-076: a guest's hook whose answer comes after deferred I/O.
+        assert_eq!(hosted_relay(false), serde_json::json!({ "status": 200, "body": "completion" }));
+    }
+
+    #[test]
+    fn control_a_hosted_hook_answered_inside_its_delivering_cascade_reaches_its_host() {
+        assert_eq!(hosted_relay(true), serde_json::json!({ "status": 200, "body": "cascade" }));
+    }
+
     #[test]
     fn a_program_inputs_trace_ask_answers_the_last_steps_this_host_traced() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -4193,11 +4248,30 @@ mod tests {
                     { "name": "Signer", "linkedEntity": "Obj",
                       "listens": [{ "event": "SIGN_ASK", "triggers": "SIGN", "source": { "kind": "trait", "trait": "Uploader" } }],
                       "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                          { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.signed", "yes"]] }] } }] }]
+                          { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.signed", "yes"]] }] } },
+                    { "name": "Meter", "linkedEntity": "Obj",
+                      "ticks": [{ "name": "due", "interval": 1000, "effects": [["emit", "SAMPLE", {}]] },
+                                { "name": "late", "interval": 1000, "runsInBackground": true, "effects": [["emit", "LATE", {}]] }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [["set", "@entity.signed", "sampled"]] },
+                          { "from": "idle", "to": "idle", "event": "LATE", "effects": [["set", "@entity.signed", "late"]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Meter" }] }] }]
         }))
         .unwrap();
         runtime.register_schema(schema).unwrap();
         runtime
+    }
+
+    /// G-CROSS-979, twin of `exec_dist::server_client_reach` `control_a_server_awaited_traits_own_tick_emit_is_admitted`:
+    /// the browser fires a routed trait's tick that is not `[background]` and posts its emit, which the trait's own arm
+    /// takes; a `[background]` tick's emit is the host's only.
+    #[test]
+    fn a_native_host_admits_a_routed_traits_own_tick_emit_and_refuses_a_background_ones() {
+        let runtime = reach();
+        let sampled = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Meter", "event": "SAMPLE", "clientId": "c1" })).unwrap();
+        assert_eq!(sampled["success"], true, "{sampled}");
+        let late = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Meter", "event": "LATE", "clientId": "c1" })).unwrap();
+        assert_eq!(late["rejections"][0]["code"], "not-client-sendable", "{late}");
     }
 
     /// G-CROSS-959, twin of `exec_dist::server_client_reach`: a request its door marks `client` naming an event no client
@@ -4257,8 +4331,8 @@ mod tests {
         let guest = GuestOf(host.clone(), Mutex::new(host.subscribe_live()));
         assert!(guest.take_host_dispatches().is_empty(), "nothing yet");
         let response = orbital_core::EventResponse { success: true, ..Default::default() };
-        let _ = host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
-        let _ = host.live_tx.send(LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
+        host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
+        host.live_tx.send(LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
         let taken = guest.take_host_dispatches();
         assert_eq!(taken.len(), 2, "the host-run dispatch and the pushed emit: {taken:?}");
         let json = orbital_core::json_value::value_to_json(&taken[0]);
