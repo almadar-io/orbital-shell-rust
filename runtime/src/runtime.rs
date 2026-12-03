@@ -116,10 +116,10 @@ impl SelfSubstrate {
     /// The work of a deferred keyed op (EXEC-QUEUE-13), built on the asking thread: it runs in the session that thread
     /// entered, so a deferred `program/dispatch` keeps the asking session's identity (EXEC-AGENT-1), and for the tab that
     /// thread served, so what that dispatch defers in turn completes on the asking tab (EXEC-QUEUE-10).
-    fn later(self: &Arc<Self>, op: &str, args: &[Value], lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> orbital_core::runtime::native_host::SubstrateWork {
+    fn later(self: &Arc<Self>, op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker, lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> orbital_core::runtime::native_host::SubstrateWork {
         let (this, op, args) = (Arc::clone(self), op.to_string(), args.to_vec());
         // In a program step the asking session is the step's asker (EXEC-FIELD-3), not the program session.
-        let session = this.shared().and_then(|runtime| runtime.kernel.asking_session());
+        let session = asker.session().map(str::to_string);
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
         let origin = this
             .shared()
@@ -1067,7 +1067,7 @@ fn host_of(
     .with_substrate(Some(Arc::clone(substrate) as Arc<dyn orbital_core::effects::executor::SubstrateHandler>))
     .with_substrate_later(Some({
         let substrate = Arc::clone(substrate);
-        Arc::new(move |op: &str, args: &[Value], lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>| substrate.later(op, args, lineage)) as Arc<orbital_core::runtime::native_host::SubstrateLater>
+        Arc::new(move |op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker, lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>| substrate.later(op, args, asker, lineage)) as Arc<orbital_core::runtime::native_host::SubstrateLater>
     }))
     .with_substrate_streams(Some({
         let substrate = Arc::clone(substrate);
