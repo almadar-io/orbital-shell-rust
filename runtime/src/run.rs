@@ -30,10 +30,11 @@ pub enum RunEnd {
 /// `[background]` tick, running the due `[background]` ticks every check (EXEC-TICK-6). A message on (or the
 /// hang-up of) `stop` cancels each open call through the `cancel-call` path and ends the run.
 pub fn hold(host: &Host, stop: &std::sync::mpsc::Receiver<()>) -> RunEnd {
+    let turn = host.kernel().host_turn(None);
     const CHECK: std::time::Duration = std::time::Duration::from_millis(50);
     loop {
         host.tick_pass(host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64));
-        if host.open_calls().is_empty() && host.kernel().pending_background_ticks().is_empty() && !host.kernel().owner_work_in_flight() {
+        if host.open_calls().is_empty() && turn.pending_background_ticks().is_empty() && !host.kernel().owner_work_in_flight() {
             return RunEnd::Idle;
         }
         match stop.recv_timeout(CHECK) {
@@ -257,7 +258,7 @@ mod tests {
     }
 
     fn inited(host: &Host) -> serde_json::Value {
-        serde_json::to_value(&host.kernel().snapshot_trait("Worker", Some(RUN_ENTITY)).entity).unwrap()["inited"].clone()
+        serde_json::to_value(&host.kernel().host_turn(None).snapshot_trait("Worker", Some(RUN_ENTITY)).entity).unwrap()["inited"].clone()
     }
 
     #[test]
