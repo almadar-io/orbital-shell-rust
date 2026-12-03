@@ -1,8 +1,6 @@
 //! The native program host: one `orbital_core::RuntimeKernel` with the native ports a program asks for, the host every
 //! native consumer boots a program on (`orb run`, `cli-*` programs, `orb mcp --program`, the add-ons, the generated Rust app).
 
-#[path = "live_replay.rs"]
-mod live_replay;
 #[path = "trace.rs"]
 mod trace;
 use trace::TraceJournal;
@@ -199,31 +197,18 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
     })
 }
 
-/// [`host_live_stream`] for a named client, from its mailbox: every frame carries its `id` (`<boot>-<n>`), and a stream
-/// opened with `since` resumes after that frame, so what was made while the client had no stream is not lost.
+/// [`host_live_stream`] for a named client, the kernel's live stream of it: every frame carries its `id`
+/// (`<boot>-<n>`), and a stream opened with `since` resumes after that frame, so what was made while the client had no
+/// stream is not lost.
 fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>) -> orbital_core::runtime::native_host::SubstrateSource {
     use orbital_core::runtime::os_host::completion::StreamPoll;
-    let mut mail = runtime.live_mail.open(&runtime.kernel, &client, since.as_deref(), || runtime.subscribe_live(), |session| runtime.kernel.session_ended(session));
+    let Some(mut stream) = runtime.kernel.open_live_stream(&client, since.as_deref()) else { return Box::new(|| StreamPoll::Ended) };
     let host = Arc::downgrade(runtime);
-    let _stream = runtime.kernel.open_session_stream(&client);
     Box::new(move || {
-        let _held = &_stream;
         let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
-        let admit = |item: &LiveBroadcastItem| {
-            item.delivered_to(Some(&client), |item| {
-                let turn = runtime.kernel.host_turn(Some(client.as_str()));
-                turn.session_viewer().is_ok_and(|viewer| runtime.live_item_visible_to(item, &viewer))
-            })
-        };
-        match mail.poll(&runtime.kernel, admit) {
-            live_replay::MailPoll::Frame(id, item) => {
-                let Value::Object(fields) = item.frame_value() else { return StreamPoll::Idle };
-                let mut fields = ValueMap::clone(&fields);
-                fields.insert("id".to_string().into(), Value::string(id));
-                StreamPoll::Item(Value::object(fields))
-            }
-            live_replay::MailPoll::Idle => StreamPoll::Waiting,
-            live_replay::MailPoll::Ended => StreamPoll::Ended,
+        match stream.next(&runtime.kernel) {
+            Some(frame) => StreamPoll::Item(frame.value()),
+            None => StreamPoll::Waiting,
         }
     })
 }
@@ -298,7 +283,7 @@ impl SelfSubstrate {
         pushed.stamp_hops(&outcomes);
         let ran = orbital_core::HostRan { orbital: None, trait_name, event, payload, entity_id: orbital_core::RUNTIME_SINGLETON };
         if let Some(item) = runtime.kernel.host_dispatch_item(&ran, pushed, asker.as_deref()) {
-            live_send(&runtime.live_tx, item);
+            live_send(&runtime.kernel, &runtime.live_tx, item);
         }
         serde_json::to_value(&response)
             .and_then(serde_json::from_value)
@@ -971,8 +956,10 @@ pub struct TraceAsk {
     pub answer: String,
 }
 
-/// Send `item` to the live broadcast and wake the streams waiting on it (their sources answer `Waiting`).
-fn live_send(tx: &broadcast::Sender<LiveBroadcastItem>, item: LiveBroadcastItem) {
+/// Publish `item` to the kernel's client live windows and the live broadcast, and wake the streams waiting on it (their
+/// sources answer `Waiting`).
+fn live_send(kernel: &RuntimeKernel, tx: &broadcast::Sender<LiveBroadcastItem>, item: LiveBroadcastItem) {
+    kernel.live_publish(&item);
     let _ = tx.send(item);
     orbital_core::runtime::os_host::stream_pump::wake_streams();
 }
@@ -1124,8 +1111,6 @@ pub struct Host {
     /// shared by every subscriber connection; dropped receivers are pruned by `tokio`
     /// on the next send.
     live_tx: broadcast::Sender<LiveBroadcastItem>,
-    /// Each client's numbered live frames, kept across its streams so a reopened stream resumes (`program/live { since }`).
-    live_mail: live_replay::LiveMailboxes,
     /// Background ticks mid-dispatch: a delivery waiting on a tick is not unanswered while its answer is in flight ([`Self::deliver_inbound_awaiting`]).
     ticks_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     substrate: Arc<SelfSubstrate>,
@@ -1362,7 +1347,7 @@ impl Host {
                             response.stamp_hops(&outcomes);
                             let ran = orbital_core::HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: &site.entity_id };
                             for item in kernel.live_items_of_completion(&ran, response, client_id) {
-                                live_send(&tx, item);
+                                live_send(kernel, &tx, item);
                             }
                         }
                     }
@@ -1404,7 +1389,6 @@ impl Host {
             persistence,
             entity_source,
             live_tx,
-            live_mail: live_replay::LiveMailboxes::new(),
             ticks_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             substrate,
             credential_store_failure,
@@ -1435,7 +1419,7 @@ impl Host {
     /// no-op when nobody is subscribed (`send` errors only on zero receivers, which
     /// this ignores — mirrors the TS sink's fire-and-forget `liveBroadcastSink?.(...)`).
     pub fn broadcast_live(&self, item: LiveBroadcastItem) {
-        live_send(&self.live_tx, item);
+        live_send(&self.kernel, &self.live_tx, item);
     }
 
     /// `reference` resolved against the store as it is now, for the identity bound to the session this thread is
@@ -1500,7 +1484,7 @@ impl Host {
         client_id: Option<&str>,
     ) {
         for item in self.kernel.live_items_of(response, client_id) {
-            live_send(&self.live_tx, item);
+            live_send(&self.kernel, &self.live_tx, item);
         }
     }
 
@@ -2731,6 +2715,7 @@ mod tests {
     fn g_cross_853_an_item_made_while_a_viewers_stream_is_closed_arrives_on_the_stream_reopened_after_its_last_frame() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let _session_lives = host.kernel.open_session_stream("c1");
         let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
         let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
         let mut source = guest.live_source(&options).expect("a stream");
@@ -2747,6 +2732,26 @@ mod tests {
         assert_ne!(missed["id"], first["id"]);
         host.broadcast_live(LiveBroadcastItem::call_message("LATER".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
         assert_eq!(poll_item(&mut again).map(|i| i["event"].clone()), Some(serde_json::json!("LATER")), "control: the first frame is not sent again and another viewer's item never is");
+    }
+
+    /// EXEC-DIST-9: a viewer's frames are its session's; once the session ended with its last stream, an item made in the
+    /// gap is not held for it by the host, and the stream reopened after the session's last frame starts empty.
+    #[test]
+    fn control_an_item_made_after_a_viewers_session_ended_is_not_held_for_the_reopened_stream() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
+        let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
+        let mut source = guest.live_source(&options).expect("a stream");
+        host.broadcast_live(LiveBroadcastItem::call_message("FIRST".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
+        let id = poll_item(&mut source).expect("the open stream carries it")["id"].as_str().expect("an id").to_string();
+        drop(source);
+        assert!(host.kernel.session_ended("c1"));
+        host.broadcast_live(LiveBroadcastItem::call_message("MISSED".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
+        let Value::Object(resumed) = live_options(serde_json::json!({ "clientId": "c1", "since": id })) else { panic!("options") };
+        let mut again = guest.live_source(&resumed).expect("a stream");
+        host.broadcast_live(LiveBroadcastItem::call_message("LATER".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
+        assert_eq!(poll_item(&mut again).map(|i| i["event"].clone()), Some(serde_json::json!("LATER")));
     }
 
     #[test]
