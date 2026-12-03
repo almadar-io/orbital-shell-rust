@@ -448,7 +448,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let kernel = Arc::clone(&host.kernel);
         let (owned_trait, owned_row, owned_event, owned_tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart =
-            Box::new(move || kernel.start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref()));
+            Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref()));
         let outcomes = host.finish_guest_by(start, None, None, true).map_err(|e| e.to_string())?;
         if let Some(leg) = leg {
             let mut legs = host.legs.lock();
@@ -733,7 +733,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let kernel = Arc::clone(&host.kernel);
         let target = row.map(|row| (trait_name, row));
         let (owned_trait, owned_row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
-        host.finish_guest(Box::new(move || kernel.start_dispatch(&owned_trait, owned_row.as_deref(), &event, payload, None, None)), None, target)
+        host.finish_guest(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.start_dispatch(&owned_trait, owned_row.as_deref(), &event, payload, None, None)), None, target)
             .map_err(|e| e.to_string())
     }
 
@@ -1665,7 +1665,7 @@ impl Host {
         self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
         let (kernel, owned_trait, owned_tick) = (Arc::clone(&self.kernel), trait_name.to_string(), tick.to_string());
-        let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move || kernel.start_dispatch_tick(&owned_trait, None, &owned_tick));
+        let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.start_dispatch_tick(&owned_trait, None, &owned_tick));
         let program = &self.kernel;
         let finished = self.finish_sent_by(start, None, None, |dispatch| program.send_program_dispatch(dispatch));
         self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -1967,13 +1967,13 @@ impl Host {
         &self,
         start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
     ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_in(start, None)
+        self.finish_in(move |_: &orbital_core::runtime::kernel::Turn<'_>| start(), None)
     }
 
     /// [`Self::finish`] for a dispatch that is `lineage`'s work (EXEC-SEED-7); `None` keeps the mount this thread runs.
     fn finish_in(
         &self,
-        start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
+        start: impl for<'t> FnOnce(&orbital_core::runtime::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError>,
         lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
     ) -> Result<DispatchOutcomes, HostError> {
         let _mount = lineage.is_some().then(|| self.enter_mount(lineage));
@@ -1988,7 +1988,7 @@ impl Host {
             answered
         };
         let _driving = DrivingInPlace::enter();
-        let result = start().and_then(|progress| drive_concurrent(&self.kernel, progress, &answer));
+        let result = start(&self.kernel.turn_here()).and_then(|progress| drive_concurrent(&self.kernel, progress, &answer));
         result.map_err(dispatch_host_error)
     }
 
@@ -2142,7 +2142,7 @@ impl Host {
         let kernel = Arc::clone(&self.kernel);
         let (route, raw_body) = (route.clone(), raw_body.to_string());
         let headers: Vec<(String, String)> = headers.into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        Box::new(move || kernel.start_inbound(&route, headers.iter().map(|(name, value)| (name.as_str(), value.as_str())), &raw_body, credential.as_deref()))
+        Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.start_inbound(&route, headers.iter().map(|(name, value)| (name.as_str(), value.as_str())), &raw_body, credential.as_deref()))
     }
 
     /// [`Self::deliver_inbound`] for a host that serves one caller at a time (the `orb` command runner): a delivery
@@ -2228,7 +2228,7 @@ impl Host {
         let kernel = Arc::clone(&self.kernel);
         let (trait_name, entity_id, event_name, delivery, log) = (trait_name.to_string(), entity_id.to_string(), event_name.to_string(), delivery.cloned(), log.cloned());
         self.finish_sent(
-            Box::new(move || kernel.start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
+            Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
             None,
         )
     }
@@ -2264,7 +2264,7 @@ impl Host {
         let kernel = Arc::clone(&self.kernel);
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.to_string(), event_name.to_string());
         self.finish_sent(
-            Box::new(move || kernel.start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
+            Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
             None,
         )
     }
