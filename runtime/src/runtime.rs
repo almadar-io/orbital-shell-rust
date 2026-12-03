@@ -116,20 +116,15 @@ impl SelfSubstrate {
     /// The work of a deferred keyed op (EXEC-QUEUE-13), built on the asking thread: it runs in the session that thread
     /// entered, so a deferred `program/dispatch` keeps the asking session's identity (EXEC-AGENT-1), and for the tab that
     /// thread served, so what that dispatch defers in turn completes on the asking tab (EXEC-QUEUE-10).
-    fn later(self: &Arc<Self>, op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker, lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> orbital_core::runtime::native_host::SubstrateWork {
+    fn later(self: &Arc<Self>, op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker) -> orbital_core::runtime::native_host::SubstrateWork {
         let (this, op, args) = (Arc::clone(self), op.to_string(), args.to_vec());
         // In a program step the asking session is the step's asker (EXEC-FIELD-3), not the program session.
         let session = asker.session().map(str::to_string);
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
-        let origin = this
-            .shared()
-            .and_then(|runtime| runtime.origin_by_thread.read().get(&std::thread::current().id()).cloned())
-            .or_else(|| session.as_deref().map(str::to_string));
+        let posted = Posted { origin: asker.client().or(asker.session()).map(str::to_string), mount: asker.lineage().cloned() };
         Box::new(move || {
             let _session = this.shared().zip(session).map(|(runtime, session)| runtime.kernel.enter_session(&session));
-            let _origin = this.shared().map(|runtime| runtime.enter_origin(origin.as_deref()));
-            let _mount = this.shared().map(|runtime| runtime.enter_mount(lineage));
-            orbital_core::effects::executor::SubstrateHandler::run(this.as_ref(), &op, &args)
+            this.run_for(&posted, &op, &args)
         })
     }
 
@@ -235,6 +230,17 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
 
 impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
+        self.run_for(&Posted::default(), op, args)
+    }
+
+    /// The op for the asking dispatch's tab, in its route mount (the kernel's sink names both on the asker).
+    fn run_as(&self, asker: &orbital_core::runtime::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
+        self.run_for(&Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned() }, op, args)
+    }
+}
+
+impl SelfSubstrate {
+    fn run_for(&self, posted: &Posted, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
         use orbital_core::effects::executor::SubstrateFailure;
         let failure = |message: String| SubstrateFailure { message, errors: Vec::new() };
         if op == "program/live" {
@@ -252,7 +258,7 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
             .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| failure(format!("{op}: this host is not shared (Host::shared)")))?;
         match op {
-            "program/tick" => return runtime.tick_answer(args).map_err(failure),
+            "program/tick" => return runtime.tick_answer(posted, args).map_err(failure),
             "program/resolve-rows" => {
                 return runtime.resolve_rows_answer(args).map_err(|(message, status)| SubstrateFailure {
                     errors: status
@@ -265,10 +271,10 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
             _ => {}
         }
         if let [Value::Object(ask)] = args {
-            return runtime.inbound_answer(ask).map_err(failure);
+            return runtime.inbound_answer_for(posted, ask).map_err(failure);
         }
         if let [_, payload, Value::Object(options)] = args {
-            return runtime.request_answer(payload, options).map_err(|(message, code, status)| SubstrateFailure {
+            return runtime.request_answer_for(posted, payload, options).map_err(|(message, code, status)| SubstrateFailure {
                 errors: vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)],
                 message,
             });
@@ -281,7 +287,7 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
             return Err(failure(format!("program/dispatch: '{address}' is not a qualified address")));
         };
         let outcomes = runtime
-            .dispatch_continuing(trait_name, orbital_core::RUNTIME_SINGLETON, event, payload.clone(), None, None)
+            .dispatch_continuing_for(posted, trait_name, orbital_core::RUNTIME_SINGLETON, event, payload.clone(), None, None)
             .map_err(|e| failure(e.to_string()))?;
         let response = orbital_core::EventResponse::from_process_results(&outcomes, trait_name, event);
         let asker = runtime.kernel.thread_session();
@@ -415,17 +421,21 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn mount(&self, route: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
         host.kernel
-            .run_route_mount(route, None, seeds, None, payload, |started, lineage| host.finish_guest(started, lineage.cloned(), None))
+            .run_route_mount(route, None, seeds, None, payload, |started, lineage| host.finish_guest(started, &Posted { origin: None, mount: lineage.cloned() }, None))
             .map_err(|e| e.to_string())
     }
 
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
+        let posted = match leg {
+            Some(leg) => host.leg_posted(leg, held)?,
+            None => Posted::default(),
+        };
         let kernel = Arc::clone(&host.kernel);
         let (owned_trait, owned_row, owned_event, owned_tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart =
             Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref()));
-        let outcomes = host.finish_guest_by(start, None, None, true).map_err(|e| e.to_string())?;
+        let outcomes = host.finish_guest_by(start, &posted, None, true).map_err(|e| e.to_string())?;
         if let Some(leg) = leg {
             let mut legs = host.legs.lock();
             let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
@@ -607,31 +617,26 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     }
 
     fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
-        let (scope, lineage) = {
+        let scope = {
             let legs = self.0.legs.lock();
             let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
-            (self.0.enter_open_leg(&open.begun).map_err(|(message, _, _)| message)?, open.lineage.clone())
+            self.0.enter_open_leg(&open.begun).map_err(|(message, _, _)| message)?
         };
-        let lineage = self.0.enter_mount(Some(lineage));
         let answered = run();
-        drop(lineage);
         drop(scope);
         answered
     }
 
     fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
         let host = &self.0;
-        let (origin, parked, lineage) = {
+        let parked = {
             let legs = host.legs.lock();
             let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
             let parked = open.adopted.get(run).ok_or_else(|| format!("leg {leg} holds no completion {run}"))?;
-            (host.enter_origin(parked.requester.client_id.as_deref()), host.sink.enter_parked(parked), open.lineage.clone())
+            host.sink.enter_parked(parked)
         };
-        let lineage = host.enter_mount(Some(lineage));
         let answered = step();
-        drop(lineage);
         drop(parked);
-        drop(origin);
         answered
     }
 
@@ -710,7 +715,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let kernel = Arc::clone(&host.kernel);
         let target = row.map(|row| (trait_name, row));
         let (owned_trait, owned_row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
-        host.finish_guest(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&owned_trait, owned_row.as_deref(), &event, payload, None, None)), None, target)
+        host.finish_guest(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&owned_trait, owned_row.as_deref(), &event, payload, None, None)), &Posted::default(), target)
             .map_err(|e| e.to_string())
     }
 
@@ -786,7 +791,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
-        let mut outcomes: DispatchOutcomes = host.tick_pass_moving(host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64)).into_iter().flat_map(|(_, moved)| moved).collect();
+        let mut outcomes: DispatchOutcomes = host.tick_pass_moving(&Posted::default(), host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64)).into_iter().flat_map(|(_, moved)| moved).collect();
         if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
             outcomes.extend(std::mem::take(&mut lolo.ran));
         }
@@ -886,70 +891,22 @@ pub enum LegStart {
 /// The scope an open `.lolo` leg runs in, held while its steps and answer run.
 enum OpenLegScope {
     Request { _scope: LegScope },
-    Completion { _origin: OriginGuard, _parked: Option<orbital_core::runtime::kernel::viewer_dispatch::RunEntry> },
+    Completion { _parked: Option<orbital_core::runtime::kernel::viewer_dispatch::RunEntry> },
     Plain,
 }
 
-/// The origin, session and locale a begun leg runs in, held while it runs.
+/// The session and locale a begun leg runs in, held while it runs.
 pub struct LegScope {
-    _origin: OriginGuard,
     _session: Option<orbital_core::runtime::kernel::SessionEntry>,
     _locale: Option<orbital_core::runtime::kernel::LocaleGuard>,
 }
 
-pub struct OriginGuard {
-    slot: Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, String>>>,
-    thread: std::thread::ThreadId,
-    outer: Option<String>,
-}
-
-pub struct MountGuard {
-    slot: Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>>>,
-    thread: std::thread::ThreadId,
-    outer: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
-}
-
-impl Drop for MountGuard {
-    fn drop(&mut self) {
-        let mut slot = self.slot.write();
-        match self.outer.take() {
-            Some(outer) => slot.insert(self.thread, outer),
-            None => slot.remove(&self.thread),
-        };
-    }
-}
-
-impl Drop for OriginGuard {
-    fn drop(&mut self) {
-        let mut slot = self.slot.write();
-        match self.outer.take() {
-            Some(outer) => slot.insert(self.thread, outer),
-            None => slot.remove(&self.thread),
-        };
-    }
-}
-
-/// Run this thread's dispatches as `lineage`'s work in `slot` until the guard drops; `None` keeps the outer one.
-fn mount_entered(
-    slot: &Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>>>,
-    lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
-) -> MountGuard {
-    let thread = std::thread::current().id();
-    let outer = slot.read().get(&thread).cloned();
-    if let Some(lineage) = lineage {
-        slot.write().insert(thread, lineage);
-    }
-    MountGuard { slot: Arc::clone(slot), thread, outer }
-}
-
-/// Serve `client_id`'s tab from this thread in `slot` until the guard drops.
-fn origin_entered(slot: &Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, String>>>, client_id: Option<&str>) -> OriginGuard {
-    let thread = std::thread::current().id();
-    let outer = slot.read().get(&thread).cloned();
-    if let Some(client_id) = client_id {
-        slot.write().insert(thread, client_id.to_string());
-    }
-    OriginGuard { slot: Arc::clone(slot), thread, outer }
+/// Who a dispatch this host posts runs for, carried from where it began (P-058 step 11 W9): the tab it serves, where
+/// its deferred work completes, and the route mount whose work it is (EXEC-SEED-7).
+#[derive(Clone, Default)]
+struct Posted {
+    origin: Option<String>,
+    mount: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
 }
 
 /// A dispatch's failure as this host reports it.
@@ -1014,37 +971,21 @@ fn host_of(
     source: &Arc<dyn EntitySource>,
     secrets: &Arc<Credentials>,
     handles: &Arc<OsHandles>,
-    live: &broadcast::Sender<LiveBroadcastItem>,
-    origins: &Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, String>>>,
     substrate: &Arc<SelfSubstrate>,
 ) -> NativeHost {
-    let live = live.clone();
-    let origins = Arc::clone(origins);
-    let on_event = move |site: Option<&CallSite>, payload: Value| {
-        let Some(site) = site else { return };
-        let Some(event) = site.emit.on_message.clone() else {
-            return;
-        };
-        let origin = origins.read().get(&std::thread::current().id()).cloned();
-        live_send(&live, LiveBroadcastItem::call_message(
-            event,
-            payload,
-            site.trait_name.clone(),
-            origin,
-        ));
-    };
     kernel.set_os_anchors(handles.anchors.clone());
+    // A call's live messages reach their tab as its `onMessage` completions; the kernel calls this port with none.
     NativeHost::new(
         source.clone(),
         secrets.clone(),
         kernel.os_grant_table(),
         handles.clone(),
-        Arc::new(on_event),
+        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     )
     .with_substrate(Some(Arc::clone(substrate) as Arc<dyn orbital_core::effects::executor::SubstrateHandler>))
     .with_substrate_later(Some({
         let substrate = Arc::clone(substrate);
-        Arc::new(move |op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker, lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>| substrate.later(op, args, asker, lineage)) as Arc<orbital_core::runtime::native_host::SubstrateLater>
+        Arc::new(move |op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker| substrate.later(op, args, asker)) as Arc<orbital_core::runtime::native_host::SubstrateLater>
     }))
     .with_substrate_streams(Some({
         let substrate = Arc::clone(substrate);
@@ -1167,11 +1108,6 @@ pub struct Host {
     sink: Arc<KernelCompletionSink>,
     trace: Arc<TraceJournal>,
     _trace_lifetime: Arc<()>,
-    /// The tab each request thread serves (`EventRequest.client_id`): where a running call's live messages go.
-    origin_by_thread: Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, String>>>,
-    /// The route mount whose work each thread runs (EXEC-SEED-7), beside its tab: what a dispatch it begins defers
-    /// holds that mount's tickets.
-    mount_by_thread: Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>>>,
     persistence: Arc<dyn PersistenceAdapter>,
     /// The same `EntitySource` the kernel reads through.
     entity_source: Arc<dyn EntitySource>,
@@ -1341,9 +1277,6 @@ impl Host {
                 Arc::new(move || clock_of.clock_now() as i64),
             ),
         )));
-        let origin_by_thread: Arc<
-            RwLock<std::collections::HashMap<std::thread::ThreadId, String>>,
-        > = Arc::default();
         let mut os_handles = OsHandles::default();
         if let Some(anchors) = config.anchors.clone() {
             os_handles.anchors = anchors;
@@ -1356,8 +1289,6 @@ impl Host {
             &entity_source,
             &secrets,
             &handles,
-            &live_tx,
-            &origin_by_thread,
             &substrate,
         ))));
         let trace_lifetime = Arc::new(());
@@ -1463,8 +1394,6 @@ impl Host {
             sink,
             trace,
             _trace_lifetime: trace_lifetime,
-            origin_by_thread,
-            mount_by_thread: Arc::default(),
             persistence,
             entity_source,
             live_tx,
@@ -1534,8 +1463,6 @@ impl Host {
             &self.entity_source,
             &self.secrets,
             &self.handles,
-            &self.live_tx,
-            &self.origin_by_thread,
             &self.substrate,
         ));
         self
@@ -1556,8 +1483,6 @@ impl Host {
             &self.entity_source,
             &self.secrets,
             &self.handles,
-            &self.live_tx,
-            &self.origin_by_thread,
             &self.substrate,
         ));
         Ok(())
@@ -1589,17 +1514,17 @@ impl Host {
     /// clock asks for it), so this server, which tracks no mounts, never fires one; a guest's host, whose kernel runs its
     /// `[client]` traits itself (EXEC-ENDPOINT-3a), fires those of the traits its page holds. Answers the `(trait, tick)` pairs that ran.
     pub fn tick_pass(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(String, String)> {
-        self.tick_pass_moving(now_ms, calendar).into_iter().map(|(ran, _)| ran).collect()
+        self.tick_pass_moving(&Posted::default(), now_ms, calendar).into_iter().map(|(ran, _)| ran).collect()
     }
 
-    /// [`Self::tick_pass`], with what each tick that ran moved.
-    fn tick_pass_moving(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
+    /// [`Self::tick_pass`] for `posted`, with what each tick that ran moved.
+    fn tick_pass_moving(&self, posted: &Posted, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
         let mut ran = Vec::new();
         for (trait_name, tick) in self.due_ticks(now_ms, calendar) {
             if !self.kernel.tick_runs(&trait_name, &tick) {
                 continue;
             }
-            if let Some(outcomes) = self.run_due_tick(&trait_name, &tick) {
+            if let Some(outcomes) = self.run_due_tick(posted, &trait_name, &tick) {
                 ran.push(((trait_name, tick), outcomes));
             }
         }
@@ -1616,7 +1541,7 @@ impl Host {
                 continue;
             }
             if self.kernel.send_due_tick(&trait_name, &tick) == DueTickSent::Unserved {
-                self.run_due_tick(&trait_name, &tick);
+                self.run_due_tick(&Posted::default(), &trait_name, &tick);
             }
         }
     }
@@ -1639,12 +1564,12 @@ impl Host {
     }
 
     /// One due tick run here to its end: what it moved is broadcast.
-    fn run_due_tick(&self, trait_name: &str, tick: &str) -> Option<DispatchOutcomes> {
+    fn run_due_tick(&self, posted: &Posted, trait_name: &str, tick: &str) -> Option<DispatchOutcomes> {
         self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
         let (kernel, owned_trait, owned_tick) = (Arc::clone(&self.kernel), trait_name.to_string(), tick.to_string());
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch_tick(&owned_trait, None, &owned_tick));
-        let finished = self.finish_sent_by(start, None, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program);
+        let finished = self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program);
         self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match finished {
             Ok(outcomes) => {
@@ -1660,11 +1585,11 @@ impl Host {
     }
 
     /// `program/tick`: one [`Self::tick_pass`] now, answered `{ ran: [{ trait, tick }] }`.
-    fn tick_answer(&self, args: &[Value]) -> Result<Value, String> {
+    fn tick_answer(&self, posted: &Posted, args: &[Value]) -> Result<Value, String> {
         if !args.is_empty() {
             return Err("program/tick: takes no arguments, only its { emit } options".to_string());
         }
-        let ran = self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::at(self.kernel.clock_now() as i64));
+        let ran = self.tick_pass_moving(posted, self.monotonic_ms(), orbital_core::Calendar::at(self.kernel.clock_now() as i64)).into_iter().map(|(ran, _)| ran);
         let ran: Vec<serde_json::Value> =
             ran.into_iter().map(|(trait_name, tick)| serde_json::json!({ "trait": trait_name, "tick": tick })).collect();
         serde_json::from_value(serde_json::json!({ "ran": ran })).map_err(|e| e.to_string())
@@ -1702,6 +1627,11 @@ impl Host {
     /// The `{ inbound, body, headers }` ask of a `program/dispatch`: [`Self::deliver_inbound`], answered `{ status, body }`.
     /// The delivery runs inside the asking dispatch, so an answer only a later completion carries is not waited for.
     fn inbound_answer(&self, ask: &ValueMap) -> Result<Value, String> {
+        self.inbound_answer_for(&Posted::default(), ask)
+    }
+
+    /// [`Self::inbound_answer`] asked inside the work of `posted`.
+    fn inbound_answer_for(&self, posted: &Posted, ask: &ValueMap) -> Result<Value, String> {
         let shape = "program/dispatch: the host is asked for { inbound, body, headers }";
         let (Some(Value::String(name)), Some(Value::String(body)), Some(Value::Object(headers))) =
             (ask.get("inbound"), ask.get("body"), ask.get("headers"))
@@ -1710,7 +1640,7 @@ impl Host {
         };
         let headers: Vec<(&str, &str)> =
             headers.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.as_str(), v))).collect();
-        let answer = self.deliver_inbound(name, headers, body);
+        let answer = self.deliver_inbound_for(posted, name, headers, body);
         let mut out = ValueMap::new();
         out.insert("status".to_string().into(), Value::Int(answer.status.into()));
         out.insert("body".to_string().into(), Value::string(answer.body));
@@ -1723,11 +1653,16 @@ impl Host {
     /// discovers the handlers; the host holds the circuit state, so the kernel refuses carried `traits` outside a delegated leg (EXEC-DIST-11); `delivery`/`dispatchLog` continue a client-begun dispatch. The host answers the raw
     /// `EventResponse` (plus `items` for `stream`); the kernel shapes what a model is told. An empty text, record or mount list is absent.
     fn request_answer(&self, payload: &Value, options: &ValueMap) -> Result<Value, LegFailure> {
+        self.request_answer_for(&Posted::default(), payload, options)
+    }
+
+    /// [`Self::request_answer`] asked inside the work of `posted`.
+    fn request_answer_for(&self, posted: &Posted, payload: &Value, options: &ValueMap) -> Result<Value, LegFailure> {
         match self.begin_leg(payload, options)? {
             LegStart::Answered(answer) => Ok(answer),
             LegStart::Begun(begun) => {
                 let _scope = self.enter_leg(&begun)?;
-                let outcomes = self.run_leg(&begun)?;
+                let outcomes = self.run_leg_for(posted, &begun)?;
                 self.finish_leg(&begun, outcomes)
             }
         }
@@ -1749,7 +1684,6 @@ impl Host {
         let Some(orbital) = text("orbital") else {
             return Err(leg_failure("program/dispatch: an event request names its orbital".to_string(), Refusal::INVALID_REQUEST));
         };
-        let _origin = self.enter_origin(request.client_id.as_deref());
         let caller = RequestCaller { wire: flags.wire, input: flag("input"), client: flag("client") };
         match turn.open_request(&orbital, &request, caller).map_err(RequestFailure::into_parts)? {
             Opened::Answered(answer) => self.respond_leg(&[], answer, flags).map(LegStart::Answered),
@@ -1757,26 +1691,36 @@ impl Host {
         }
     }
 
-    /// The origin, session and locale a begun leg's dispatch and answer run in.
+    /// The session and locale a begun leg's dispatch and answer run in.
     pub fn enter_leg(&self, begun: &LegBegun) -> Result<LegScope, LegFailure> {
-        let origin = self.enter_origin(begun.request.client_id.as_deref());
         let session = begun.session().map(|session| self.kernel.enter_session(session));
         let locale = match begun.plan {
             RequestPlan::Input { .. } => None,
             _ => Some(self.enter_locale(begun.request.locale.as_deref()).map_err(|e| leg_failure(e.to_string(), e.refusal()))?),
         };
-        Ok(LegScope { _origin: origin, _session: session, _locale: locale })
+        Ok(LegScope { _session: session, _locale: locale })
     }
 
-    /// The scope an open `.lolo` leg's steps and answer run in: a request's origin, session and locale, or the session
-    /// and asker of the held completion.
+    /// Who a step of the open leg `leg` runs for (EXEC-SEED-7): the held completion `held`'s tab, else the leg's own
+    /// request's or completion's, in the leg's lineage.
+    fn leg_posted(&self, leg: &str, held: Option<&str>) -> Result<Posted, String> {
+        let legs = self.legs.lock();
+        let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
+        let origin = match (held, &open.begun) {
+            (Some(run), _) => open.adopted.get(run).ok_or_else(|| format!("leg {leg} holds no completion {run}"))?.requester.client_id.clone(),
+            (None, LegOf::Request(begun)) => begun.request.client_id.clone(),
+            (None, LegOf::Completion(parked)) => parked.requester.client_id.clone(),
+            (None, LegOf::Plain { .. } | LegOf::Tick { .. }) => None,
+        };
+        Ok(Posted { origin, mount: Some(open.lineage.clone()) })
+    }
+
+    /// The scope an open `.lolo` leg's steps and answer run in: a request's session and locale, or the session and
+    /// asker of the held completion.
     fn enter_open_leg(&self, open: &LegOf) -> Result<OpenLegScope, LegFailure> {
         match open {
             LegOf::Request(begun) => self.enter_leg(begun).map(|scope| OpenLegScope::Request { _scope: scope }),
-            LegOf::Completion(parked) => {
-                let origin = self.enter_origin(parked.requester.client_id.as_deref());
-                Ok(OpenLegScope::Completion { _origin: origin, _parked: self.sink.enter_parked(parked) })
-            }
+            LegOf::Completion(parked) => Ok(OpenLegScope::Completion { _parked: self.sink.enter_parked(parked) }),
             LegOf::Plain { .. } | LegOf::Tick { .. } => Ok(OpenLegScope::Plain),
         }
     }
@@ -1795,21 +1739,27 @@ impl Host {
 
     /// A begun leg's dispatch, run natively.
     pub fn run_leg(&self, begun: &LegBegun) -> Result<Vec<(String, ProcessEventResult)>, LegFailure> {
+        self.run_leg_for(&Posted::default(), begun)
+    }
+
+    /// [`Self::run_leg`] begun inside the work of `outer`: the request's tab, else `outer`'s, in `outer`'s route mount.
+    fn run_leg_for(&self, outer: &Posted, begun: &LegBegun) -> Result<Vec<(String, ProcessEventResult)>, LegFailure> {
         let failed = |e: HostError| {
             let refusal = e.refusal();
             (e.to_string(), refusal.code, refusal.status)
         };
         let RequestRun { request, entity_id, payload, plan, .. } = &begun.open;
+        let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), mount: outer.mount.clone() };
         match plan {
-            RequestPlan::Input { trait_name } => self.dispatch_continuing(trait_name, entity_id, &request.event, payload.clone(), None, None).map_err(failed),
+            RequestPlan::Input { trait_name } => self.dispatch_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), None, None).map_err(failed),
             RequestPlan::Targeted { trait_name, delivery, log } => {
-                self.dispatch_continuing(trait_name, entity_id, &request.event, payload.clone(), delivery.as_ref(), log.as_ref()).map_err(failed)
+                self.dispatch_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), delivery.as_ref(), log.as_ref()).map_err(failed)
             }
-            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => self.dispatch_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone()).map_err(failed),
+            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => self.dispatch_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone()).map_err(failed),
             RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => Ok(Vec::new()),
-            RequestPlan::Mount { unseeded, .. } => self.dispatch_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload.clone()).map_err(failed),
+            RequestPlan::Mount { unseeded, .. } => self.dispatch_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload.clone()).map_err(failed),
             RequestPlan::Discover { handlers, .. } if handlers.is_empty() => Ok(Vec::new()),
-            RequestPlan::Discover { handlers, .. } => self.dispatch_each(handlers, entity_id, &request.event, payload.clone()).map_err(failed),
+            RequestPlan::Discover { handlers, .. } => self.dispatch_each_for(posted, handlers, entity_id, &request.event, payload.clone()).map_err(failed),
         }
     }
 
@@ -1895,16 +1845,6 @@ impl Host {
         self.kernel.live_item_visible_to(item, viewer)
     }
 
-    /// Run this thread's dispatches as `lineage`'s work (EXEC-SEED-7) until the guard drops; `None` keeps the outer one.
-    pub fn enter_mount(&self, lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>) -> MountGuard {
-        mount_entered(&self.mount_by_thread, lineage)
-    }
-
-    /// Serve `client_id`'s tab from this thread until the guard drops: the live messages of the calls it runs go to that tab.
-    pub fn enter_origin(&self, client_id: Option<&str>) -> OriginGuard {
-        origin_entered(&self.origin_by_thread, client_id)
-    }
-
     /// Record every dispatch's transitions, guards, effects and asks with their answers (`GET /api/trace`).
     pub fn set_trace(&self, on: bool) {
         self.trace.on.store(on, Ordering::SeqCst);
@@ -1946,50 +1886,27 @@ impl Host {
         &self,
         start: impl FnOnce() -> Result<orbital_core::runtime::resumable::Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| start()), None)
+        self.finish_sent(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| start()), &Posted::default())
     }
 
     /// Post a start that owns what it reads (P-058 P5-3, step 11 W9): a viewer's dispatch is a message to its session's
-    /// owner, run in this thread's tab and route mount while this thread waits; one begun by a thread with no viewer is a
+    /// owner, run for `posted`'s tab and route mount while this thread waits; one begun by a thread with no viewer is a
     /// message to the program's mailbox the same way (P-058 L8); where the kernel rules it runs where it is, the kernel
     /// runs it here.
-    fn finish_sent(
-        &self,
-        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
-        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
-    ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent_to(start, lineage, None)
+    fn finish_sent(&self, start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart, posted: &Posted) -> Result<DispatchOutcomes, HostError> {
+        self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer)
     }
 
-    /// [`Self::finish_sent`] for a dispatch addressed to `target`, a keyed row `(trait, row)`: with no viewer it is that
-    /// row's owner's message, not the program's (P-058 L8b).
-    fn finish_sent_to(
-        &self,
-        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
-        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
-        target: Option<(&str, &str)>,
-    ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent_by(start, lineage, target, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer)
-    }
-
-    /// [`Self::finish_sent_to`] posted where `to` names (`RuntimeKernel::post_dispatch`).
+    /// [`Self::finish_sent`] posted where `to` names (`RuntimeKernel::post_dispatch`), addressed to the keyed row
+    /// `target` `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b).
     fn finish_sent_by(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
-        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+        posted: &Posted,
         target: Option<(&str, &str)>,
         to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
     ) -> Result<DispatchOutcomes, HostError> {
-        use orbital_core::runtime::kernel::viewer_dispatch::{ThreadEntry, ViewerDispatch};
-        let thread = std::thread::current().id();
-        let origin = self.origin_by_thread.read().get(&thread).cloned();
-        let mount = lineage.clone().or_else(|| self.mount_by_thread.read().get(&thread).cloned());
-        let entry: ThreadEntry = {
-            let (origins, mounts) = (Arc::clone(&self.origin_by_thread), Arc::clone(&self.mount_by_thread));
-            let (origin, mount) = (origin.clone(), mount.clone());
-            Arc::new(move || -> Box<dyn std::any::Any> { Box::new((origin_entered(&origins, origin.as_deref()), mount_entered(&mounts, mount.clone()))) })
-        };
-        let dispatch = ViewerDispatch::new(origin, mount, Some(entry), start);
+        let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), None, start);
         let dispatch = match target {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
             None => dispatch,
@@ -2002,10 +1919,10 @@ impl Host {
     fn finish_guest(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
-        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+        posted: &Posted,
         target: Option<(&str, &str)>,
     ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_guest_by(start, lineage, target, false)
+        self.finish_guest_by(start, posted, target, false)
     }
 
     /// [`Self::finish_guest`], posted as `PostTo::Guest` and judged by the guest's own owners: an opener's owner
@@ -2014,12 +1931,12 @@ impl Host {
     fn finish_guest_by(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
-        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
+        posted: &Posted,
         target: Option<(&str, &str)>,
         program_only: bool,
     ) -> Result<DispatchOutcomes, HostError> {
         let calls_back = self.substrate.host.is_some();
-        self.finish_sent_by(start, lineage, target, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Guest { calls_back, program_only })
+        self.finish_sent_by(start, posted, target, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Guest { calls_back, program_only })
     }
 
     /// Tell the kernel what the adapter's push-down honours, for each inline entity the schema declares.
@@ -2059,6 +1976,17 @@ impl Host {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         raw_body: &str,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
+        self.deliver_inbound_for(&Posted::default(), name, headers, raw_body)
+    }
+
+    /// [`Self::deliver_inbound`] delivered inside the work of `posted`.
+    fn deliver_inbound_for<'a>(
+        &self,
+        posted: &Posted,
+        name: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+    ) -> orbital_core::runtime::inbound::InboundAnswer {
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
             Err(refused) => return refused,
@@ -2067,7 +1995,7 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return failed,
         };
-        match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), None) {
+        match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), posted) {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
             Err(error) => inbound_dispatch_failed(&error),
         }
@@ -2109,7 +2037,7 @@ impl Host {
         };
         let wait = self.kernel.await_inbound(&route);
         let lineage = wait.lineage();
-        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), Some(lineage.clone())) {
+        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), &Posted { origin: None, mount: Some(lineage.clone()) }) {
             Ok(outcomes) => outcomes,
             Err(error) => return inbound_dispatch_failed(&error),
         };
@@ -2168,11 +2096,26 @@ impl Host {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.dispatch_continuing_for(&Posted::default(), trait_name, entity_id, event_name, payload, delivery, log)
+    }
+
+    /// [`Self::dispatch_continuing`] for `posted`'s tab and route mount.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_continuing_for(
+        &self,
+        posted: &Posted,
+        trait_name: &str,
+        entity_id: &str,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
         let kernel = Arc::clone(&self.kernel);
         let (trait_name, entity_id, event_name, delivery, log) = (trait_name.to_string(), entity_id.to_string(), event_name.to_string(), delivery.cloned(), log.cloned());
         self.finish_sent(
             Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
-            None,
+            posted,
         )
     }
 
@@ -2206,11 +2149,16 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.dispatch_each_for(&Posted::default(), traits, entity_id, event_name, payload)
+    }
+
+    /// [`Self::dispatch_each`] for `posted`'s tab and route mount.
+    fn dispatch_each_for(&self, posted: &Posted, traits: &[String], entity_id: &str, event_name: &str, payload: Value) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
         let kernel = Arc::clone(&self.kernel);
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.to_string(), event_name.to_string());
         self.finish_sent(
             Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
-            None,
+            posted,
         )
     }
 
@@ -2241,8 +2189,22 @@ impl Host {
         entity_id: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.kernel
-            .run_route_mount(route, crumb, seeds, Some(entity_id), payload, |started, lineage| self.finish_sent(started, lineage.cloned()))
+        self.dispatch_mount_for(&Posted::default(), route, crumb, seeds, entity_id, payload)
+    }
+
+    /// [`Self::dispatch_mount_crumbed`] for `posted`'s tab; each dispatch of the mount is its lineage's work.
+    fn dispatch_mount_for(
+        &self,
+        posted: &Posted,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[orbital_core::effects::MountSeed],
+        entity_id: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.kernel.run_route_mount(route, crumb, seeds, Some(entity_id), payload, |started, lineage| {
+            self.finish_sent(started, &Posted { origin: posted.origin.clone(), mount: lineage.cloned().or_else(|| posted.mount.clone()) })
+        })
     }
 
     /// The keyed calls whose completion is still wanted: open streams (a listener, a watch) and deferred answers.
@@ -2693,7 +2655,7 @@ mod tests {
         let (guest, trait_name, row, event, payload) = (Arc::clone(guest), trait_name.to_string(), row.map(str::to_string), event.to_string(), key_payload(key));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(guest.step(&trait_name, row.as_deref(), &event, payload, None, None));
+            let _ = tx.send(guest.step(&trait_name, row.as_deref(), &event, payload, None, None, None));
         });
         rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the guest's step ended").expect("the guest's step succeeded")
     }
@@ -4694,7 +4656,7 @@ mod tests {
                     let row = run["entityId"].as_str().map(str::to_string);
                     for (trait_name, event) in steps {
                         let payload = value(run["payload"].clone());
-                        guest.in_leg(&id, Box::new(|| guest.step(&trait_name, row.as_deref(), &event, payload, None, Some(&id)).map(|_| Value::Null))).expect("the step commits");
+                        guest.in_leg(&id, Box::new(|| guest.step(&trait_name, row.as_deref(), &event, payload, None, Some(&id), None).map(|_| Value::Null))).expect("the step commits");
                     }
                     guest.finish_leg(&id).map_err(|f| f.message).expect("the leg finishes")
                 };
@@ -4751,7 +4713,7 @@ mod tests {
             assert_eq!(begun["run"]["kind"], "completion");
             let id = begun["leg"].as_str().unwrap().to_string();
             let row = begun["run"]["entityId"].as_str().map(str::to_string);
-            guest.in_leg(&id, Box::new(|| guest.step("Back", row.as_deref(), "STORE", Value::Null, None, Some(&id)).map(|_| Value::Null))).unwrap();
+            guest.in_leg(&id, Box::new(|| guest.step("Back", row.as_deref(), "STORE", Value::Null, None, Some(&id), None).map(|_| Value::Null))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap();
         }
         let snapshot = host.kernel.host_turn(None).snapshot_trait("Back", None);
@@ -4806,7 +4768,7 @@ mod tests {
             let rows: Vec<String> = begun["run"]["rows"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
             for row in &rows {
                 let row = (!row.is_empty()).then_some(row.as_str());
-                guest.in_leg(&id, Box::new(|| guest.step("Pulse", row, "", Value::Null, Some("beat"), Some(&id)).map(|_| Value::Null))).unwrap();
+                guest.in_leg(&id, Box::new(|| guest.step("Pulse", row, "", Value::Null, Some("beat"), Some(&id), None).map(|_| Value::Null))).unwrap();
             }
             guest.finish_leg(&id).map_err(|f| f.message).unwrap();
             reported = guest.tick_pass().unwrap().len();
@@ -4918,7 +4880,7 @@ mod tests {
             let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).unwrap());
             assert_eq!((begun["run"]["kind"].as_str(), begun["run"]["route"].as_str()), (Some("mount"), Some("/shelf")), "{begun}");
             let id = begun["leg"].as_str().unwrap().to_string();
-            guest.in_leg(&id, Box::new(|| guest.step("Seeder", None, "SEED_PAGE", Value::Null, None, Some(&id)).map(|_| Value::Null))).unwrap();
+            guest.in_leg(&id, Box::new(|| guest.step("Seeder", None, "SEED_PAGE", Value::Null, None, Some(&id), None).map(|_| Value::Null))).unwrap();
             let mut rounds = 0;
             if settle {
                 loop {
@@ -4933,7 +4895,7 @@ mod tests {
                         let (handle, trait_name, event) = (run["run"].as_str().unwrap().to_string(), run["trait"].as_str().unwrap().to_string(), run["event"].as_str().unwrap().to_string());
                         let row = run["entityId"].as_str().map(str::to_string);
                         let payload: Value = serde_json::from_value(run["payload"].clone()).unwrap();
-                        guest.in_leg_run(&id, &handle, Box::new(|| guest.step(&trait_name, row.as_deref(), &event, payload, None, Some(&id)).map(|_| Value::Null))).unwrap();
+                        guest.in_leg_run(&id, &handle, Box::new(|| guest.step(&trait_name, row.as_deref(), &event, payload, None, Some(&id), Some(&handle)).map(|_| Value::Null))).unwrap();
                     }
                 }
             }
@@ -4941,7 +4903,7 @@ mod tests {
                 assert_eq!(rounds, 2, "two keyed replies, each asked by the one before");
             }
             let listed = std::cell::RefCell::new(Value::Null);
-            guest.in_leg(&id, Box::new(|| guest.step("Shelf", None, "INIT", Value::Null, None, Some(&id)).map(|outcomes| {
+            guest.in_leg(&id, Box::new(|| guest.step("Shelf", None, "INIT", Value::Null, None, Some(&id), None).map(|outcomes| {
                 for (_, result) in &outcomes {
                     for ran in &result.effect_results {
                         if let orbital_core::Effect::Emit { event, payload } = &ran.effect {
@@ -4954,7 +4916,7 @@ mod tests {
                 Value::Null
             }))).unwrap();
             let listed = listed.into_inner();
-            guest.in_leg(&id, Box::new(|| guest.step("Shelf", None, "L", listed, None, Some(&id)).map(|_| Value::Null))).unwrap();
+            guest.in_leg(&id, Box::new(|| guest.step("Shelf", None, "L", listed, None, Some(&id), None).map(|_| Value::Null))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         };
         let turn = host.kernel.host_turn(Some("tab-1"));
@@ -5104,7 +5066,7 @@ mod tests {
             assert_eq!(begun["run"]["kind"], "discover");
             assert_eq!(begun["states"]["Back"], "idle", "the leg names the held states: {begun}");
             let id = begun["leg"].as_str().unwrap().to_string();
-            guest.in_leg(&id, Box::new(|| guest.step("Back", Some(orbital_core::RUNTIME_SINGLETON), "STORE", Value::Null, None, Some(&id)).map(|_| Value::Null))).unwrap();
+            guest.in_leg(&id, Box::new(|| guest.step("Back", Some(orbital_core::RUNTIME_SINGLETON), "STORE", Value::Null, None, Some(&id), None).map(|_| Value::Null))).unwrap();
             let (outcomes, seed, event) = guest.finish_plain(&id).unwrap();
             assert_eq!((seed.as_str(), event.as_str()), ("Back", "STORE"));
             assert!(guest.finish_plain(&id).is_err(), "a finished plain leg is closed");
@@ -5168,11 +5130,11 @@ mod tests {
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k" })).unwrap() else { panic!() };
         let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
         let answer = if lolo {
-            guest.step("Keeper", None, "INIT", Value::Null, None, None).unwrap();
+            guest.step("Keeper", None, "INIT", Value::Null, None, None, None).unwrap();
             let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).unwrap());
             let id = begun["leg"].as_str().unwrap().to_string();
             let row = begun["run"]["entityId"].as_str().map(str::to_string);
-            guest.in_leg(&id, Box::new(|| guest.step("Keeper", row.as_deref(), "READ", Value::Null, None, Some(&id)).map(|_| Value::Null))).unwrap();
+            guest.in_leg(&id, Box::new(|| guest.step("Keeper", row.as_deref(), "READ", Value::Null, None, Some(&id), None).map(|_| Value::Null))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
             guest.dispatch("Keeper", None, "INIT", Value::Null).unwrap();
@@ -5457,13 +5419,13 @@ mod tests {
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" })).unwrap() else { panic!() };
         let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
         let answer = if lolo {
-            guest.step("Keeper", None, "INIT", Value::Null, None, None).unwrap();
+            guest.step("Keeper", None, "INIT", Value::Null, None, None, None).unwrap();
             let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).unwrap());
             let id = begun["leg"].as_str().unwrap().to_string();
             guest
                 .in_leg(&id, Box::new(|| {
-                    guest.step("Viewer", None, "INIT", Value::Null, None, Some(&id))?;
-                    guest.step("Keeper", None, "READ", Value::Null, None, Some(&id)).map(|_| Value::Null)
+                    guest.step("Viewer", None, "INIT", Value::Null, None, Some(&id), None)?;
+                    guest.step("Keeper", None, "READ", Value::Null, None, Some(&id), None).map(|_| Value::Null)
                 }))
                 .unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
@@ -7467,21 +7429,15 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_request_in_its_own_session_and_origin_leaves_the_askers_intact() {
+    fn a_nested_request_in_its_own_session_leaves_the_askers_session_intact() {
         let runtime = desk();
         let seen = |runtime: &Host| runtime.kernel.thread_session().map(|s| s.to_string());
-        let origin = |runtime: &Host| runtime.origin_by_thread.read().get(&std::thread::current().id()).cloned();
         {
             let _asker = runtime.kernel.enter_session("s-u1");
-            let _tab = runtime.enter_origin(Some("tab-a"));
             dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" }, "clientId": "tab-b" })).unwrap();
             assert_eq!(seen(&runtime).as_deref(), Some("s-u1"), "the asker's session is restored");
-            assert_eq!(origin(&runtime).as_deref(), Some("tab-a"), "the asker's origin is restored");
-            dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE" })).unwrap();
-            assert_eq!(origin(&runtime).as_deref(), Some("tab-a"), "a request naming no clientId keeps the asker's origin");
         }
         assert_eq!(seen(&runtime), None, "control: with no asker the slot is empty again");
-        assert_eq!(origin(&runtime), None, "control");
     }
 
     #[test]
