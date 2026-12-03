@@ -3951,11 +3951,30 @@ mod tests {
                     { "name": "Signer", "linkedEntity": "Obj",
                       "listens": [{ "event": "SIGN_ASK", "triggers": "SIGN", "source": { "kind": "trait", "trait": "Uploader" } }],
                       "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                          { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.signed", "yes"]] }] } }] }]
+                          { "from": "idle", "to": "idle", "event": "SIGN", "effects": [["set", "@entity.signed", "yes"]] }] } },
+                    { "name": "Meter", "linkedEntity": "Obj",
+                      "ticks": [{ "name": "due", "interval": 1000, "effects": [["emit", "SAMPLE", {}]] },
+                                { "name": "late", "interval": 1000, "runsInBackground": true, "effects": [["emit", "LATE", {}]] }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [["set", "@entity.signed", "sampled"]] },
+                          { "from": "idle", "to": "idle", "event": "LATE", "effects": [["set", "@entity.signed", "late"]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Meter" }] }] }]
         }))
         .unwrap();
         runtime.register_schema(schema).unwrap();
         runtime
+    }
+
+    /// G-CROSS-979, twin of `exec_dist::server_client_reach` `control_a_server_awaited_traits_own_tick_emit_is_admitted`:
+    /// the browser fires a routed trait's tick that is not `[background]` and posts its emit, which the trait's own arm
+    /// takes; a `[background]` tick's emit is the host's only.
+    #[test]
+    fn a_native_host_admits_a_routed_traits_own_tick_emit_and_refuses_a_background_ones() {
+        let runtime = reach();
+        let sampled = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Meter", "event": "SAMPLE", "clientId": "c1" })).unwrap();
+        assert_eq!(sampled["success"], true, "{sampled}");
+        let late = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Meter", "event": "LATE", "clientId": "c1" })).unwrap();
+        assert_eq!(late["rejections"][0]["code"], "not-client-sendable", "{late}");
     }
 
     /// G-CROSS-959, twin of `exec_dist::server_client_reach`: a request its door marks `client` naming an event no client
