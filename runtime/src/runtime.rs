@@ -974,13 +974,11 @@ fn host_of(
     substrate: &Arc<SelfSubstrate>,
 ) -> NativeHost {
     kernel.set_os_anchors(handles.anchors.clone());
-    // A call's live messages reach their tab as its `onMessage` completions; the kernel calls this port with none.
     NativeHost::new(
         source.clone(),
         secrets.clone(),
         kernel.os_grant_table(),
         handles.clone(),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     )
     .with_substrate(Some(Arc::clone(substrate) as Arc<dyn orbital_core::effects::executor::SubstrateHandler>))
     .with_substrate_later(Some({
