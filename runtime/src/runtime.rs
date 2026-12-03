@@ -965,7 +965,7 @@ fn stamp_hops(response: &mut orbital_core::EventResponse, outcomes: &[(String, P
 /// (EXEC-QUEUE-10, EXEC-AGENT-1). With no asking tab, a trait of no orbital, or a completion that stepped nothing a browser
 /// runs ([`RuntimeKernel::completion_push`]), nothing is sent.
 fn push_host_dispatch(
-    tx: &broadcast::Sender<LiveBroadcastItem>,
+    tx: &LiveTx,
     kernel: Option<&RuntimeKernel>,
     ran: &HostRan<'_>,
     response: orbital_core::EventResponse,
@@ -986,22 +986,32 @@ fn push_host_dispatch(
         Some(kernel) => (kernel.client_view(response), kernel.browser_completion_payload(ran.trait_name, ran.payload)),
         None => (response, ran.payload.clone()),
     };
-    live_send(tx, LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, orbital_core::public_entity_id(ran.entity_id), response, client_id));
+    tx.send(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, orbital_core::public_entity_id(ran.entity_id), response, client_id));
 }
 
-/// Send `item` to the live broadcast and wake the streams waiting on it (their sources answer `Waiting`).
-fn live_send(tx: &broadcast::Sender<LiveBroadcastItem>, item: LiveBroadcastItem) {
-    let _ = tx.send(item);
-    orbital_core::runtime::os_host::stream_pump::wake_streams();
+/// The live broadcast's sender. Its one send also wakes the streams waiting on it (their sources answer `Waiting`), so
+/// nothing reaches the broadcast without waking them.
+#[derive(Clone)]
+pub(crate) struct LiveTx(broadcast::Sender<LiveBroadcastItem>);
+
+impl LiveTx {
+    pub(crate) fn send(&self, item: LiveBroadcastItem) {
+        let _ = self.0.send(item);
+        orbital_core::runtime::os_host::stream_pump::wake_streams();
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<LiveBroadcastItem> {
+        self.0.subscribe()
+    }
 }
 
 fn broadcast_persisted(
-    tx: &broadcast::Sender<LiveBroadcastItem>,
+    tx: &LiveTx,
     response: &orbital_core::EventResponse,
     client_id: Option<&str>,
 ) {
     for item in LiveBroadcastItem::persisted(response, client_id) {
-        live_send(tx, item);
+        tx.send(item);
     }
 }
 
@@ -1010,7 +1020,7 @@ fn host_of(
     source: &Arc<dyn EntitySource>,
     secrets: &Arc<Credentials>,
     handles: &Arc<OsHandles>,
-    live: &broadcast::Sender<LiveBroadcastItem>,
+    live: &LiveTx,
     origins: &Arc<RwLock<std::collections::HashMap<std::thread::ThreadId, String>>>,
     substrate: &Arc<SelfSubstrate>,
 ) -> NativeHost {
@@ -1022,7 +1032,7 @@ fn host_of(
             return;
         };
         let origin = origins.read().get(&std::thread::current().id()).cloned();
-        live_send(&live, LiveBroadcastItem::call_message(
+        live.send(LiveBroadcastItem::call_message(
             event,
             payload,
             site.trait_name.clone(),
@@ -1168,7 +1178,7 @@ pub struct Host {
     /// The `/api/events` live-broadcast channel (`routes::live_events`). One sender
     /// shared by every subscriber connection; dropped receivers are pruned by `tokio`
     /// on the next send.
-    live_tx: broadcast::Sender<LiveBroadcastItem>,
+    live_tx: LiveTx,
     /// Each client's numbered live frames, kept across its streams so a reopened stream resumes (`program/live { since }`).
     live_mail: live_replay::LiveMailboxes,
     /// Hook deliveries waiting for an answer a later dispatch carries ([`Self::deliver_inbound_awaiting`]).
@@ -1353,7 +1363,7 @@ impl Host {
         kernel.set_memory_settler(Arc::new(|| {
             orbital_core::runtime::memory_release::release_freed_memory();
         }));
-        let (live_tx, _) = broadcast::channel(LIVE_BROADCAST_CAPACITY);
+        let live_tx = LiveTx(broadcast::channel(LIVE_BROADCAST_CAPACITY).0);
         let rows = persistence.durable().then(|| {
             Arc::new(orbital_core::runtime::credential_store::StoreCredentialRows(persistence.clone()))
                 as Arc<dyn orbital_core::runtime::credential_store::CredentialRows>
@@ -1454,7 +1464,7 @@ impl Host {
                         broadcast_persisted(&tx, &response, client_id);
                         if let Some(kernel) = &kernel {
                             for item in LiveBroadcastItem::program_wide_completion(kernel.program_wide_emits(&response), client_id) {
-                                let _ = tx.send(item);
+                                tx.send(item);
                             }
                         }
                         stamp_hops(&mut response, &outcomes);
@@ -1533,7 +1543,7 @@ impl Host {
     /// no-op when nobody is subscribed (`send` errors only on zero receivers, which
     /// this ignores — mirrors the TS sink's fire-and-forget `liveBroadcastSink?.(...)`).
     pub fn broadcast_live(&self, item: LiveBroadcastItem) {
-        live_send(&self.live_tx, item);
+        self.live_tx.send(item);
     }
 
     /// `reference` resolved against the store as it is now, for the identity bound to the session this thread is
@@ -1603,7 +1613,7 @@ impl Host {
     ) {
         broadcast_persisted(&self.live_tx, response, client_id);
         for item in LiveBroadcastItem::program_wide(self.kernel.program_wide_emits(response), client_id) {
-            live_send(&self.live_tx, item);
+            self.live_tx.send(item);
         }
     }
 
@@ -3130,6 +3140,44 @@ mod tests {
         assert_eq!(feed(&runtime, |_| true)["seen"], "E1E2", "cancel-call stopped the stream");
     }
 
+    fn idle_feed() -> Arc<Host> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        runtime.dispatch_continuing("Watch", "default", "OPEN", Value::Null, None, None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        runtime
+    }
+
+    fn seen_within(runtime: &Host, wanted: &str, wait: std::time::Duration) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let entity = serde_json::to_value(&runtime.kernel.snapshot_trait("Watch", Some("default")).entity).unwrap();
+            if entity["seen"] == wanted || std::time::Instant::now() > deadline {
+                return entity;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_live_send_wakes_a_waiting_stream_so_its_item_arrives_at_once() {
+        let runtime = idle_feed();
+        runtime.live_tx.send(LiveBroadcastItem::program_wide_completion(
+            vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }],
+            None,
+        )
+        .remove(0));
+        let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
+        assert_eq!(entity["seen"], "DELTA", "a completion's program-wide emit reached the waiting stream well inside the pump's 5 s fallback: {entity}");
+    }
+
+    #[test]
+    fn control_a_waiting_stream_with_nothing_sent_stays_empty() {
+        let runtime = idle_feed();
+        let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
+        assert!(entity.get("seen").and_then(serde_json::Value::as_str).unwrap_or_default().is_empty(), "no item arrived: {entity}");
+    }
+
     fn trace_poll(source: &mut orbital_core::runtime::native_host::SubstrateSource) -> serde_json::Value {
         match source() {
             orbital_core::runtime::os_host::completion::StreamPoll::Item(item) => serde_json::to_value(item).unwrap(),
@@ -4031,8 +4079,8 @@ mod tests {
         let guest = GuestOf(host.clone(), Mutex::new(host.subscribe_live()));
         assert!(guest.take_host_dispatches().is_empty(), "nothing yet");
         let response = orbital_core::EventResponse { success: true, ..Default::default() };
-        let _ = host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
-        let _ = host.live_tx.send(LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
+        host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
+        host.live_tx.send(LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
         let taken = guest.take_host_dispatches();
         assert_eq!(taken.len(), 2, "the host-run dispatch and the pushed emit: {taken:?}");
         let json = orbital_core::json_value::value_to_json(&taken[0]);
