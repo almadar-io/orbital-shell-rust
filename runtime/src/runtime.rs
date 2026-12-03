@@ -1233,24 +1233,34 @@ enum LegOf {
     Tick { trait_name: String, tick: String },
 }
 
-/// Hand a later dispatch's outcomes to the hook deliveries waiting for an answer: a delivery the outcomes answer
-/// is answered and leaves, the others collect the cascade's failures.
+/// Hand a later dispatch's outcomes to the hook deliveries waiting for an answer: the oldest waiting delivery of a
+/// route the outcomes answer is answered and leaves (one answer answers one delivery), the others collect the cascade's failures.
 fn feed_inbound_waiters(waiters: &InboundWaiters, outcomes: &DispatchOutcomes) {
-    waiters.lock().retain(|(route, answer, failures)| match RuntimeKernel::inbound_late_answer(route, outcomes) {
-        Some(late) => {
-            let _ = answer.send(late);
-            false
+    let mut answered: Vec<orbital_core::runtime::inbound::InboundRoute> = Vec::new();
+    waiters.lock().retain(|(_, route, answer, failures)| {
+        if answered.contains(route) {
+            return true;
         }
-        None => {
-            failures.lock().extend(RuntimeKernel::cascade_failures(outcomes));
-            true
+        match RuntimeKernel::inbound_late_answer(route, outcomes) {
+            Some(late) => {
+                let _ = answer.send(late);
+                answered.push(route.clone());
+                false
+            }
+            None => {
+                failures.lock().extend(RuntimeKernel::cascade_failures(outcomes));
+                true
+            }
         }
     });
 }
 
+static NEXT_INBOUND_WAITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 type InboundWaiters = Arc<
     Mutex<
         Vec<(
+            u64,
             orbital_core::runtime::inbound::InboundRoute,
             std::sync::mpsc::Sender<orbital_core::runtime::inbound::InboundAnswer>,
             Arc<Mutex<Vec<String>>>,
@@ -1459,7 +1469,7 @@ impl Host {
                             %error,
                             "deferred completion dispatch failed",
                         );
-                        for (_, _, failures) in waiters.lock().iter() {
+                        for (_, _, _, failures) in waiters.lock().iter() {
                             failures.lock().push(format!("{} {event}: {error}", site.trait_name));
                         }
                     }
@@ -1690,7 +1700,7 @@ impl Host {
     }
 
     /// The `{ inbound, body, headers }` ask of a `program/dispatch`: [`Self::deliver_inbound`], answered `{ status, body }`.
-    /// The delivery runs inside the asking dispatch, so an answer only a later completion carries is not waited for.
+    /// A delivery whose handler left a call open waits for the answer a later dispatch carries ([`Self::deliver_inbound_awaiting`]).
     fn inbound_answer(&self, ask: &ValueMap) -> Result<Value, String> {
         let shape = "program/dispatch: the host is asked for { inbound, body, headers }";
         let (Some(Value::String(name)), Some(Value::String(body)), Some(Value::Object(headers))) =
@@ -1700,7 +1710,7 @@ impl Host {
         };
         let headers: Vec<(&str, &str)> =
             headers.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.as_str(), v))).collect();
-        let answer = self.deliver_inbound(name, headers, body);
+        let answer = self.deliver_inbound_waiting(name, headers, body, None, false);
         let mut out = ValueMap::new();
         out.insert("status".to_string().into(), Value::Int(answer.status.into()));
         out.insert("body".to_string().into(), Value::string(answer.body));
@@ -2121,6 +2131,18 @@ impl Host {
         raw_body: &str,
         timeout: Option<std::time::Duration>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
+        self.deliver_inbound_waiting(name, headers, raw_body, timeout, true)
+    }
+
+    /// [`Self::deliver_inbound_awaiting`]; `drive_ticks` false for a guest whose host drives its ticks, which waits only on calls the delivery opened.
+    fn deliver_inbound_waiting<'a>(
+        &self,
+        name: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        timeout: Option<std::time::Duration>,
+        drive_ticks: bool,
+    ) -> orbital_core::runtime::inbound::InboundAnswer {
         use orbital_core::runtime::inbound::dispatch_failed;
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
@@ -2132,7 +2154,9 @@ impl Host {
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         let failures: Arc<Mutex<Vec<String>>> = Arc::default();
-        self.inbound_waiters.lock().push((route.clone(), sender, failures.clone()));
+        let mark = self.handles.completions.lease_mark();
+        let waiter = NEXT_INBOUND_WAITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inbound_waiters.lock().push((waiter, route.clone(), sender, failures.clone()));
         let started = self
             .kernel
             .start_inbound(&route, headers, raw_body, credential.as_deref());
@@ -2141,20 +2165,20 @@ impl Host {
             Err(error) => {
                 self.inbound_waiters
                     .lock()
-                    .retain(|(waiting, _, _)| waiting != &route);
+                    .retain(|(id, _, _, _)| *id != waiter);
                 return dispatch_failed(&error.to_string());
             }
         };
         if RuntimeKernel::inbound_answered(&route, &outcomes) {
             self.inbound_waiters
                 .lock()
-                .retain(|(waiting, _, _)| waiting != &route);
+                .retain(|(id, _, _, _)| *id != waiter);
             return RuntimeKernel::inbound_answer(&route, &outcomes);
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
         let answer = std::thread::scope(|scope| {
             scope.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                while drive_ticks && !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::local_now());
                     std::thread::sleep(std::time::Duration::from_millis(16));
                 }
@@ -2163,7 +2187,11 @@ impl Host {
                 &route,
                 &outcomes,
                 &receiver,
-                || !self.open_calls().is_empty() || self.ticks_wanted() || self.kernel.owner_work_in_flight(),
+                || if drive_ticks {
+                    !self.open_calls().is_empty() || self.ticks_wanted() || self.kernel.owner_work_in_flight()
+                } else {
+                    self.handles.completions.opened_since(mark) || self.kernel.owner_work_in_flight()
+                },
                 &|| failures.lock().clone(),
                 timeout,
             );
@@ -2172,7 +2200,7 @@ impl Host {
         });
         self.inbound_waiters
             .lock()
-            .retain(|(waiting, _, _)| waiting != &route);
+            .retain(|(id, _, _, _)| *id != waiter);
         answer
     }
 
@@ -3630,7 +3658,9 @@ mod tests {
     fn control_a_keyed_inbound_dispatch_whose_handler_never_answers_is_500_inbound_unanswered() {
         let (state, unanswered) = go_keyed_hook("silent");
         assert_eq!(state, "done", "{unanswered}");
-        assert_eq!(unanswered, serde_json::json!({ "status": 500, "body": "{\"error\":\"inbound-unanswered\"}" }));
+        assert_eq!(unanswered["status"], serde_json::json!(500), "{unanswered}");
+        let body: serde_json::Value = serde_json::from_str(unanswered["body"].as_str().unwrap_or_default()).expect("the body is JSON");
+        assert_eq!((body["code"].as_str(), body["trait"].as_str(), body["event"].as_str()), (Some("inbound-unanswered"), Some("Silent"), Some("HUSH")), "{body}");
     }
 
     /// A hook whose handler asks a keyed `program/dispatch` of a sibling's input: the handler answers either inside that
@@ -3687,6 +3717,23 @@ mod tests {
     #[test]
     fn control_an_awaited_hook_answered_by_its_keyed_program_dispatchs_completion_reaches_its_caller() {
         assert_eq!(await_relay(false), (200, "completion".to_string()));
+    }
+
+    fn hosted_relay(answer_in_cascade: bool) -> serde_json::Value {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(relay_program(answer_in_cascade)).unwrap();
+        ask(&runtime, "program/dispatch", &[serde_json::json!({ "inbound": "ask", "body": "{}", "headers": {} })]).unwrap()
+    }
+
+    #[test]
+    fn a_hosted_hook_answered_by_a_later_completion_reaches_its_host() {
+        // G-ORBITAL-SHELL-RUST-076: a guest's hook whose answer comes after deferred I/O.
+        assert_eq!(hosted_relay(false), serde_json::json!({ "status": 200, "body": "completion" }));
+    }
+
+    #[test]
+    fn control_a_hosted_hook_answered_inside_its_delivering_cascade_reaches_its_host() {
+        assert_eq!(hosted_relay(true), serde_json::json!({ "status": 200, "body": "cascade" }));
     }
 
     #[test]
