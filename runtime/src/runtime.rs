@@ -17,7 +17,7 @@ use orbital_core::runtime::os_host::completion::{
 };
 use orbital_core::runtime::os_host::OsHandles;
 use orbital_core::runtime::resumable::{
-    drive_concurrent, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest, Progress,
+    CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest,
 };
 use orbital_core::runtime::entity_source::QueryAnswer;
 use orbital_core::runtime::row_query::{
@@ -377,30 +377,6 @@ fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> Option<
     }
     anchors.env = anchors.env.overlaid(env);
     Some(anchors)
-}
-
-thread_local! {
-    static DRIVING_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// This thread drives a dispatch in place ([`Host::finish_in`]) until the guard drops.
-struct DrivingInPlace;
-
-impl DrivingInPlace {
-    fn enter() -> Self {
-        DRIVING_IN_PLACE.with(|driving| driving.set(driving.get() + 1));
-        DrivingInPlace
-    }
-
-    fn here() -> bool {
-        DRIVING_IN_PLACE.with(|driving| driving.get() > 0)
-    }
-}
-
-impl Drop for DrivingInPlace {
-    fn drop(&mut self) {
-        DRIVING_IN_PLACE.with(|driving| driving.set(driving.get().saturating_sub(1)));
-    }
 }
 
 /// A guest's host, and its live stream: the dispatches it ran on its own for a viewer wait there for the next tick pass.
@@ -1668,8 +1644,7 @@ impl Host {
         // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
         let (kernel, owned_trait, owned_tick) = (Arc::clone(&self.kernel), trait_name.to_string(), tick.to_string());
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch_tick(&owned_trait, None, &owned_tick));
-        let program = &self.kernel;
-        let finished = self.finish_sent_by(start, None, None, |dispatch| program.host_turn(None).send_program_dispatch(dispatch));
+        let finished = self.finish_sent_by(start, None, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program);
         self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match finished {
             Ok(outcomes) => {
@@ -1965,42 +1940,19 @@ impl Host {
         self.trace.log.lock().iter().cloned().collect()
     }
 
-    /// Start a dispatch with `start` in this host's scope for it and run it to its end with the native host, recording
-    /// its trace when tracing is on.
+    /// Post `start` as this thread's dispatch and wait for its end.
     #[cfg(test)]
     fn finish(
         &self,
-        start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
+        start: impl FnOnce() -> Result<orbital_core::runtime::resumable::Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_in(move |_: &orbital_core::runtime::kernel::Turn<'_>| start(), None)
+        self.finish_sent(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| start()), None)
     }
 
-    /// [`Self::finish`] for a dispatch that is `lineage`'s work (EXEC-SEED-7); `None` keeps the mount this thread runs.
-    fn finish_in(
-        &self,
-        start: impl for<'t> FnOnce(&orbital_core::runtime::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError>,
-        lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
-    ) -> Result<DispatchOutcomes, HostError> {
-        let _mount = lineage.is_some().then(|| self.enter_mount(lineage));
-        let host = self.host.read().clone();
-        let thread = std::thread::current().id();
-        let origin = self.origin_by_thread.read().get(&thread).cloned();
-        let mount = self.mount_by_thread.read().get(&thread).cloned();
-        let scope = self.sink.begin_dispatch_in(origin.as_deref(), mount);
-        let answer = |request: &IoRequest| {
-            let answered = scope.answer(&|request| host.answer(request), request);
-            self.trace.record_ask(request, &answered);
-            answered
-        };
-        let _driving = DrivingInPlace::enter();
-        let result = start(&self.kernel.turn_here()).and_then(|progress| drive_concurrent(&self.kernel, progress, &answer));
-        result.map_err(dispatch_host_error)
-    }
-
-    /// [`Self::finish_in`] for a start that owns what it reads (P-058 P5-3): a viewer's dispatch begun off the scheduler
-    /// threads is a message to its session's owner, run by a scheduler thread in this thread's tab and route mount while
-    /// this thread waits; one begun by a thread with no viewer is a message to the program's mailbox the same way (P-058
-    /// L8); anywhere else it runs here.
+    /// Post a start that owns what it reads (P-058 P5-3, step 11 W9): a viewer's dispatch is a message to its session's
+    /// owner, run in this thread's tab and route mount while this thread waits; one begun by a thread with no viewer is a
+    /// message to the program's mailbox the same way (P-058 L8); where the kernel rules it runs where it is, the kernel
+    /// runs it here.
     fn finish_sent(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
@@ -2017,18 +1969,16 @@ impl Host {
         lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
         target: Option<(&str, &str)>,
     ) -> Result<DispatchOutcomes, HostError> {
-        let kernel = &self.kernel;
-        self.finish_sent_by(start, lineage, target, |dispatch| kernel.host_turn(None).send_viewer_dispatch(dispatch).or_else(|dispatch| kernel.host_turn(None).send_program_dispatch(dispatch)))
+        self.finish_sent_by(start, lineage, target, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer)
     }
 
-    /// [`Self::finish_sent_to`] with the dispatch handed to `send`, which sends it to an owner's mailbox or answers it back
-    /// to run here.
+    /// [`Self::finish_sent_to`] posted where `to` names (`RuntimeKernel::post_dispatch`).
     fn finish_sent_by(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
         lineage: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
         target: Option<(&str, &str)>,
-        send: impl FnOnce(orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch) -> Result<orbital_core::runtime::kernel::viewer_dispatch::ViewerReply, orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch>,
+        to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
     ) -> Result<DispatchOutcomes, HostError> {
         use orbital_core::runtime::kernel::viewer_dispatch::{ThreadEntry, ViewerDispatch};
         let thread = std::thread::current().id();
@@ -2044,15 +1994,11 @@ impl Host {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
             None => dispatch,
         };
-        match send(dispatch) {
-            Ok(reply) => reply.wait().map_err(dispatch_host_error),
-            Err(dispatch) => self.finish_in(dispatch.into_start(), lineage),
-        }
+        self.kernel.host_turn(None).post_dispatch(dispatch, to).wait().map_err(dispatch_host_error)
     }
 
-    /// [`Self::finish_sent`] for a guest's dispatch or mount handed to this guest's host (P-058 L8b): a thread that drives
-    /// another dispatch in place runs it here instead, since the guest's work may call back into the kernel that thread
-    /// holds, which a wait for the guest's mailbox would deadlock.
+    /// [`Self::finish_sent`] for a guest's dispatch or mount handed to this guest's host (P-058 L8b); the kernel runs it
+    /// where it is from a thread running another of its opener's dispatches in place, when the guest calls back into it.
     fn finish_guest(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
@@ -2062,7 +2008,7 @@ impl Host {
         self.finish_guest_by(start, lineage, target, false)
     }
 
-    /// [`Self::finish_guest`], judged by the guest's own owners (`RuntimeKernel::send_guest_dispatch`): an opener's owner
+    /// [`Self::finish_guest`], posted as `PostTo::Guest` and judged by the guest's own owners: an opener's owner
     /// turn sends it too unless this guest calls back into its opener (opened with `program: true`); `program_only` for a
     /// start that never looks for its viewer's owner (an isolated step).
     fn finish_guest_by(
@@ -2072,17 +2018,8 @@ impl Host {
         target: Option<(&str, &str)>,
         program_only: bool,
     ) -> Result<DispatchOutcomes, HostError> {
-        if DrivingInPlace::here() {
-            return self.finish_in(start, lineage);
-        }
-        let (kernel, calls_back) = (&self.kernel, self.substrate.host.is_some());
-        self.finish_sent_by(start, lineage, target, |dispatch| {
-            if program_only {
-                kernel.host_turn(None).send_guest_program_dispatch(dispatch, calls_back)
-            } else {
-                kernel.host_turn(None).send_guest_dispatch(dispatch, calls_back)
-            }
-        })
+        let calls_back = self.substrate.host.is_some();
+        self.finish_sent_by(start, lineage, target, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Guest { calls_back, program_only })
     }
 
     /// Tell the kernel what the adapter's push-down honours, for each inline entity the schema declares.
@@ -2706,12 +2643,11 @@ mod tests {
     }
 
     /// `event` to `trait_name` on `row` of `guest`, handed to its host by a thread of its own as `run_session` hands a keyed
-    /// `program/dispatch { guest }` on the host's worker; `driving` marks that thread as driving another dispatch in place.
-    fn guest_dispatch_on_a_worker(guest: &Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, trait_name: &str, row: Option<&str>, event: &str, key: &str, driving: bool) -> DispatchOutcomes {
+    /// `program/dispatch { guest }` on the host's worker.
+    fn guest_dispatch_on_a_worker(guest: &Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, trait_name: &str, row: Option<&str>, event: &str, key: &str) -> DispatchOutcomes {
         let (guest, trait_name, row, event, payload) = (Arc::clone(guest), trait_name.to_string(), row.map(str::to_string), event.to_string(), key_payload(key));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _driving = driving.then(DrivingInPlace::enter);
             let _ = tx.send(guest.dispatch(&trait_name, row.as_deref(), &event, payload));
         });
         rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the guest's dispatch ended").expect("the guest's dispatch succeeded")
@@ -2745,31 +2681,18 @@ mod tests {
     fn a_keyed_guest_dispatch_from_the_hosts_worker_is_a_message_to_the_guests_program_mailbox() {
         let (guest, kernel) = opened_keyed_guest();
         let before = guest_lock_path(&kernel);
-        let first = guest_dispatch_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", false);
-        let second = guest_dispatch_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", false);
+        let first = guest_dispatch_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1");
+        let second = guest_dispatch_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1");
         assert_eq!(guest_lock_path_deltas(&kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's worker entered the guest's owners or stepped one in place");
         assert_eq!(kernel.host_turn(None).get_state("Line", Some("g1")).map(|s| s.current_state).unwrap_or_default(), "again");
         assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_unserved(), "the guest's messages differ from the same dispatches in place");
     }
 
-    // Control: a thread that drives another dispatch in place (an outer kernel's unit, whose guest may call back into it)
-    // runs the guest's dispatch where it is, with the same outcomes.
-    #[test]
-    fn control_a_guest_dispatch_from_a_thread_driving_a_dispatch_in_place_runs_there() {
-        let (guest, kernel) = opened_keyed_guest();
-        let _ = &kernel;
-        let first = guest_dispatch_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", true);
-        let second = guest_dispatch_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", true);
-        assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_unserved());
-    }
-
-    /// `kernel/step`'s isolated step of `trait_name` on `row` of `guest`, taken by a thread of its own; `driving` marks it
-    /// as driving another dispatch in place.
-    fn guest_step_on_a_worker(guest: &Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, trait_name: &str, row: Option<&str>, event: &str, key: &str, driving: bool) -> DispatchOutcomes {
+    /// `kernel/step`'s isolated step of `trait_name` on `row` of `guest`, taken by a thread of its own.
+    fn guest_step_on_a_worker(guest: &Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, trait_name: &str, row: Option<&str>, event: &str, key: &str) -> DispatchOutcomes {
         let (guest, trait_name, row, event, payload) = (Arc::clone(guest), trait_name.to_string(), row.map(str::to_string), event.to_string(), key_payload(key));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _driving = driving.then(DrivingInPlace::enter);
             let _ = tx.send(guest.step(&trait_name, row.as_deref(), &event, payload, None, None));
         });
         rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the guest's step ended").expect("the guest's step succeeded")
@@ -2796,20 +2719,12 @@ mod tests {
     fn a_guest_step_from_the_hosts_worker_is_a_message_to_the_guests_program_mailbox() {
         let (guest, kernel) = opened_keyed_guest();
         let before = guest_lock_path(&kernel);
-        let first = guest_step_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", false);
-        let second = guest_step_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", false);
+        let first = guest_step_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1");
+        let second = guest_step_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1");
         assert_eq!(guest_lock_path_deltas(&kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's worker entered the guest's owners or stepped one in place");
         assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_steps_unserved());
     }
 
-    // Control: a step from a thread driving another dispatch in place runs there, with the same outcomes.
-    #[test]
-    fn control_a_guest_step_from_a_thread_driving_in_place_runs_there() {
-        let (guest, _kernel) = opened_keyed_guest();
-        let first = guest_step_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1", true);
-        let second = guest_step_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1", true);
-        assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_steps_unserved());
-    }
 
     fn live_options(pairs: serde_json::Value) -> Value {
         serde_json::from_value(pairs).unwrap()
