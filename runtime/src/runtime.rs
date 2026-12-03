@@ -421,7 +421,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn mount(&self, route: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
         host.kernel
-            .run_route_mount(route, None, seeds, None, payload, |started, lineage| host.finish_guest(started, &Posted { origin: None, mount: lineage.cloned() }, None))
+            .post_route_mount(route_mount(route, None, seeds, None, payload), None, None, host.guest_post(false))
+            .wait()
             .map_err(|e| e.to_string())
     }
 
@@ -914,6 +915,16 @@ fn dispatch_host_error(error: DispatchError) -> HostError {
     match error {
         DispatchError::Kernel(e) => host_error(e),
         other => HostError::Refused { message: other.to_string(), refusal: other.refusal(), kind: other.failure_kind() },
+    }
+}
+
+fn route_mount(route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::effects::MountSeed], entity_id: Option<&str>, payload: Value) -> orbital_core::runtime::kernel::viewer_dispatch::RouteMount {
+    orbital_core::runtime::kernel::viewer_dispatch::RouteMount {
+        route: route.map(str::to_string),
+        crumb: crumb.map(str::to_string),
+        seeds: seeds.to_vec(),
+        entity_id: entity_id.map(str::to_string),
+        payload,
     }
 }
 
@@ -1933,8 +1944,12 @@ impl Host {
         target: Option<(&str, &str)>,
         program_only: bool,
     ) -> Result<DispatchOutcomes, HostError> {
-        let calls_back = self.substrate.host.is_some();
-        self.finish_sent_by(start, posted, target, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Guest { calls_back, program_only })
+        self.finish_sent_by(start, posted, target, self.guest_post(program_only))
+    }
+
+    /// Where this guest's host posts: judged by the guest's own owners, calling back into its opener when it has one.
+    fn guest_post(&self, program_only: bool) -> orbital_core::runtime::kernel::viewer_dispatch::PostTo {
+        orbital_core::runtime::kernel::viewer_dispatch::PostTo::Guest { calls_back: self.substrate.host.is_some(), program_only }
     }
 
     /// Tell the kernel what the adapter's push-down honours, for each inline entity the schema declares.
@@ -2200,9 +2215,9 @@ impl Host {
         entity_id: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.kernel.run_route_mount(route, crumb, seeds, Some(entity_id), payload, |started, lineage| {
-            self.finish_sent(started, &Posted { origin: posted.origin.clone(), mount: lineage.cloned().or_else(|| posted.mount.clone()) })
-        })
+        let mount = route_mount(route, crumb, seeds, Some(entity_id), payload);
+        let to = orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer;
+        self.kernel.post_route_mount(mount, posted.origin.clone(), posted.mount.clone(), to).wait().map_err(dispatch_host_error)
     }
 
     /// The keyed calls whose completion is still wanted: open streams (a listener, a watch) and deferred answers.
