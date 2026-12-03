@@ -421,7 +421,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let (owned_trait, owned_row, owned_event, owned_tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart =
             Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref()));
-        let outcomes = host.finish_guest_by(start, &posted, None, true).map_err(|e| e.to_string())?;
+        let outcomes = host.finish_guest_by(start, &posted, None, true, Some((trait_name, event))).map_err(|e| e.to_string())?;
         if let Some(leg) = leg {
             let mut legs = host.legs.lock();
             let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
@@ -700,8 +700,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let host = &self.0;
         let kernel = Arc::clone(&host.kernel);
         let target = row.map(|row| (trait_name, row));
-        let (owned_trait, owned_row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
-        host.finish_guest(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&owned_trait, owned_row.as_deref(), &event, payload, None, None)), &Posted::default(), target)
+        let (owned_trait, owned_row, owned_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
+        host.finish_guest(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&owned_trait, owned_row.as_deref(), &owned_event, payload, None, None)), &Posted::default(), target, (trait_name, event))
             .map_err(|e| e.to_string())
     }
 
@@ -1556,7 +1556,8 @@ impl Host {
         // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
         let (kernel, owned_trait, owned_tick) = (Arc::clone(&self.kernel), trait_name.to_string(), tick.to_string());
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch_tick(&owned_trait, None, &owned_tick));
-        let finished = self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program);
+        let event = orbital_core::tick_event_key(tick);
+        let finished = self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program, Some((trait_name, &event)));
         self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match finished {
             Ok(outcomes) => {
@@ -1881,35 +1882,43 @@ impl Host {
     /// message to the program's mailbox the same way (P-058 L8); where the kernel rules it runs where it is, the kernel
     /// runs it here.
     fn finish_sent(&self, start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart, posted: &Posted) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer)
+        self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer, None)
     }
 
     /// [`Self::finish_sent`] posted where `to` names (`RuntimeKernel::post_dispatch`), addressed to the keyed row
-    /// `target` `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b).
+    /// `target` `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b). `named` is
+    /// the `(trait, event)` it starts with, when it starts with one.
     fn finish_sent_by(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
         posted: &Posted,
         target: Option<(&str, &str)>,
         to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
+        named: Option<(&str, &str)>,
     ) -> Result<DispatchOutcomes, HostError> {
         let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), None, start);
         let dispatch = match target {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
             None => dispatch,
         };
+        let dispatch = match named {
+            Some((trait_name, event)) => dispatch.naming(trait_name, event),
+            None => dispatch,
+        };
         self.kernel.host_turn(None).post_dispatch(dispatch, to).wait().map_err(dispatch_host_error)
     }
 
-    /// [`Self::finish_sent`] for a guest's dispatch or mount handed to this guest's host (P-058 L8b); the kernel runs it
-    /// where it is from a thread running another of its opener's dispatches in place, when the guest calls back into it.
+    /// [`Self::finish_sent`] for a guest's dispatch of `named` `(trait, event)` handed to this guest's host (P-058 L8b);
+    /// the kernel runs it where it is from a thread running another of its opener's dispatches in place, when the guest
+    /// calls back into it.
     fn finish_guest(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
         posted: &Posted,
         target: Option<(&str, &str)>,
+        named: (&str, &str),
     ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_guest_by(start, posted, target, false)
+        self.finish_guest_by(start, posted, target, false, Some(named))
     }
 
     /// [`Self::finish_guest`], posted as `PostTo::Guest` and judged by the guest's own owners: an opener's owner
@@ -1921,8 +1930,9 @@ impl Host {
         posted: &Posted,
         target: Option<(&str, &str)>,
         program_only: bool,
+        named: Option<(&str, &str)>,
     ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent_by(start, posted, target, self.guest_post(program_only))
+        self.finish_sent_by(start, posted, target, self.guest_post(program_only), named)
     }
 
     /// Where this guest's host posts: judged by the guest's own owners, calling back into its opener when it has one.
@@ -2107,10 +2117,14 @@ impl Host {
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
         let kernel = Arc::clone(&self.kernel);
+        let named = Some((trait_name, event_name));
         let (trait_name, entity_id, event_name, delivery, log) = (trait_name.to_string(), entity_id.to_string(), event_name.to_string(), delivery.cloned(), log.cloned());
-        self.finish_sent(
+        self.finish_sent_by(
             Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
             posted,
+            None,
+            orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer,
+            named,
         )
     }
 
