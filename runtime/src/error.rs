@@ -2,74 +2,40 @@
 
 use thiserror::Error;
 
-/// Server-specific errors
+/// What a host call can fail with: a kernel failure carries the kernel's own `(code, status)`; the rest are this shell's.
 #[derive(Debug, Error)]
 pub enum HostError {
-    /// Schema not found
-    #[error("Schema not found: {0}")]
-    SchemaNotFound(String),
+    /// A kernel failure: it keeps the `(code, status)` and class the kernel's table names, the same on every host.
+    #[error("{message}")]
+    Refused { message: String, refusal: orbital_core::failure::Refusal, kind: orbital_core::failure::FailureKind },
 
-    /// Orbital not found
-    #[error("Orbital not found: {0}")]
-    OrbitalNotFound(String),
-
-    /// Trait not found
-    #[error("Trait not found: {0}")]
-    TraitNotFound(String),
-
-    /// Entity not found
-    #[error("Entity not found: {entity_type}:{id}")]
-    EntityNotFound { entity_type: String, id: String },
-
-    /// Invalid event
-    #[error("Invalid event: {0}")]
-    InvalidEvent(String),
-
-    /// Guard evaluation failed
-    #[error("Guard evaluation failed: {0}")]
-    GuardEvaluation(String),
-
-    /// Effect execution failed
-    #[error("Effect execution failed: {0}")]
-    EffectExecution(String),
-
-    /// Persistence error
-    #[error("Persistence error: {0}")]
-    Persistence(String),
-
-    /// Validation error
-    #[error("Validation error: {0}")]
-    Validation(String),
-
-    /// Configuration error
+    /// The shell was configured wrongly.
     #[error("Configuration error: {0}")]
     Configuration(String),
 
-    /// Internal error
-    #[error("Internal error: {0}")]
-    Internal(String),
-
-    /// JSON serialization/deserialization error
+    /// The HTTP body is not JSON of the shape asked for.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
 impl HostError {
-    /// Get HTTP status code for this error
-    pub fn status_code(&self) -> u16 {
+    /// The `(code, status)` this error is answered with.
+    pub fn refusal(&self) -> orbital_core::failure::Refusal {
+        use orbital_core::failure::Refusal;
         match self {
-            HostError::SchemaNotFound(_) => 404,
-            HostError::OrbitalNotFound(_) => 404,
-            HostError::TraitNotFound(_) => 404,
-            HostError::EntityNotFound { .. } => 404,
-            HostError::InvalidEvent(_) => 400,
-            HostError::GuardEvaluation(_) => 422,
-            HostError::EffectExecution(_) => 500,
-            HostError::Persistence(_) => 500,
-            HostError::Validation(_) => 400,
-            HostError::Configuration(_) => 500,
-            HostError::Internal(_) => 500,
-            HostError::Json(_) => 400,
+            HostError::Refused { refusal, .. } => *refusal,
+            HostError::Json(_) => Refusal::INVALID_REQUEST,
+            HostError::Configuration(_) => Refusal::EVENT_PROCESSING_ERROR,
+        }
+    }
+
+    /// The class of failure this is, as an answer's `kind` names it.
+    pub fn kind(&self) -> orbital_core::failure::FailureKind {
+        use orbital_core::failure::FailureKind;
+        match self {
+            HostError::Refused { kind, .. } => *kind,
+            HostError::Json(_) => FailureKind::Invalid,
+            HostError::Configuration(_) => FailureKind::Failed,
         }
     }
 }
