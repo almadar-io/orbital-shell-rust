@@ -2052,17 +2052,21 @@ impl Host {
             return RuntimeKernel::inbound_answer(&route, &outcomes);
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let bell = self.kernel.host_wake();
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::at(self.kernel.clock_now() as i64));
-                    lineage.notify();
-                    std::thread::sleep(std::time::Duration::from_millis(16));
+            scope.spawn(|| loop {
+                let seen = bell.generation();
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
                 }
+                self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::at(self.kernel.clock_now() as i64));
+                lineage.notify();
+                bell.sleep(seen, self.kernel.next_wake_in_ms(self.monotonic_ms()).map(std::time::Duration::from_millis));
             });
             let (kernel, in_flight) = (Arc::clone(&self.kernel), Arc::clone(&self.ticks_in_flight));
             let answer = wait.answer(&outcomes, move || in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 || !kernel.host_turn(None).pending_background_ticks().is_empty(), timeout);
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            bell.ring();
             answer
         })
     }
@@ -6303,8 +6307,7 @@ mod tests {
         runtime.register_schema(opener).unwrap();
         runtime.dispatch("Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
         if dispatch_keyed {
-            let (_keep, stop) = std::sync::mpsc::channel::<()>();
-            assert_eq!(super::super::run::hold(&runtime, &stop), super::super::run::RunEnd::Idle);
+            assert_eq!(super::super::run::hold(&runtime, &super::super::run::Stop::default()), super::super::run::RunEnd::Idle);
         }
         let entity = serde_json::to_value(&runtime.kernel.host_turn(None).snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
