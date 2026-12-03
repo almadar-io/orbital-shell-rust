@@ -1131,8 +1131,6 @@ pub struct Host {
     substrate: Arc<SelfSubstrate>,
     /// Why the encrypted credential store a master key asks for could not be opened (the environment answers instead).
     credential_store_failure: Option<String>,
-    /// Which declared ticks are due on each pass (`TickClock`), rebuilt when a program registers.
-    ticks: Mutex<orbital_core::TickClock>,
     /// The clock tick passes read: milliseconds since this runtime was made.
     started: std::time::Instant,
     /// The completions delivered since [`Self::tap_completions`], for a host that reports them (`program/step` live).
@@ -1410,7 +1408,6 @@ impl Host {
             ticks_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             substrate,
             credential_store_failure,
-            ticks: Mutex::new(orbital_core::TickClock::from_orbitals(&[])),
             started: std::time::Instant::now(),
             completion_tap,
             legs: Mutex::default(),
@@ -1485,7 +1482,6 @@ impl Host {
         self.kernel
             .register_schema(schema)
             .map_err(host_error)?;
-        *self.ticks.lock() = orbital_core::TickClock::from_programs(&self.kernel.registered_programs());
         self.trace.version.fetch_add(1, Ordering::SeqCst);
         *self.host.write() = Arc::new(host_of(
             &self.kernel,
@@ -1555,15 +1551,13 @@ impl Host {
         }
     }
 
-    /// The ticks due at `now_ms`, after freeing the sessions gone quiet; none while a `.lolo` kernel runs this host's
-    /// ticks, which holds each that runs instead.
+    /// The ticks the kernel's clock has due at `now_ms` ([`RuntimeKernel::due_ticks_at`]); none while a `.lolo` kernel runs
+    /// this host's ticks, which holds each that runs instead.
     fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(String, String)> {
-        self.kernel.free_quiet_sessions();
-        let mut due = self.ticks.lock().due(now_ms, || calendar);
-        due.extend(self.kernel.due_deadline_ticks());
+        let due = self.kernel.due_ticks_at(now_ms, || calendar);
         if let Some(lolo) = self.lolo_ticks.lock().as_mut() {
             for (trait_name, tick) in due {
-                if self.kernel.tick_runs(&trait_name, &tick) && lolo.held.insert((trait_name.clone(), tick.clone())) {
+                if lolo.held.insert((trait_name.clone(), tick.clone())) {
                     lolo.fresh.push((trait_name, tick));
                 }
             }
