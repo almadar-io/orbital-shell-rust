@@ -1251,7 +1251,7 @@ impl Host {
         kernel.set_memory_settler(Arc::new(|| {
             orbital_core::runtime::memory_release::release_freed_memory();
         }));
-        let live_tx = LiveTx(broadcast::channel(LIVE_BROADCAST_CAPACITY).0);
+        let (live_tx, _) = broadcast::channel(LIVE_BROADCAST_CAPACITY);
         let rows = persistence.durable().then(|| {
             Arc::new(orbital_core::runtime::credential_store::StoreCredentialRows(persistence.clone()))
                 as Arc<dyn orbital_core::runtime::credential_store::CredentialRows>
@@ -1628,7 +1628,7 @@ impl Host {
         };
         let headers: Vec<(&str, &str)> =
             headers.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.as_str(), v))).collect();
-        let answer = self.deliver_inbound_for(posted, name, headers, body);
+        let answer = self.deliver_inbound_waiting(posted.origin.clone(), name, headers, body, None, false);
         let mut out = ValueMap::new();
         out.insert("status".to_string().into(), Value::Int(answer.status.into()));
         out.insert("body".to_string().into(), Value::string(answer.body));
@@ -2028,6 +2028,20 @@ impl Host {
         raw_body: &str,
         timeout: Option<std::time::Duration>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
+        self.deliver_inbound_waiting(None, name, headers, raw_body, timeout, true)
+    }
+
+    /// [`Self::deliver_inbound_awaiting`] asked by `origin`; `drive_ticks` false for a guest whose host drives its ticks,
+    /// which waits only on work the delivery caused.
+    fn deliver_inbound_waiting<'a>(
+        &self,
+        origin: Option<String>,
+        name: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        timeout: Option<std::time::Duration>,
+        drive_ticks: bool,
+    ) -> orbital_core::runtime::inbound::InboundAnswer {
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
             Err(refused) => return refused,
@@ -2038,12 +2052,15 @@ impl Host {
         };
         let wait = self.kernel.await_inbound(&route);
         let lineage = wait.lineage();
-        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), &Posted { origin: None, mount: Some(lineage.clone()) }) {
+        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), &Posted { origin, mount: Some(lineage.clone()) }) {
             Ok(outcomes) => outcomes,
             Err(error) => return inbound_dispatch_failed(&error),
         };
         if RuntimeKernel::inbound_answered(&route, &outcomes) {
             return RuntimeKernel::inbound_answer(&route, &outcomes);
+        }
+        if !drive_ticks {
+            return wait.answer(&outcomes, || false, timeout);
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
         let bell = self.kernel.host_wake();
@@ -4268,7 +4285,8 @@ mod tests {
     #[test]
     fn a_native_host_admits_a_routed_traits_own_tick_emit_and_refuses_a_background_ones() {
         let runtime = reach();
-        let sampled = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Meter", "event": "SAMPLE", "clientId": "c1" })).unwrap();
+        mount_session(&runtime, "c1");
+        let sampled =dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Meter", "event": "SAMPLE", "clientId": "c1" })).unwrap();
         assert_eq!(sampled["success"], true, "{sampled}");
         let late = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "targetTrait": "Meter", "event": "LATE", "clientId": "c1" })).unwrap();
         assert_eq!(late["rejections"][0]["code"], "not-client-sendable", "{late}");
@@ -4331,8 +4349,8 @@ mod tests {
         let guest = GuestOf(host.clone(), Mutex::new(host.subscribe_live()));
         assert!(guest.take_host_dispatches().is_empty(), "nothing yet");
         let response = orbital_core::EventResponse { success: true, ..Default::default() };
-        host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
-        host.live_tx.send(LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
+        let _ = host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
+        let _ = host.live_tx.send(LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
         let taken = guest.take_host_dispatches();
         assert_eq!(taken.len(), 2, "the host-run dispatch and the pushed emit: {taken:?}");
         let json = orbital_core::json_value::value_to_json(&taken[0]);
