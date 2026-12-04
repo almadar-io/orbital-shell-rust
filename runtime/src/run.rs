@@ -33,10 +33,22 @@ pub struct Stop(std::sync::Arc<StopState>);
 #[derive(Default)]
 struct StopState {
     stopped: std::sync::atomic::AtomicBool,
+    /// The instant the run stops by itself, when one was set.
+    at: Option<std::time::Instant>,
     bells: std::sync::Mutex<Vec<std::sync::Arc<orbital_core::HostWake>>>,
 }
 
 impl Stop {
+    /// A stop that also comes by itself `after` from now: a [`hold`] sleeps no later than it.
+    pub fn after(after: std::time::Duration) -> Self {
+        Stop(std::sync::Arc::new(StopState { at: Some(std::time::Instant::now() + after), ..StopState::default() }))
+    }
+
+    /// How long until the stop comes by itself, if it does.
+    fn left(&self) -> Option<std::time::Duration> {
+        self.0.at.map(|at| at.saturating_duration_since(std::time::Instant::now()))
+    }
+
     pub fn stop(&self) {
         self.0.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         for bell in self.0.bells.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
@@ -45,7 +57,7 @@ impl Stop {
     }
 
     pub fn stopped(&self) -> bool {
-        self.0.stopped.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.stopped.load(std::sync::atomic::Ordering::SeqCst) || self.left().is_some_and(|left| left.is_zero())
     }
 
     fn ring_on_stop(&self, bell: std::sync::Arc<orbital_core::HostWake>) {
@@ -72,7 +84,11 @@ pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
             host.cancel_open_calls();
             return RunEnd::Stopped;
         }
-        bell.sleep(seen, kernel.next_wake_in_ms(host.monotonic_ms()).map(std::time::Duration::from_millis));
+        let wake = kernel.next_wake_in_ms(host.monotonic_ms()).map(std::time::Duration::from_millis);
+        bell.sleep(seen, match (wake, stop.left()) {
+            (Some(wake), Some(left)) => Some(wake.min(left)),
+            (wake, left) => wake.or(left),
+        });
     }
 }
 
