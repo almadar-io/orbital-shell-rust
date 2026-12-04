@@ -6174,25 +6174,25 @@ mod tests {
         assert_eq!(legs.len(), 1, "{legs:?}");
     }
 
-    /// [`shelf_mount_leg_answers`] into a guest opened with grants, as std-guest-session opens the launchpad's guest: the
-    /// leg is a host-answered guest ask, never run in the opener's turn.
-    fn granted_shelf_mount_leg_answers(listening: bool) -> (Vec<serde_json::Value>, Vec<String>) {
-        let leg = serde_json::json!({ "wire": true, "client": true, "orbital": "Shelf", "event": "INIT", "clientId": "tab-shelf", "route": "/shelf", "mount": [{ "trait": "Shelf", "event": "INIT" }] });
+    /// [`shelf_mount_leg_answers`] as std-guest-session sends a native guest's leg on the launchpad: opened with grants,
+    /// the leg carrying `lolo: null`.
+    fn launchpad_shelf_mount_leg_answers(listening: bool) -> (Vec<serde_json::Value>, Vec<String>) {
+        let leg = serde_json::json!({ "wire": true, "client": true, "lolo": null, "orbital": "Shelf", "event": "INIT", "clientId": "tab-shelf", "route": "/shelf", "mount": [{ "trait": "Shelf", "event": "INIT" }] });
         let (_, legs, failures) = split_guest_answers_of(shelf_program(listening), serde_json::json!({ "route": "/shelf", "split": true, "grants": {} }), vec![leg]);
         (legs, failures)
     }
 
     #[test]
-    fn a_granted_split_guests_mount_leg_whose_mount_listener_asks_a_keyed_call_is_answered() {
-        let (legs, failures) = granted_shelf_mount_leg_answers(true);
+    fn a_launchpad_mount_leg_with_lolo_null_whose_mount_listener_asks_a_keyed_call_is_answered() {
+        let (legs, failures) = launchpad_shelf_mount_leg_answers(true);
         assert!(failures.is_empty(), "the leg's children park, never refused as a held scheduler thread: {failures:?}");
         assert_eq!(legs.len(), 1, "{legs:?}");
         assert_eq!(legs[0]["success"], true, "{}", legs[0]);
     }
 
     #[test]
-    fn control_a_granted_split_guests_mount_leg_with_no_mount_listener_is_answered() {
-        let (legs, failures) = granted_shelf_mount_leg_answers(false);
+    fn control_a_launchpad_mount_leg_with_lolo_null_and_no_mount_listener_is_answered() {
+        let (legs, failures) = launchpad_shelf_mount_leg_answers(false);
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(legs.len(), 1, "{legs:?}");
     }
