@@ -12,7 +12,7 @@ pub const RUN_ENTITY: &str = orbital_core::RUNTIME_SINGLETON;
 pub fn mount_init(host: &Host, side: ProtocolSide) -> Result<(), HostError> {
     let seeds = host.boot_mounts(side);
     if !seeds.is_empty() {
-        host.dispatch_mount(None, &seeds, RUN_ENTITY, orbital_core::Value::Null)?;
+        host.dispatch_mount(None, None, &seeds, RUN_ENTITY, orbital_core::Value::Null)?;
     }
     Ok(())
 }
@@ -72,7 +72,7 @@ impl Stop {
 /// ends the run.
 pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
     let kernel = host.kernel();
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     let bell = kernel.host_wake();
     stop.ring_on_stop(bell.clone());
     kernel.keep_clock();
@@ -170,7 +170,11 @@ mod tests {
     }
 
     fn state(host: &Host, name: &str) -> Option<String> {
-        host.get_state(name, RUN_ENTITY).map(|s| s.current_state)
+        state_in(host, None, name)
+    }
+
+    fn state_in(host: &Host, session: Option<&str>, name: &str) -> Option<String> {
+        host.get_state(session, name, RUN_ENTITY).map(|s| s.current_state)
     }
 
     #[test]
@@ -423,7 +427,7 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
             let _tab = host.kernel().enter_session("tab-1");
-            host.dispatch("Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
+            host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
         }
         assert_eq!(state(&host, "Worker").as_deref(), Some("worked"), "the boot instance heard GO");
     }
@@ -434,8 +438,8 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
             let _tab = host.kernel().enter_session("tab-1");
-            host.dispatch("Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
-            assert_eq!(state(&host, "Binder").as_deref(), Some("bound"), "the viewer's own instance stepped");
+            host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
+            assert_eq!(state_in(&host, Some("tab-1"), "Binder").as_deref(), Some("bound"), "the viewer's own instance stepped");
         }
         assert_ne!(state(&host, "Binder").as_deref(), Some("bound"), "the program session's instance did not step");
     }
@@ -446,7 +450,7 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
             let _tab = host.kernel().enter_session("tab-1");
-            host.dispatch("Asker", RUN_ENTITY, "INIT", orbital_core::Value::Null).unwrap();
+            host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "INIT", orbital_core::Value::Null).unwrap();
         }
         assert_eq!(state(&host, "Worker").as_deref(), Some("ready"), "an INIT of the route trait reaches no boot trait");
     }
