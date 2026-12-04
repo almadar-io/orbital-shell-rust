@@ -1543,6 +1543,11 @@ impl Host {
         self.tick_pass_moving(&Posted::default(), now_ms, calendar).into_iter().map(|(ran, _)| ran).collect()
     }
 
+    /// [`Self::tick_pass`] with what each tick that ran moved.
+    pub fn tick_pass_ran(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
+        self.tick_pass_moving(&Posted::default(), now_ms, calendar)
+    }
+
     /// [`Self::tick_pass`] for `posted`, with what each tick that ran moved.
     fn tick_pass_moving(&self, posted: &Posted, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
         let mut ran = Vec::new();
@@ -1592,8 +1597,8 @@ impl Host {
         // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
         let (owned_trait, owned_tick) = (trait_name.to_string(), tick.to_string());
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch_tick(&owned_trait, None, &owned_tick));
-        let event = orbital_core::tick_event_key(tick);
-        let finished = self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program, Some((trait_name, &event)));
+        let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), None, start).ticking(trait_name, tick);
+        let finished = posted.turn(&self.kernel).post_dispatch(dispatch, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program).wait().map_err(dispatch_host_error);
         match finished {
             Ok(outcomes) => {
                 let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(tick));

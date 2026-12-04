@@ -10,11 +10,16 @@ pub const RUN_ENTITY: &str = orbital_core::RUNTIME_SINGLETON;
 
 /// Dispatch the mounts the kernel lists for a host start on `side` (EXEC-ENDPOINT-3); the host chooses none.
 pub fn mount_init(host: &Host, side: ProtocolSide) -> Result<(), HostError> {
+    mount_init_ran(host, side).map(|_| ())
+}
+
+/// [`mount_init`] with what the boot mounts moved.
+pub fn mount_init_ran(host: &Host, side: ProtocolSide) -> Result<orbital_core::runtime::resumable::DispatchOutcomes, HostError> {
     let seeds = host.boot_mounts(side);
-    if !seeds.is_empty() {
-        host.dispatch_mount(None, None, &seeds, RUN_ENTITY, orbital_core::Value::Null)?;
+    if seeds.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    host.dispatch_mount(None, None, &seeds, RUN_ENTITY, orbital_core::Value::Null)
 }
 
 /// How a run ended.
