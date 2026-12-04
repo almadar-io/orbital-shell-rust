@@ -2719,7 +2719,7 @@ mod tests {
         let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
         guest.register(keyed_guest_program()).unwrap();
         let kernel = guest.kernel();
-        let _ = kernel.viewer_owner("warm");
+        let _ = kernel.start_owners();
         (guest, kernel)
     }
 
@@ -3675,7 +3675,7 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(ticking_program()).unwrap();
         runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
-        let _ = runtime.kernel.viewer_owner("warm");
+        let _ = runtime.kernel.start_owners();
         assert!(runtime.tick_pass(0, noon()).is_empty(), "the first pass only captures the clock");
         let before = guest_lock_path(&runtime.kernel);
         assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
