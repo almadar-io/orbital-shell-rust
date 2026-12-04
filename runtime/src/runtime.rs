@@ -2485,13 +2485,8 @@ mod tests {
     /// Opens `program` through the served host's `program/open` with `open` options, closes it with `program/close`, and
     /// answers the weak handles of every guest kernel opened, after the close settled.
     fn open_then_close(program: serde_json::Value, open: serde_json::Value) -> Vec<std::sync::Weak<RuntimeKernel>> {
-        open_then_close_with(program, open, None)
-    }
-
-    fn open_then_close_with(program: serde_json::Value, open: serde_json::Value, substrate: Option<SubstratePort>) -> Vec<std::sync::Weak<RuntimeKernel>> {
-        let config = HostConfig { substrate: substrate.clone(), ..HostConfig::default() };
-        let runtime = Host::with_config(Arc::new(DriverAdapter::memory()), config).shared();
-        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate, unconnected_session_expiry: None }, opened: Mutex::new(Vec::new()) });
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None }, opened: Mutex::new(Vec::new()) });
         runtime.kernel.set_guest_hosting(recording.clone());
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -2545,12 +2540,10 @@ mod tests {
         wait_for("guest");
         send("CLOSE", serde_json::json!({}));
         wait_for("closed");
-        std::thread::sleep(UNWATCHED_TICK_EVERY_FOR_TESTS * 4);
+        std::thread::sleep(std::time::Duration::from_millis(200));
         let opened = recording.opened.lock().clone();
         opened
     }
-
-    const UNWATCHED_TICK_EVERY_FOR_TESTS: std::time::Duration = std::time::Duration::from_millis(50);
 
     fn freeable_guest_program() -> serde_json::Value {
         serde_json::to_value(freeable_guest_schema()).unwrap()
@@ -2561,27 +2554,6 @@ mod tests {
         let opened = open_then_close(freeable_guest_program(), serde_json::json!({ "split": true, "declared": true }));
         assert_eq!(opened.len(), 1, "one guest was hosted");
         assert!(opened.iter().all(|k| k.upgrade().is_none()), "a closed guest's kernel must be freed; strong refs left: {:?}", opened.iter().map(std::sync::Weak::strong_count).collect::<Vec<_>>());
-    }
-
-    struct ReadsFile;
-
-    impl orbital_core::effects::executor::SubstrateHandler for ReadsFile {
-        fn run(&self, op: &str, _args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
-            Err(orbital_core::runtime::agent_ports::guest_failure(orbital_core::runtime::os::OsErrorKind::Unsupported, format!("{op}: not in this test")))
-        }
-
-        fn resolved_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), orbital_core::effects::executor::SubstrateFailure> {
-            let text = std::fs::read_to_string(path).map_err(|e| orbital_core::effects::executor::SubstrateFailure { message: e.to_string(), errors: Vec::new() })?;
-            let schema = orbital_core::schema::parse_schema(&text).map_err(|e| orbital_core::effects::executor::SubstrateFailure { message: e.to_string(), errors: Vec::new() })?;
-            Ok((schema, std::collections::HashMap::new()))
-        }
-    }
-
-    #[test]
-    fn diag_real_app_closed_frees_its_kernel() {
-        let Ok(path) = std::env::var("DIAG_APP_ORB") else { return };
-        let opened = open_then_close_with(serde_json::Value::Null, serde_json::json!({ "path": path, "split": true, "declared": true, "program": "declared", "withhold": ["listen", "self-signal"], "env": {} }), Some(SubstratePort(Arc::new(ReadsFile))));
-        assert!(opened.iter().all(|k| k.upgrade().is_none()), "strong refs left: {:?}", opened.iter().map(std::sync::Weak::strong_count).collect::<Vec<_>>());
     }
 
     #[test]
