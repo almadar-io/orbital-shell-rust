@@ -1804,13 +1804,14 @@ impl Host {
             Some(id) => Some(turn.admit_or_refuse(Some(id), false, false).map_err(|failure| (failure.message, Some((failure.code, failure.status))))?),
             None => None,
         };
-        let _session = _admitted.as_ref().and_then(|admitted| match admitted {
-            orbital_core::runtime::kernel::RequestSession::Client { active, .. } => Some(self.kernel.enter_session(active.session())),
-            _ => None,
-        });
+        let turn = match _admitted.as_ref() {
+            Some(orbital_core::runtime::kernel::RequestSession::Client { active, .. }) => self.kernel.host_turn(Some(active.session())),
+            // No clientId: the session of the step that asked (B3 carries it on the ask).
+            _ => self.kernel.host_turn(None),
+        };
         let reference: RowSetRef = serde_json::from_value(orbital_core::json_value::value_to_json(reference))
             .map_err(|e| (format!("program/resolve-rows: not a row-set reference: {e}"), Some((Refusal::INVALID_REQUEST.code, Refusal::INVALID_REQUEST.status))))?;
-        let page = self.kernel.resolve_rows(&reference).map_err(|e| (e, None))?;
+        let page = turn.resolve_rows(&reference).map_err(|e| (e, None))?;
         serde_json::to_value(page).and_then(serde_json::from_value).map_err(|e| (e.to_string(), None))
     }
 
@@ -3131,7 +3132,7 @@ mod tests {
             sign_in(&inner, &id, &id);
             let _session = inner.kernel.enter_session(&id);
             let ran = inner.dispatch_continuing("Agent", "default", "GO", Value::Null, None, None).map(|_| ());
-            let _ = tx.send(ran.map(|()| inner.kernel.snapshot_trait("Agent", Some("default"))));
+            let _ = tx.send(ran.map(|()| inner.kernel.host_turn(Some(&id)).snapshot_trait("Agent", Some("default"))));
         });
         let snapshot = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested dispatch returns").unwrap();
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
@@ -3250,7 +3251,7 @@ mod tests {
     fn seen_within(runtime: &Host, wanted: &str, wait: std::time::Duration) -> serde_json::Value {
         let deadline = std::time::Instant::now() + wait;
         loop {
-            let entity = serde_json::to_value(&runtime.kernel.snapshot_trait("Watch", Some("default")).entity).unwrap();
+            let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Watch", Some("default")).entity).unwrap();
             if entity["seen"] == wanted || std::time::Instant::now() > deadline {
                 return entity;
             }
@@ -6148,6 +6149,29 @@ mod tests {
         assert!(opened.get("client").is_none(), "{opened}");
         assert!(opened["rendered"].to_string().contains("face"), "the guest runs its [client] traits when no viewer does: {opened}");
         assert!(legs.is_empty() && failures.len() == 2 && failures.iter().all(|f| f.contains("split: true")), "a wire leg is refused by a guest that is not split: {failures:?}");
+    }
+
+    /// The Behavior playground's open on the erlang launchpad (2026-12-04): a split guest's mount leg whose `$MOUNT`
+    /// listener is a program-session trait that makes a keyed ask (std-mock-seed under std-app-layout).
+    fn shelf_mount_leg_answers(listening: bool) -> (Vec<serde_json::Value>, Vec<String>) {
+        let leg = serde_json::json!({ "wire": true, "client": true, "orbital": "Shelf", "event": "INIT", "clientId": "tab-shelf", "route": "/shelf", "mount": [{ "trait": "Shelf", "event": "INIT" }] });
+        let (_, legs, failures) = split_guest_answers_of(shelf_program(listening), serde_json::json!({ "route": "/shelf", "split": true }), vec![leg]);
+        (legs, failures)
+    }
+
+    #[test]
+    fn a_split_guests_mount_leg_whose_mount_listener_asks_a_keyed_call_is_answered() {
+        let (legs, failures) = shelf_mount_leg_answers(true);
+        assert!(failures.is_empty(), "the leg's children park, never refused as a held scheduler thread: {failures:?}");
+        assert_eq!(legs.len(), 1, "{legs:?}");
+        assert_eq!(legs[0]["success"], true, "{}", legs[0]);
+    }
+
+    #[test]
+    fn control_a_split_guests_mount_leg_with_no_mount_listener_is_answered() {
+        let (legs, failures) = shelf_mount_leg_answers(false);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(legs.len(), 1, "{legs:?}");
     }
 
     #[test]
