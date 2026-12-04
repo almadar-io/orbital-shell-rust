@@ -2434,6 +2434,167 @@ impl std::fmt::Debug for Host {
 mod tests {
     use super::*;
 
+    fn freeable_guest_schema() -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({
+            "name": "Freeable", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Freeable",
+                "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Holder", "linkedEntity": "Doc",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "INIT", "name": "Init" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }]
+                    }
+                }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Holder" }] }]
+            }]
+        }))
+        .expect("schema")
+    }
+
+    #[test]
+    fn a_closed_hosted_guest_frees_its_host_and_kernel() {
+        use orbital_core::runtime::kernel::guest_hosting::{GuestHost as _, GuestHosting as _};
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None };
+        let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
+        guest.register(freeable_guest_schema()).expect("registers");
+        let kernel = Arc::downgrade(&guest.kernel());
+        drop(guest);
+        assert!(kernel.upgrade().is_none(), "a dropped guest host must free its kernel; strong refs left: {}", kernel.strong_count());
+    }
+
+    struct RecordingGuests {
+        inner: HostGuests,
+        opened: Mutex<Vec<std::sync::Weak<RuntimeKernel>>>,
+    }
+
+    impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for RecordingGuests {
+        fn open(&self, integrations: GuestIntegrations, cwd: Option<&str>, env: &[(String, Option<String>)], program: bool) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
+            let host = self.inner.open(integrations, cwd, env, program);
+            self.opened.lock().push(Arc::downgrade(&host.kernel()));
+            host
+        }
+
+        fn read_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), orbital_core::effects::executor::SubstrateFailure> {
+            self.inner.read_program(path)
+        }
+    }
+
+    /// Opens `program` through the served host's `program/open` with `open` options, closes it with `program/close`, and
+    /// answers the weak handles of every guest kernel opened, after the close settled.
+    fn open_then_close(program: serde_json::Value, open: serde_json::Value) -> Vec<std::sync::Weak<RuntimeKernel>> {
+        open_then_close_with(program, open, None)
+    }
+
+    fn open_then_close_with(program: serde_json::Value, open: serde_json::Value, substrate: Option<SubstratePort>) -> Vec<std::sync::Weak<RuntimeKernel>> {
+        let config = HostConfig { substrate: substrate.clone(), ..HostConfig::default() };
+        let runtime = Host::with_config(Arc::new(DriverAdapter::memory()), config).shared();
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate, unconnected_session_expiry: None }, opened: Mutex::new(Vec::new()) });
+        runtime.kernel.set_guest_hosting(recording.clone());
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "closed", "type": "boolean", "default": false }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "declared", "program"] }], "fs": [{ "glob": "/**", "modes": ["read"] }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object" }] },
+                        { "key": "OPENED", "name": "Opened" }, { "key": "CLOSE", "name": "Close" }, { "key": "CLOSED", "name": "Closed" }, { "key": "FAILED", "name": "Failed" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", open, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"]] },
+                        { "from": "idle", "to": "idle", "event": "CLOSE", "effects": [["program/close", "@entity.guest", { "emit": { "success": "CLOSED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "CLOSED", "effects": [["set", "@entity.closed", true]] },
+                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]
+                } }]
+            }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        let send = |event: &str, payload: serde_json::Value| {
+            let args: Vec<Value> = [
+                serde_json::json!(format!("Opener.Opener.{event}")),
+                payload,
+                serde_json::json!({ "wire": true, "orbital": "Opener", "targetTrait": "Opener", "event": event, "clientId": "tab-g" }),
+            ]
+            .iter()
+            .map(|a| serde_json::from_value(a.clone()).unwrap())
+            .collect();
+            orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
+        };
+        let wait_for = |field: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let entity = {
+                    let _tab = runtime.kernel.enter_session("tab-g");
+                    serde_json::to_value(&runtime.kernel.snapshot_trait("Opener", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()
+                };
+                assert!(entity["failures"].as_array().is_none_or(|f| f.is_empty()), "{entity}");
+                let done = match &entity[field] { serde_json::Value::String(s) => !s.is_empty(), serde_json::Value::Bool(b) => *b, _ => false };
+                if done {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "{field} never arrived: {entity}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        send("OPEN", serde_json::json!({ "program": program }));
+        wait_for("guest");
+        send("CLOSE", serde_json::json!({}));
+        wait_for("closed");
+        std::thread::sleep(UNWATCHED_TICK_EVERY_FOR_TESTS * 4);
+        let opened = recording.opened.lock().clone();
+        opened
+    }
+
+    const UNWATCHED_TICK_EVERY_FOR_TESTS: std::time::Duration = std::time::Duration::from_millis(50);
+
+    fn freeable_guest_program() -> serde_json::Value {
+        serde_json::to_value(freeable_guest_schema()).unwrap()
+    }
+
+    #[test]
+    fn a_split_guest_closed_through_program_close_frees_its_kernel() {
+        let opened = open_then_close(freeable_guest_program(), serde_json::json!({ "split": true, "declared": true }));
+        assert_eq!(opened.len(), 1, "one guest was hosted");
+        assert!(opened.iter().all(|k| k.upgrade().is_none()), "a closed guest's kernel must be freed; strong refs left: {:?}", opened.iter().map(std::sync::Weak::strong_count).collect::<Vec<_>>());
+    }
+
+    struct ReadsFile;
+
+    impl orbital_core::effects::executor::SubstrateHandler for ReadsFile {
+        fn run(&self, op: &str, _args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
+            Err(orbital_core::runtime::agent_ports::guest_failure(orbital_core::runtime::os::OsErrorKind::Unsupported, format!("{op}: not in this test")))
+        }
+
+        fn resolved_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), orbital_core::effects::executor::SubstrateFailure> {
+            let text = std::fs::read_to_string(path).map_err(|e| orbital_core::effects::executor::SubstrateFailure { message: e.to_string(), errors: Vec::new() })?;
+            let schema = orbital_core::schema::parse_schema(&text).map_err(|e| orbital_core::effects::executor::SubstrateFailure { message: e.to_string(), errors: Vec::new() })?;
+            Ok((schema, std::collections::HashMap::new()))
+        }
+    }
+
+    #[test]
+    fn diag_real_app_closed_frees_its_kernel() {
+        let Ok(path) = std::env::var("DIAG_APP_ORB") else { return };
+        let opened = open_then_close_with(serde_json::Value::Null, serde_json::json!({ "path": path, "split": true, "declared": true, "program": "declared", "withhold": ["listen", "self-signal"], "env": {} }), Some(SubstratePort(Arc::new(ReadsFile))));
+        assert!(opened.iter().all(|k| k.upgrade().is_none()), "strong refs left: {:?}", opened.iter().map(std::sync::Weak::strong_count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_guest_host_still_held_keeps_its_kernel() {
+        use orbital_core::runtime::kernel::guest_hosting::{GuestHost as _, GuestHosting as _};
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None };
+        let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
+        guest.register(freeable_guest_schema()).expect("registers");
+        let kernel = Arc::downgrade(&guest.kernel());
+        assert!(kernel.upgrade().is_some(), "control: a guest host still held keeps its kernel");
+        drop(guest);
+    }
+
     /// A hosted guest whose `PRESENT` starts nothing and whose later `FINISH` emits `BOUND { requestId }`; the opener presents
     /// with `present_options` (the dispatch options besides `guest`), then finishes with `finish_id`, and answers its row.
     fn reply_guest(present_payload: serde_json::Value, present_options: serde_json::Value, finish_id: Option<i64>) -> serde_json::Value {
