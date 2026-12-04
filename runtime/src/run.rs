@@ -344,7 +344,7 @@ mod tests {
     }
 
     fn inited(host: &Host) -> serde_json::Value {
-        serde_json::to_value(&host.kernel().host_turn(None).snapshot_trait("Worker", Some(RUN_ENTITY)).entity).unwrap()["inited"].clone()
+        serde_json::to_value(&host.kernel().program_turn().snapshot_trait("Worker", Some(RUN_ENTITY)).entity).unwrap()["inited"].clone()
     }
 
     #[test]

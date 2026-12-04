@@ -417,8 +417,8 @@ mod composed_tests {
         let dir = lazy_files("file", true);
         let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
         assert_eq!(host.kernel().lazy_pending(), ["Late"], "boot registers a stub, not the orbital");
-        host.kernel().host_turn(None).dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap();
-        assert_eq!(host.kernel().host_turn(None).get_state("Hear", None).unwrap().current_state, "heard");
+        host.kernel().program_turn().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap();
+        assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
         assert!(host.kernel().lazy_pending().is_empty());
     }
 
@@ -428,8 +428,8 @@ mod composed_tests {
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
         let host = boot_app(schema, &app, port(), &Default::default(), false, None).unwrap();
-        host.kernel().host_turn(None).dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
-        assert_eq!(host.kernel().host_turn(None).get_state("Hear", None).unwrap().current_state, "heard");
+        host.kernel().program_turn().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
+        assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
     }
 
     #[test]
@@ -452,7 +452,7 @@ mod composed_tests {
     fn edge_a_missing_lazy_file_fails_the_event_that_reaches_it_and_names_the_file() {
         let dir = lazy_files("missing", false);
         let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
-        let error = host.kernel().host_turn(None).dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap_err();
+        let error = host.kernel().program_turn().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("Late") && message.contains("Late.orb"), "{message}");
     }
