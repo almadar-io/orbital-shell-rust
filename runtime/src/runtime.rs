@@ -8568,7 +8568,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Cards",
-                "entity": { "name": "Card", "persistence": persistence, "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
+                "entity": { "name": "Card", "persistence": persistence, "access_waivers": if persistence == "persistent" { serde_json::json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }) } else { serde_json::Value::Null }, "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
                 "traits": [{
                     "name": "Deck", "linkedEntity": "Card",
                     "stateMachine": {
