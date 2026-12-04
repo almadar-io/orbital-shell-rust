@@ -7783,6 +7783,85 @@ mod tests {
         assert_eq!(frame["response"]["states"]["Files"], "idle", "the completion's states fold on the tab: {frame}");
     }
 
+    /// The frames `client`'s kernel live window (the one an SSE stream reads) carries within five seconds.
+    fn window_frames(runtime: &Host, stream: &mut orbital_core::runtime::kernel::LiveStream) -> Vec<serde_json::Value> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while std::time::Instant::now() < deadline {
+            match stream.next(&runtime.kernel) {
+                Some(frame) => seen.push(serde_json::to_value(frame.value()).unwrap()),
+                None if seen.iter().any(|f| f["data"]["type"] == "dispatch" || f["type"] == "dispatch") => break,
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        seen
+    }
+
+    /// The launchpad's e2e (2026-12-04): a viewer's deferred ask completed on the server, but its dispatch never reached
+    /// the tab's kernel live window, the one its SSE stream reads (EXEC-QUEUE-10, EXEC-DIST-9).
+    #[test]
+    fn a_viewers_deferred_completion_reaches_its_tabs_kernel_live_window() {
+        let dir = scratch_dir();
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(deferred_reader(&dir)).unwrap();
+        mount_session(&runtime, "tab-1");
+        let mut stream = runtime.kernel.open_live_stream("tab-1", None).expect("tab-1 opens its live stream");
+        dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ", "clientId": "tab-1" })).unwrap();
+        let frames = window_frames(&runtime, &mut stream);
+        let text = serde_json::to_string(&frames).unwrap();
+        assert!(text.contains("READ_DONE"), "the completion's dispatch is in tab-1's window: {text}");
+    }
+
+    /// The same, when the read is made by a mount seed's `INIT` (how a page opens on the launchpad).
+    #[test]
+    fn a_mount_seeds_deferred_completion_reaches_its_tabs_kernel_live_window() {
+        let dir = scratch_dir();
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let mut program = serde_json::to_value(deferred_reader(&dir)).unwrap();
+        let machine = &mut program["orbitals"][0]["traits"][0]["stateMachine"];
+        let read = machine["transitions"][0]["effects"].clone();
+        machine["events"].as_array_mut().unwrap().push(serde_json::json!({ "key": "INIT", "name": "Init" }));
+        machine["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": "idle", "to": "idle", "event": "INIT", "effects": read }));
+        runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
+        mount_session(&runtime, "tab-1");
+        let mut stream = runtime.kernel.open_live_stream("tab-1", None).expect("tab-1 opens its live stream");
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Reader", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Files", "event": "INIT" }] })).unwrap();
+        let frames = window_frames(&runtime, &mut stream);
+        let text = serde_json::to_string(&frames).unwrap();
+        assert!(text.contains("READ_DONE"), "the seed's completion is in tab-1's window: {text}");
+    }
+
+    /// The launchpad's e2e (2026-12-04), root cause: a tab's INIT made a deferred ask whose completion landed before the
+    /// tab opened its first live stream, and the kernel kept no window for it yet, so the dispatch was dropped. The
+    /// window belongs to the session (EXEC-DIST-9), so the frame waits there for the stream.
+    #[test]
+    fn a_completion_made_before_the_tab_opens_its_first_stream_is_sent_when_it_opens() {
+        let dir = scratch_dir();
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(deferred_reader(&dir)).unwrap();
+        let mut broadcast = runtime.subscribe_live();
+        mount_session(&runtime, "tab-1");
+        dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ", "clientId": "tab-1" })).unwrap();
+        assert_eq!(items_of(&mut broadcast, "READ_DONE").len(), 1, "the completion ran before any stream opened");
+        let mut stream = runtime.kernel.open_live_stream("tab-1", None).expect("tab-1 opens its live stream");
+        let text = serde_json::to_string(&window_frames(&runtime, &mut stream)).unwrap();
+        assert!(text.contains("READ_DONE"), "the frame waited in tab-1's window: {text}");
+    }
+
+    /// Control: a program-session read's completion is no tab's.
+    #[test]
+    fn control_a_program_sessions_deferred_completion_reaches_no_tabs_window() {
+        let dir = scratch_dir();
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(deferred_reader(&dir)).unwrap();
+        mount_session(&runtime, "tab-1");
+        let mut stream = runtime.kernel.open_live_stream("tab-1", None).expect("tab-1 opens its live stream");
+        dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ" })).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let frames = window_frames(&runtime, &mut stream);
+        assert!(!serde_json::to_string(&frames).unwrap().contains("READ_DONE"), "{frames:?}");
+    }
+
     #[test]
     fn a_deferred_completion_pushed_to_its_tab_lists_the_steps_the_host_ran() {
         let dir = scratch_dir();
