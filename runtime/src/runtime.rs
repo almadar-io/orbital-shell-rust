@@ -302,7 +302,7 @@ struct HostGuests {
 }
 
 impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
-    fn open(&self, integrations: GuestIntegrations, cwd: Option<&str>, env: &[(String, Option<String>)], program: bool, viewer: Option<&str>) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
+    fn open(&self, integrations: GuestIntegrations, cwd: Option<&str>, env: &[(String, Option<String>)], program: bool) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         let mut config = HostConfig::default();
         if program {
             config.substrate = self.substrate.clone();
@@ -321,7 +321,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
         host.tap_completions();
         let host = host.shared();
         let live = Mutex::new(host.subscribe_live());
-        Arc::new(GuestOf { host, live, viewer: viewer.map(Arc::from) })
+        Arc::new(GuestOf { host, live })
     }
 
     /// Answered by this host's program port (`SubstrateHandler::resolved_program`): the resolved program, and each lazy
@@ -372,18 +372,17 @@ fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> Option<
 }
 
 /// A guest's host, and its live stream: the dispatches it ran on its own for a viewer wait there for the next tick pass.
-/// What it steps for its viewer (dispatches, steps, tick passes) steps in `viewer`, the session that opened the guest
-/// (`None`: the program); its boot mount is the guest program's own.
+/// What its opener asks of it naming no session (dispatches, steps, tick passes) is the guest program's own step
+/// (EXEC-DIST-9): the opener's session is the opener's, never one of the guest's.
 struct GuestOf {
     host: Arc<Host>,
     live: Mutex<broadcast::Receiver<LiveBroadcastItem>>,
-    viewer: Option<Arc<str>>,
 }
 
 impl GuestOf {
-    /// Work this guest's host begins for its viewer.
+    /// Work this guest's host begins for its opener: the guest program's own.
     fn posted(&self) -> Posted {
-        Posted { of: self.viewer.clone().map(PostedFor::Session), ..Posted::default() }
+        Posted::default()
     }
 }
 
@@ -2485,7 +2484,7 @@ mod tests {
 
     fn expiring_guest(expiry: Option<std::time::Duration>) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false, None);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
         drop(guest.kernel().program_turn().admit_request(Some("tab-a"), true, false).expect("a mount sets a fresh session up"));
         std::thread::sleep(std::time::Duration::from_millis(60));
         guest.tick_pass().expect("the guest's tick pass");
@@ -2507,7 +2506,7 @@ mod tests {
 
     fn guest_opened_with_env(env: &[(String, Option<String>)]) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, env, false, None)
+        HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, env, false)
     }
 
     fn guest_budget(host_budget: u64) -> u64 {
@@ -2516,7 +2515,7 @@ mod tests {
         let host = Host::with_config(Arc::new(super::super::store::DriverAdapter::memory()), config);
         assert_eq!(host.kernel().config().step_budget, host_budget, "the host's kernel runs under its config's budget");
         let guests = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: host.kernel().config().step_budget };
-        guests.open(GuestIntegrations::Live, None, &[], false, None).kernel().config().step_budget
+        guests.open(GuestIntegrations::Live, None, &[], false).kernel().config().step_budget
     }
 
     #[test]
@@ -2562,7 +2561,7 @@ mod tests {
 
     fn guest_with_a_detached_child() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, i32) {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false, None);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
         let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Spawner", "typeContractVersion": 1,
             "orbitals": [{
@@ -2717,7 +2716,7 @@ mod tests {
 
     fn opened_keyed_guest() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, Arc<RuntimeKernel>) {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false, None);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
         guest.register(keyed_guest_program()).unwrap();
         let kernel = guest.kernel();
         let _ = kernel.viewer_owner("warm");
@@ -2797,7 +2796,7 @@ mod tests {
     fn a_guest_hosts_live_stream_for_a_viewer_carries_that_viewers_items_and_not_another_viewers() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
         let mut source = guest.live_source(&options).expect("a guest host streams its viewers' items");
         host.broadcast_live(LiveBroadcastItem::call_message("OTHER_TAB".to_string(), Value::Null, "Conversation".to_string(), Some("c2".to_string())));
@@ -2811,7 +2810,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let _session_lives = host.kernel.open_session_stream("c1");
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
         let mut source = guest.live_source(&options).expect("a stream");
         host.broadcast_live(LiveBroadcastItem::call_message("FIRST".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
@@ -2835,7 +2834,7 @@ mod tests {
     fn control_an_item_made_after_a_viewers_session_ended_is_not_held_for_the_reopened_stream() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
         let mut source = guest.live_source(&options).expect("a stream");
         host.broadcast_live(LiveBroadcastItem::call_message("FIRST".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
@@ -4426,7 +4425,7 @@ mod tests {
     fn a_guest_host_hands_its_host_run_dispatches_and_pushed_emits_to_the_tick_feed() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let guest = GuestOf { host: host.clone(), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: host.clone(), live: Mutex::new(host.subscribe_live()) };
         assert!(guest.take_host_dispatches().is_empty(), "nothing yet");
         let response = orbital_core::EventResponse { success: true, ..Default::default() };
         let _ = host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
@@ -4760,6 +4759,75 @@ mod tests {
         assert!(answer.contains("SEEN") && answer.contains("c1"), "an input: true step is part of the listener's lineage too (EXEC-SEED-7): {answer}");
     }
 
+    // The box's shape (project-friday-m1-2 on the launchpad): a viewer's opener asks its hosted guest for a step naming no
+    // session; that step is the guest program's own (EXEC-DIST-9), so it may name the session it signs out
+    // (EXEC-IDENTITY-3) instead of being refused "not-program-session" as the opener's session.
+    #[test]
+    fn a_viewer_openers_dispatch_into_its_hosted_guest_is_the_guests_program_step() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let guest = serde_json::json!({
+            "name": "Signer", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "out" }, { "name": "refused" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", "tab-9", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
+                        { "from": "idle", "to": "out", "event": "OUT_OK" },
+                        { "from": "idle", "to": "refused", "event": "OUT_FAIL" }
+                    ] } }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Signer" }] }]
+            }]
+        });
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "answer", "type": "string" }] },
+                "traits": [{
+                    "name": "Opener", "linkedEntity": "Box",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
+                            { "key": "ASK", "name": "Ask" }, { "key": "OPENED", "name": "Opened" }, { "key": "ANSWERED", "name": "Answered" }, { "key": "FAILED", "name": "Failed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Main.Signer.OUT", {}, { "guest": "@entity.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload"]]] },
+                            { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "failed: ", ["json/stringify", "@payload"]]]] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        mount_session(&runtime, "tab-g");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            let send = |event: &str, payload: serde_json::Value| {
+                let args: Vec<Value> = [
+                    serde_json::json!(format!("Opener.Opener.{event}")),
+                    payload,
+                    serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": event, "clientId": "tab-g" }),
+                ]
+                .iter()
+                .map(|a| serde_json::from_value(a.clone()).unwrap())
+                .collect();
+                orbital_core::effects::executor::SubstrateHandler::run(host.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message)
+            };
+            let answered = send("OPEN", serde_json::json!({ "program": guest })).and_then(|_| send("ASK", serde_json::json!({}))).map(|_| {
+                let turn = host.kernel.host_turn(Some("tab-g"));
+                serde_json::to_value(&turn.snapshot_trait("Opener", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["answer"].to_string()
+            });
+            let _ = tx.send(answered);
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the ask settles").unwrap();
+        assert!(answer.contains(r#"\"Signer\":\"out\""#), "{answer}");
+    }
+
     fn guest_open_answer_with(program: serde_json::Value, opener_grants: serde_json::Value, open: serde_json::Value) -> String {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
@@ -4838,7 +4906,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(program.clone()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let value = |json: serde_json::Value| -> Value { serde_json::from_value(json).unwrap() };
         legs.iter()
             .map(|leg| {
@@ -4885,7 +4953,7 @@ mod tests {
         use orbital_core::runtime::os_host::completion::OsCompletionSink as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let mut live = host.subscribe_live();
         let site = orbital_core::runtime::resumable::CallSite {
             orbital: Some("Split".to_string()),
@@ -4950,7 +5018,7 @@ mod tests {
         for n in stored {
             host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": n })).unwrap()).unwrap();
         }
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         if lolo {
             guest.drive_by_lolo().unwrap();
         }
@@ -4999,7 +5067,7 @@ mod tests {
         let schedule = Schedule::new();
         schedule.run_free();
         host.kernel.follow_schedule(schedule.clone(), "guest");
-        let guest: Arc<dyn GuestHost> = Arc::new(GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None });
+        let guest: Arc<dyn GuestHost> = Arc::new(GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) });
         let until = |what: &str, ready: &dyn Fn() -> bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while !ready() {
@@ -5070,7 +5138,7 @@ mod tests {
                 { "from": "idle", "to": "idle", "event": "L", "effects": [["set", "@entity.label", ["json/stringify", "@payload"]]] }] });
         host.register_schema(serde_json::from_value(program).unwrap()).unwrap();
         mount_session(&host, "seed-x");
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({
             "orbital": "Shelf", "event": "INIT", "route": "/shelf", "clientId": "tab-1", "wire": true, "client": false,
             "mount": [{ "trait": "Shelf", "event": "INIT" }] })).unwrap() else { panic!() };
@@ -5156,7 +5224,7 @@ mod tests {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(row_ticking_program(stored_beats(), false)).unwrap()).unwrap();
         host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         guest.drive_by_lolo().unwrap();
         host.tick_pass(0, noon());
         host.tick_pass(1000, noon());
@@ -5175,7 +5243,7 @@ mod tests {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(row_ticking_program(stored_beats(), false)).unwrap()).unwrap();
         host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         guest.drive_by_lolo().unwrap();
         host.tick_pass(0, noon());
         host.tick_pass(1000, noon());
@@ -5228,7 +5296,7 @@ mod tests {
         use orbital_core::runtime::os_host::completion::OsCompletionSink as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let site = orbital_core::runtime::resumable::CallSite {
             orbital: Some("Split".to_string()),
             trait_name: "Back".to_string(),
@@ -5262,7 +5330,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let outcomes = if lolo {
             let begun = orbital_core::json_value::value_to_json(&guest.begin_plain(&["Back".to_string()], "STORE", Value::Null, None).unwrap());
             assert_eq!(begun["run"]["kind"], "discover");
@@ -5292,7 +5360,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         guest.dispatch("Back", Some("row-7"), "STORE", Value::Null).unwrap();
         let row = |id: Option<&str>| serde_json::to_value(&host.kernel.program_turn().snapshot_trait("Back", id).entity).unwrap();
         assert_eq!(row(Some("row-7"))["n"], serde_json::json!(1.0), "STORE ran on row-7");
@@ -5327,7 +5395,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(keeper_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         mount_session(&host, "tab-k");
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k" })).unwrap() else { panic!() };
         let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -5617,7 +5685,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(page_heard_keeper_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" })).unwrap() else { panic!() };
         let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
         let answer = if lolo {
@@ -5781,7 +5849,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE" })).unwrap() else { panic!() };
         let refused = guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).expect_err("a leg with no client is refused");
         assert!(refused.message.contains("clientId"), "{}", refused.message);
@@ -5795,7 +5863,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
-        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()), viewer: None };
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         mount_session(&host, "t");
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t" })).unwrap() else { panic!() };
         let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap());
