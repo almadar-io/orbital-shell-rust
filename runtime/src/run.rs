@@ -66,17 +66,18 @@ impl Stop {
 }
 
 /// Keep `host` running while it has an open keyed call (a listener, a watch, a pending answer) or a pending
-/// `[background]` tick, running the due `[background]` ticks each time the kernel wakes it (EXEC-TICK-6). It
-/// sleeps on the kernel's bell until the next instant the kernel names or a ring; `stop` cancels each open call
-/// through the `cancel-call` path and ends the run.
+/// `[background]` tick. The kernel keeps the program's clock and fires each due tick itself (EXEC-TICK-6,
+/// [`orbital_core::runtime::kernel::RuntimeKernel::keep_clock`]); the run only sleeps on the kernel's bell until a ring or
+/// the next instant the kernel names, and looks again. `stop` cancels each open call through the `cancel-call` path and
+/// ends the run.
 pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
     let kernel = host.kernel();
     let turn = kernel.host_turn(None);
     let bell = kernel.host_wake();
     stop.ring_on_stop(bell.clone());
+    kernel.keep_clock();
     loop {
         let seen = bell.generation();
-        host.tick_pass(host.monotonic_ms(), orbital_core::Calendar::at(kernel.clock_now() as i64));
         if host.open_calls().is_empty() && turn.pending_background_ticks().is_empty() && !kernel.owner_work_in_flight() {
             return RunEnd::Idle;
         }
@@ -84,7 +85,7 @@ pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
             host.cancel_open_calls();
             return RunEnd::Stopped;
         }
-        let wake = kernel.next_wake_in_ms(host.monotonic_ms()).map(std::time::Duration::from_millis);
+        let wake = kernel.next_wake_in_ms(kernel.monotonic_ms()).map(std::time::Duration::from_millis);
         bell.sleep(seen, match (wake, stop.left()) {
             (Some(wake), Some(left)) => Some(wake.min(left)),
             (wake, left) => wake.or(left),
@@ -256,6 +257,42 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         assert_eq!(hold(&host, &Stop::default()), RunEnd::Idle);
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"));
+    }
+
+    fn waits_for(host: &Host, state_name: &str, within: std::time::Duration) -> bool {
+        let bell = host.kernel().host_wake();
+        let until = std::time::Instant::now() + within;
+        loop {
+            let seen = bell.generation();
+            if state(host, "Starter").as_deref() == Some(state_name) {
+                return true;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            bell.sleep(seen, Some(left));
+        }
+    }
+
+    // P-058 step 11 port step 2: a served kernel that keeps its clock fires a due `[background]` tick as the program's
+    // message at the instant it names; no host runs a pass or keeps a timer.
+    #[test]
+    fn a_kept_clock_fires_a_due_background_tick_with_no_host_pass() {
+        let host = ticking_host();
+        mount_init(&host, ProtocolSide::Server).unwrap();
+        assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
+        assert!(host.kernel().keep_clock(), "a host whose owners run on scheduler threads has its clock kept");
+        assert!(waits_for(&host, "started", std::time::Duration::from_secs(10)), "the kernel's clock fired the tick");
+    }
+
+    // Control: a kernel whose clock is not kept fires nothing by itself.
+    #[test]
+    fn control_a_clock_not_kept_fires_nothing_by_itself() {
+        let host = ticking_host();
+        mount_init(&host, ProtocolSide::Server).unwrap();
+        assert!(!waits_for(&host, "started", std::time::Duration::from_millis(300)), "no pass ran, so the 10 ms tick never fired");
+        assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
     }
 
     #[test]

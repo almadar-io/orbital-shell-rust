@@ -417,10 +417,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             Some(leg) => host.leg_posted(leg, held)?,
             None => Posted::default(),
         };
-        let kernel = Arc::clone(&host.kernel);
         let (owned_trait, owned_row, owned_event, owned_tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart =
-            Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref()));
+            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref()));
         let outcomes = host.finish_guest_by(start, &posted, None, true, Some((trait_name, event))).map_err(|e| e.to_string())?;
         if let Some(leg) = leg {
             let mut legs = host.legs.lock();
@@ -698,10 +697,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.0;
-        let kernel = Arc::clone(&host.kernel);
         let target = row.map(|row| (trait_name, row));
         let (owned_trait, owned_row, owned_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
-        host.finish_guest(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&owned_trait, owned_row.as_deref(), &owned_event, payload, None, None)), &Posted::default(), target, (trait_name, event))
+        host.finish_guest(Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch(&owned_trait, owned_row.as_deref(), &owned_event, payload, None, None)), &Posted::default(), target, (trait_name, event))
             .map_err(|e| e.to_string())
     }
 
@@ -1111,13 +1109,9 @@ pub struct Host {
     /// shared by every subscriber connection; dropped receivers are pruned by `tokio`
     /// on the next send.
     live_tx: broadcast::Sender<LiveBroadcastItem>,
-    /// Background ticks mid-dispatch: a delivery waiting on a tick is not unanswered while its answer is in flight ([`Self::deliver_inbound_awaiting`]).
-    ticks_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     substrate: Arc<SelfSubstrate>,
     /// Why the encrypted credential store a master key asks for could not be opened (the environment answers instead).
     credential_store_failure: Option<String>,
-    /// The clock tick passes read: milliseconds since this runtime was made.
-    started: std::time::Instant,
     /// The completions delivered since [`Self::tap_completions`], for a host that reports them (`program/step` live).
     completion_tap: Arc<Mutex<Option<Vec<orbital_core::step_replay::StepCompletion>>>>,
     /// Server legs a `.lolo` kernel is running (`program/dispatch { lolo: "begin" }`), with the outcomes its steps made.
@@ -1389,10 +1383,8 @@ impl Host {
             persistence,
             entity_source,
             live_tx,
-            ticks_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             substrate,
             credential_store_failure,
-            started: std::time::Instant::now(),
             completion_tap,
             legs: Mutex::default(),
             leg_count: std::sync::atomic::AtomicU64::new(0),
@@ -1493,9 +1485,10 @@ impl Host {
         self.credential_store_failure.as_deref()
     }
 
-    /// Milliseconds since this runtime was made: the monotonic clock of [`Self::tick_pass`].
+    /// The kernel's monotonic clock ([`RuntimeKernel::monotonic_ms`]): a pass this host runs itself reads the timeline the
+    /// kernel's own clock reads.
     pub fn monotonic_ms(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        self.kernel.monotonic_ms()
     }
 
     /// One tick pass at `now_ms` (a monotonic clock): every due `[background]` tick runs over its rows, selected as
@@ -1552,13 +1545,11 @@ impl Host {
 
     /// One due tick run here to its end: what it moved is broadcast.
     fn run_due_tick(&self, posted: &Posted, trait_name: &str, tick: &str) -> Option<DispatchOutcomes> {
-        self.ticks_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
-        let (kernel, owned_trait, owned_tick) = (Arc::clone(&self.kernel), trait_name.to_string(), tick.to_string());
-        let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch_tick(&owned_trait, None, &owned_tick));
+        let (owned_trait, owned_tick) = (trait_name.to_string(), tick.to_string());
+        let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch_tick(&owned_trait, None, &owned_tick));
         let event = orbital_core::tick_event_key(tick);
         let finished = self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program, Some((trait_name, &event)));
-        self.ticks_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match finished {
             Ok(outcomes) => {
                 let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(tick));
@@ -1664,15 +1655,17 @@ impl Host {
         let text = |key: &str| json(key).and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string));
         let flag = |key: &str| json(key).and_then(|v| v.as_bool()).unwrap_or(false);
         let flags = LegFlags { wire: flag("wire"), stream: flag("stream"), framed: flag("framed") };
-        let mut request = orbital_core::EventRequest::from_dispatch(orbital_core::json_value::value_to_json(payload), &json)
+        let request = orbital_core::EventRequest::from_dispatch(orbital_core::json_value::value_to_json(payload), &json)
             .map_err(|message| leg_failure(message, Refusal::INVALID_REQUEST))?;
-        if request.mount.is_none() && json("mount").is_some_and(|mount| mount.as_array().is_some_and(Vec::is_empty)) {
-            request.mount = Some(Vec::new());
-        }
         let Some(orbital) = text("orbital") else {
             return Err(leg_failure("program/dispatch: an event request names its orbital".to_string(), Refusal::INVALID_REQUEST));
         };
-        let caller = RequestCaller { wire: flags.wire, input: flag("input"), client: flag("client") };
+        let client = match json("client") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(stated)) => Some(stated),
+            Some(_) => return Err(leg_failure("program/dispatch: the client option is a boolean".to_string(), Refusal::INVALID_REQUEST)),
+        };
+        let caller = RequestCaller { wire: flags.wire, input: flag("input"), client };
         match turn.open_request(&orbital, &request, caller).map_err(RequestFailure::into_parts)? {
             Opened::Answered(answer) => self.respond_leg(&[], answer, flags).map(LegStart::Answered),
             Opened::Run(open) => Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags }))),
@@ -2020,7 +2013,7 @@ impl Host {
     /// [`Self::deliver_inbound`] for a host that serves one caller at a time (the `orb` command runner): a delivery
     /// whose handler asked for keyed I/O and did not answer in the delivering dispatch waits for the answer a later
     /// dispatch of the handler carries, as its completions arrive, up to `timeout` (`None` waits as long as work the delivery caused is open;
-    /// the host runs tick passes itself while it waits (the command runner starts no tick driver); with none left, and no `[background]` tick waiting in a state it names, the delivery is `inbound-unanswered`, `InboundWait::answer`).
+    /// the kernel keeps the program's clock while it waits; with none left, and no `[background]` tick waiting in a state it names, the delivery is `inbound-unanswered`, `InboundWait::answer`).
     pub fn deliver_inbound_awaiting<'a>(
         &self,
         name: &str,
@@ -2062,6 +2055,8 @@ impl Host {
         if !drive_ticks {
             return wait.answer(&outcomes, || false, timeout);
         }
+        // The kernel fires the due ticks; this caller only tells the wait to look again each time the kernel rings.
+        self.kernel.keep_clock();
         let stop = std::sync::atomic::AtomicBool::new(false);
         let bell = self.kernel.host_wake();
         std::thread::scope(|scope| {
@@ -2070,12 +2065,11 @@ impl Host {
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
-                self.tick_pass(self.monotonic_ms(), orbital_core::Calendar::at(self.kernel.clock_now() as i64));
                 lineage.notify();
-                bell.sleep(seen, self.kernel.next_wake_in_ms(self.monotonic_ms()).map(std::time::Duration::from_millis));
+                bell.sleep(seen, None);
             });
-            let (kernel, in_flight) = (Arc::clone(&self.kernel), Arc::clone(&self.ticks_in_flight));
-            let answer = wait.answer(&outcomes, move || in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 || !kernel.host_turn(None).pending_background_ticks().is_empty(), timeout);
+            let kernel = Arc::clone(&self.kernel);
+            let answer = wait.answer(&outcomes, move || kernel.due_ticks_open() || !kernel.host_turn(None).pending_background_ticks().is_empty(), timeout);
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             bell.ring();
             answer
@@ -2133,11 +2127,10 @@ impl Host {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        let kernel = Arc::clone(&self.kernel);
         let named = Some((trait_name, event_name));
         let (trait_name, entity_id, event_name, delivery, log) = (trait_name.to_string(), entity_id.to_string(), event_name.to_string(), delivery.cloned(), log.cloned());
         self.finish_sent_by(
-            Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
+            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
             posted,
             None,
             orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer,
@@ -2180,10 +2173,9 @@ impl Host {
 
     /// [`Self::dispatch_each`] for `posted`'s tab and route mount.
     fn dispatch_each_for(&self, posted: &Posted, traits: &[String], entity_id: &str, event_name: &str, payload: Value) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        let kernel = Arc::clone(&self.kernel);
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.to_string(), event_name.to_string());
         self.finish_sent(
-            Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.host_turn(None).start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
+            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
             posted,
         )
     }
@@ -3635,7 +3627,7 @@ mod tests {
             "with no mount the same background tick fires on both, and `screen` (a client's tick) on neither"
         );
         server.mount_client("tab-1", "Clock", vec!["Pulse".to_string()]);
-        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Clock", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Pulse", "event": "INIT" }] })).unwrap() else { panic!() };
+        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Clock", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Pulse", "event": "INIT" }] })).unwrap() else { panic!() };
         host.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap_or_else(|f| panic!("the mount leg begins: {}", f.0));
         assert_eq!(
             due(2000),
@@ -4122,7 +4114,7 @@ mod tests {
     #[test]
     fn an_unmount_request_releases_the_traits_it_names_and_dispatches_nothing() {
         let runtime = desk();
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "$UNMOUNT", "unmount": ["Notes"], "clientId": "tab-1" })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "$UNMOUNT", "unmount": ["Notes"], "clientId": "tab-1" })).unwrap();
         assert_eq!(answer["success"], true, "{answer}");
         assert_eq!(answer["transitioned"], false);
         assert!(answer.get("rejections").is_none_or(serde_json::Value::is_null), "nothing was dispatched: {answer}");
@@ -4132,7 +4124,7 @@ mod tests {
     #[test]
     fn control_an_unmount_naming_its_trait_as_the_target_is_refused_by_name() {
         let runtime = desk();
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "$UNMOUNT", "clientId": "tab-1" })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "$UNMOUNT", "clientId": "tab-1" })).unwrap();
         assert_eq!(answer["success"], false, "{answer}");
         assert!(answer["error"].as_str().unwrap_or("").contains("`unmount`"), "{answer}");
     }
@@ -4141,25 +4133,25 @@ mod tests {
     #[test]
     fn a_framed_wire_request_answers_its_head_and_the_framed_body() {
         let runtime = desk();
-        let mut answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "framed": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let mut answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "framed": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         let body = orbital_core::codec::base64_decode(answer["framed"].as_str().expect("framed bytes")).unwrap();
         let (head, blobs) = orbital_core::blobs::unframe(&body).unwrap();
         assert!(blobs.is_empty(), "ADD_NOTE emits no SExpr-typed value");
         answer.as_object_mut().unwrap().remove("framed");
         assert_eq!(serde_json::from_slice::<serde_json::Value>(head).unwrap(), answer);
         assert_eq!(answer["success"], true, "{answer}");
-        let plain = dispatch_request(&desk(), serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let plain = dispatch_request(&desk(), serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         assert!(plain.get("framed").is_none(), "control: an unframed request answers no body: {plain}");
     }
 
     #[test]
     fn a_wire_request_runs_as_its_viewer_and_answers_the_event_response() {
         let runtime = desk();
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         assert_eq!(answer["success"], true, "{answer}");
         assert!(answer.get("emittedEvents").is_some() && answer.get("states").is_some(), "the whole EventResponse: {answer}");
         assert_eq!(note_titles(&runtime), ["via request"]);
-        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" } })).unwrap();
+        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" } })).unwrap();
         assert_eq!(refused["guardFailed"], "Notes.ADD_NOTE", "control: another viewer meets the guard: {refused}");
         assert_eq!(note_titles(&runtime).len(), 1);
         let outcome = dispatch_request(&runtime, serde_json::json!({ "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
@@ -4172,7 +4164,7 @@ mod tests {
     #[test]
     fn a_wire_answer_lists_the_hops_the_host_ran_as_the_embedded_hosts_do() {
         let runtime = desk();
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         let hops = answer["transitions"].as_array().unwrap_or_else(|| panic!("no transitions: {answer}"));
         assert!(hops.iter().any(|hop| hop["trait"] == "Notes" && hop["event"] == "ADD_NOTE"), "{answer}");
     }
@@ -4181,32 +4173,32 @@ mod tests {
     #[test]
     fn a_request_declaring_frames_protocol_2_is_answered_frames_that_name_their_epoch() {
         let runtime = desk();
-        let mount = serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "framesProtocol": 2, "mount": [{ "trait": "Notes", "event": "INIT" }] });
+        let mount = serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "framesProtocol": 2, "mount": [{ "trait": "Notes", "event": "INIT" }] });
         dispatch_request(&runtime, mount).unwrap();
-        let since = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "SYNC", "clientId": "tab-1", "framesProtocol": 2, "framesSince": 0 })).unwrap();
+        let since = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "SYNC", "clientId": "tab-1", "framesProtocol": 2, "framesSince": 0 })).unwrap();
         assert!(since["frames"]["epoch"].is_object(), "{since}");
     }
 
     #[test]
     fn control_a_request_declaring_no_frames_protocol_is_answered_frames_without_an_epoch() {
         let runtime = desk();
-        let mount = serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Notes", "event": "INIT" }] });
+        let mount = serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Notes", "event": "INIT" }] });
         dispatch_request(&runtime, mount).unwrap();
-        let since = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "SYNC", "clientId": "tab-1", "framesSince": 0 })).unwrap();
+        let since = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "SYNC", "clientId": "tab-1", "framesSince": 0 })).unwrap();
         assert!(since["frames"].is_object() && since["frames"].get("epoch").is_none(), "{since}");
     }
 
     #[test]
     fn control_a_wire_answer_whose_guard_refused_lists_no_hop() {
         let runtime = desk();
-        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" } })).unwrap();
+        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" } })).unwrap();
         assert!(refused.get("transitions").is_none(), "{refused}");
     }
 
     #[test]
     fn a_wire_answer_stamps_each_emit_with_the_orbital_that_emitted_it() {
         let runtime = desk_with_a_client_listener();
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         let noted = answer["emittedEvents"].as_array().unwrap().iter().find(|e| e["event"] == "NOTED").cloned().expect("NOTED is answered");
         assert_eq!(noted["source"]["trait"], "Notes", "{noted}");
         assert_eq!(noted["source"]["orbital"], "Desk", "a client hears a name-only `Notes.NOTED` listen only from its own orbital (EXEC-QUEUE-6): {noted}");
@@ -4215,39 +4207,39 @@ mod tests {
     #[test]
     fn an_input_request_admits_only_a_declared_external_input() {
         let runtime = desk();
-        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "input": true, "orbital": "Desk", "targetTrait": "Agent", "event": "GO" })).unwrap();
+        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "input": true, "orbital": "Desk", "targetTrait": "Agent", "event": "GO" })).unwrap();
         assert_eq!(refused["rejections"][0]["code"], "not-an-external-input", "{refused}");
-        let admitted = dispatch_request(&runtime, serde_json::json!({ "wire": true, "input": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let admitted = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "input": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         assert_eq!(admitted["success"], true, "control: {admitted}");
     }
 
     #[test]
     fn a_request_fails_with_the_routes_code_for_an_unknown_orbital_or_locale() {
         let runtime = desk();
-        let (message, errors) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Nowhere", "targetTrait": "Notes", "event": "ADD_NOTE" })).unwrap_err();
+        let (message, errors) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Nowhere", "targetTrait": "Notes", "event": "ADD_NOTE" })).unwrap_err();
         assert_eq!((message.as_str(), errors.clone()), ("Orbital not found: Nowhere", serde_json::json!([{ "code": "ORBITAL_NOT_FOUND", "message": "Orbital not found: Nowhere", "status": 404 }])));
         let mut declaring = dispatching_program();
         declaring.name = "DeskLocales".to_string();
         declaring.orbitals.clear();
         declaring.locales = Some(vec!["en".to_string()]);
         runtime.register_schema(declaring).unwrap();
-        let (_, errors) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "xx" })).unwrap_err();
-        assert!(dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "en" })).is_ok(), "control: a declared locale");
+        let (_, errors) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "xx" })).unwrap_err();
+        assert!(dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "en" })).is_ok(), "control: a declared locale");
         assert_eq!(errors[0]["code"], "LOCALE_NOT_DECLARED", "{errors}");
-        assert!(dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "" })).is_ok(), "control: an empty locale is absent");
+        assert!(dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "" })).is_ok(), "control: an empty locale is absent");
     }
 
     #[test]
     fn a_native_host_refuses_carried_circuit_state_outside_a_delegated_leg() {
         let runtime = desk();
         let carried = serde_json::json!([{ "trait": "Notes", "from": "idle" }]);
-        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "ADD_NOTE", "traits": carried })).unwrap();
+        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "ADD_NOTE", "traits": carried })).unwrap();
         assert_eq!(refused["success"], false, "{refused}");
         assert_eq!(refused["rejections"][0]["code"], "client-circuit-state-refused", "{refused}");
         assert!(note_titles(&runtime).is_empty(), "nothing was run");
-        let leg = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "traits": carried })).unwrap();
+        let leg = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "traits": carried })).unwrap();
         assert_eq!(leg["success"], true, "control: a targeted leg is the delegated leg: {leg}");
-        let plain = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "ADD_NOTE" })).unwrap();
+        let plain = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "ADD_NOTE" })).unwrap();
         assert_ne!(plain["rejections"][0]["code"], "client-circuit-state-refused", "control: a request carrying nothing is admitted: {plain}");
     }
 
@@ -4294,7 +4286,7 @@ mod tests {
 
     /// G-CROSS-959, twin of `exec_dist::server_client_reach`: a request its door marks `client` naming an event no client
     /// can produce (EXEC-DIST-8) is refused before admission, on a native leg and on a `.lolo` leg's begin alike; the
-    /// program's own dispatch, `wire` or not (std-mock-seed and std-agent-identity ask with `wire`), still runs.
+    /// program's own dispatch, with no `wire` or with a door stating `client: false` (std-mock-seed), still runs.
     #[test]
     fn a_native_host_refuses_an_event_no_client_can_send() {
         let runtime = reach();
@@ -4309,8 +4301,23 @@ mod tests {
         assert_eq!(ui["success"], true, "control: an event a rendered control names: {ui}");
         let program = dispatch_request(&runtime, serde_json::json!({ "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN" })).unwrap();
         assert_eq!(program["success"], true, "control: an in-program dispatch is the program's own step: {program}");
-        let wired = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "seed-1" })).unwrap();
-        assert_eq!(wired["success"], true, "control: a program's own `wire` dispatch is no client's: {wired}");
+        let wired = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "seed-1" })).unwrap();
+        assert_eq!(wired["success"], true, "control: a `wire` dispatch whose door states `client: false` is the program's own: {wired}");
+    }
+
+    /// G-CROSS-959 deny by default, twin of `request_tests::a_wire_request_with_no_client_option_is_on_the_client_channel`:
+    /// a `wire` dispatch whose door states no `client` option is a client's, so an internal step is refused; a
+    /// `client` option that is not a boolean refuses the request.
+    #[test]
+    fn a_native_host_refuses_a_wire_request_whose_door_states_no_client_option() {
+        let runtime = reach();
+        mount_session(&runtime, "c1");
+        let unstated = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Bucket", "targetTrait": "Signer", "event": "SIGN", "clientId": "c1" })).unwrap();
+        assert_eq!(unstated["rejections"][0]["code"], "not-client-sendable", "{unstated}");
+        let ui = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Bucket", "targetTrait": "Uploader", "event": "UPLOAD", "clientId": "c1" })).unwrap();
+        assert_eq!(ui["success"], true, "control: an event a rendered control names: {ui}");
+        let shaped = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": "yes", "orbital": "Bucket", "targetTrait": "Uploader", "event": "UPLOAD", "clientId": "c1" }));
+        assert!(shaped.is_err_and(|(message, _)| message.contains("client option is a boolean")), "a non-boolean client option is refused");
     }
 
     fn gate() -> Arc<Host> {
@@ -4335,7 +4342,7 @@ mod tests {
     fn a_native_delegated_leg_replays_from_the_carried_state_and_row() {
         let runtime = gate();
         mount_session(&runtime, "c1");
-        let leg = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Gates", "targetTrait": "Gate", "event": "NEXT", "clientId": "c1",
+        let leg = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Gates", "targetTrait": "Gate", "event": "NEXT", "clientId": "c1",
             "traits": [{ "trait": "Gate", "from": "open", "event": "NEXT" }], "entityByTrait": { "Gate": { "queued": 2 } } })).unwrap();
         assert_eq!(leg["transitioned"], true, "{leg}");
     }
@@ -4382,7 +4389,7 @@ mod tests {
         .unwrap();
         runtime.register_schema(schema).unwrap();
         mount_session(&runtime, "c1");
-        let answered = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Ui", "targetTrait": "Panel", "event": "GO", "clientId": "c1" })).unwrap();
+        let answered = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Ui", "targetTrait": "Panel", "event": "GO", "clientId": "c1" })).unwrap();
         let mut state = String::new();
         for _ in 0..50 {
             state = {
@@ -4420,7 +4427,7 @@ mod tests {
         .unwrap();
         runtime.register_schema(schema).unwrap();
         mount_session(&runtime, "c1");
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Ui", "targetTrait": "P", "event": "ACT", "clientId": "c1" })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Ui", "targetTrait": "P", "event": "ACT", "clientId": "c1" })).unwrap();
         assert_eq!(answer["transitioned"], true, "{answer}");
     }
 
@@ -4429,7 +4436,7 @@ mod tests {
     fn a_native_leg_replays_its_target_from_the_entry_of_the_replayed_event() {
         let runtime = gate();
         mount_session(&runtime, "c1");
-        let leg = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Gates", "targetTrait": "Gate", "event": "NEXT", "clientId": "c1",
+        let leg = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Gates", "targetTrait": "Gate", "event": "NEXT", "clientId": "c1",
             "traits": [{ "trait": "Gate", "from": "open", "event": "NEXT" }, { "trait": "Gate", "from": "busy", "event": "LATER" }],
             "entityByTrait": { "Gate": { "queued": 2 } } })).unwrap();
         assert_eq!(leg["transitioned"], true, "{leg}");
@@ -4439,7 +4446,7 @@ mod tests {
     fn control_a_leg_carrying_no_state_runs_from_the_held_state() {
         let runtime = gate();
         mount_session(&runtime, "c1");
-        let plain = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Gates", "targetTrait": "Gate", "event": "NEXT", "clientId": "c1" })).unwrap();
+        let plain = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Gates", "targetTrait": "Gate", "event": "NEXT", "clientId": "c1" })).unwrap();
         assert_ne!(plain["transitioned"], true, "{plain}");
     }
 
@@ -4470,10 +4477,10 @@ mod tests {
         let mut program = serde_json::to_value(dispatching_program()).unwrap();
         program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited" }] }]);
         runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
-        let (message, _) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Nowhere", "targetTrait": "Hear", "event": "HEARD" })).unwrap_err();
+        let (message, _) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Nowhere", "targetTrait": "Hear", "event": "HEARD" })).unwrap_err();
         assert_eq!(message, "Orbital not found: Nowhere");
         assert_eq!(source.0.load(Ordering::SeqCst), 0, "control: an unknown name reads no lazy file");
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Late", "targetTrait": "Hear", "event": "HEARD" })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Late", "targetTrait": "Hear", "event": "HEARD" })).unwrap();
         assert_eq!(answer["success"], true, "{answer}");
         assert_eq!(answer["states"]["Hear"], "heard", "{answer}");
         assert_eq!(source.0.load(Ordering::SeqCst), 1);
@@ -4482,11 +4489,11 @@ mod tests {
     #[test]
     fn a_request_without_a_trait_discovers_its_handlers_and_never_takes_carried_traits() {
         let runtime = desk();
-        let discovered = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let discovered = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         assert_eq!(discovered["success"], true, "{discovered}");
         assert_eq!(note_titles(&runtime), ["via request"], "discovery found Notes");
         for traits in [serde_json::json!([]), serde_json::json!([{ "trait": "Notes", "from": "idle" }])] {
-            let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "ADD_NOTE", "traits": traits, "viewer": { "id": "u1" } })).unwrap();
+            let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "ADD_NOTE", "traits": traits, "viewer": { "id": "u1" } })).unwrap();
             assert_eq!(refused["rejections"][0]["code"], "client-circuit-state-refused", "{refused}");
         }
         assert_eq!(note_titles(&runtime).len(), 1, "nothing carried was run");
@@ -4518,7 +4525,7 @@ mod tests {
     #[test]
     fn a_mount_request_naming_its_route_announces_mount_before_its_seeds() {
         let runtime = desk_with_a_mount_listener();
-        dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-m", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk" })).unwrap();
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-m", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk" })).unwrap();
         let turn = runtime.kernel.host_turn(Some("tab-m"));
         let got = serde_json::to_value(&turn.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
         assert_eq!(got, "/desk", "the $MOUNT listener heard the route (EXEC-SEED-7, twin of the embedded server host)");
@@ -4527,13 +4534,13 @@ mod tests {
     #[test]
     fn a_mount_request_carries_its_crumb_to_the_mount_listener() {
         let runtime = desk_hearing_mount("crumb");
-        dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-c", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk", "crumb": "Desk home" })).unwrap();
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-c", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk", "crumb": "Desk home" })).unwrap();
         let turn = runtime.kernel.host_turn(Some("tab-c"));
         let got = serde_json::to_value(&turn.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
         assert_eq!(got, "Desk home", "the $MOUNT listener heard the request's crumb (G-ORB-646)");
 
         let plain = desk_hearing_mount("crumb");
-        dispatch_request(&plain, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-d", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk" })).unwrap();
+        dispatch_request(&plain, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-d", "mount": [{ "trait": "Agent", "event": "INIT" }], "route": "/desk" })).unwrap();
         let turn_a = plain.kernel.host_turn(Some("tab-d"));
         let got = serde_json::to_value(&turn_a.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
         assert_ne!(got, "Desk home", "control: a request with no crumb delivers none");
@@ -4565,7 +4572,7 @@ mod tests {
                         serde_json::json!([{ "key": "SEED_PAGE", "name": "Seed page" }, { "key": "SEEDED", "name": "Seeded" }]),
                         serde_json::json!([
                             { "from": "idle", "to": "idle", "event": "SEED_PAGE", "effects": [["program/dispatch", "Shelf.Writer.WRITE", {},
-                                { "orbital": "Shelf", "targetTrait": "Writer", "event": "WRITE", "wire": true },
+                                { "orbital": "Shelf", "targetTrait": "Writer", "event": "WRITE", "wire": true, "client": false },
                                 { "key": "seed-write", "emit": { "success": "SEEDED", "failure": "SEEDED" } }]] },
                             { "from": "idle", "to": "idle", "event": "SEEDED", "effects": [] }]))
                 }, {
@@ -4594,13 +4601,13 @@ mod tests {
         let traits = program["orbitals"][0]["traits"].as_array_mut().unwrap();
         let transitions = serde_json::json!([
                 { "from": "idle", "to": "idle", "event": "SEED_PAGE", "effects": [["program/dispatch", "Shelf..$MOUNT", {},
-                    { "orbital": "Shelf", "event": "$MOUNT", "mount": [], "clientId": "seed-x", "wire": true },
+                    { "orbital": "Shelf", "event": "$MOUNT", "mount": [], "clientId": "seed-x", "wire": true, "client": false },
                     { "key": "seed-mount", "emit": { "success": "SEED_MOUNTED", "failure": "SEEDED" } }]] },
                 { "from": "idle", "to": "idle", "event": "SEED_MOUNTED", "effects": [["program/dispatch", "Shelf.Signer.ACT", {},
-                    { "orbital": "Shelf", "targetTrait": "Signer", "event": "ACT", "clientId": "seed-x", "input": input, "wire": true },
+                    { "orbital": "Shelf", "targetTrait": "Signer", "event": "ACT", "clientId": "seed-x", "input": input, "wire": true, "client": false },
                     { "key": "seed-signin", "emit": { "success": "SIGNED", "failure": "SEEDED" } }]] },
                 { "from": "idle", "to": "idle", "event": "SIGNED", "effects": [["program/dispatch", "Shelf.Writer.WRITE", {},
-                    { "orbital": "Shelf", "targetTrait": "Writer", "event": "WRITE", "clientId": "seed-x", "wire": true },
+                    { "orbital": "Shelf", "targetTrait": "Writer", "event": "WRITE", "clientId": "seed-x", "wire": true, "client": false },
                     { "key": "seed-write", "emit": { "success": "SEEDED", "failure": "SEEDED" } }]] },
                 { "from": "idle", "to": "idle", "event": "SEEDED", "effects": [] }]);
         traits[0]["stateMachine"] = serde_json::json!({
@@ -4712,7 +4719,7 @@ mod tests {
             let args: Vec<Value> = [
                 serde_json::json!("Opener.Opener.OPEN"),
                 serde_json::json!({ "program": program }),
-                serde_json::json!({ "wire": true, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
+                serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
             ]
             .iter()
             .map(|a| serde_json::from_value(a.clone()).unwrap())
@@ -4992,7 +4999,7 @@ mod tests {
         mount_session(&host, "seed-x");
         let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({
-            "orbital": "Shelf", "event": "INIT", "route": "/shelf", "clientId": "tab-1", "wire": true,
+            "orbital": "Shelf", "event": "INIT", "route": "/shelf", "clientId": "tab-1", "wire": true, "client": false,
             "mount": [{ "trait": "Shelf", "event": "INIT" }] })).unwrap() else { panic!() };
         let payload = Value::Null;
         let answer = if !lolo {
@@ -5249,7 +5256,7 @@ mod tests {
         host.register_schema(serde_json::from_value(keeper_program()).unwrap()).unwrap();
         let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
         mount_session(&host, "tab-k");
-        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k" })).unwrap() else { panic!() };
+        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k" })).unwrap() else { panic!() };
         let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
         let answer = if lolo {
             guest.step("Keeper", None, "INIT", Value::Null, None, None, None).unwrap();
@@ -5301,7 +5308,7 @@ mod tests {
         let (boot, boot_events, boot_transitions) = committed_chain(
             "boot",
             &[("@payload.value.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} }))],
-            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "$MOUNT", "mount": [], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "MOUNT_BEGUN", "failure": "FAILED" } }]),
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "client": false, "orbital": "Keep", "event": "$MOUNT", "mount": [], "clientId": "tab-k", "lolo": "begin", "emit": { "success": "MOUNT_BEGUN", "failure": "FAILED" } }]),
         );
         let (read, read_events, read_transitions) = committed_chain(
             "read",
@@ -5314,7 +5321,7 @@ mod tests {
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "MOUNT_BEGUN", "effects": [
                             ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "MOUNTED", "failure": "FAILED" } }]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "MOUNTED", "effects": [
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]] }),
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "client": false, "orbital": "Keep", "targetTrait": "Keeper", "event": "READ", "clientId": "tab-k", "lolo": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], read] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] })];
@@ -5343,7 +5350,7 @@ mod tests {
         let args: Vec<Value> = [
             serde_json::json!("Opener.Opener.OPEN"),
             serde_json::json!({ "program": keeper_program() }),
-            serde_json::json!({ "wire": true, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
+            serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
         ]
         .iter()
         .map(|a| serde_json::from_value(a.clone()).unwrap())
@@ -5419,7 +5426,7 @@ mod tests {
         let (boot, boot_events, boot_transitions) = committed_chain(
             "boot",
             &[("@payload.value.guest", serde_json::json!({ "trait": "Keeper", "from": "idle", "event": "INIT", "payload": {} }))],
-            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "lolo": "begin", "key": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]),
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "lolo": "begin", "key": "begin", "emit": { "success": "BEGUN", "failure": "FAILED" } }]),
         );
         let (leg, leg_events, leg_transitions) = committed_chain(
             "leg",
@@ -5434,13 +5441,13 @@ mod tests {
         } else {
             serde_json::json!([
                 ["set", "@entity.guest", "@payload.value.guest"],
-                ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "key": "native", "emit": { "success": "FINISHED", "failure": "FAILED" } }]])
+                ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "key": "native", "emit": { "success": "FINISHED", "failure": "FAILED" } }]])
         };
         let mut transitions = vec![
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": effects }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "BOOTED", "effects": [
-                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Keeper", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] }),
+                            ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Keeper", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], ["set", "@entity.legRow", "@payload.value.run.entityId"], leg] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] })];
@@ -5469,7 +5476,7 @@ mod tests {
         let args: Vec<Value> = [
             serde_json::json!("Opener.Opener.OPEN"),
             serde_json::json!({ "program": program }),
-            serde_json::json!({ "wire": true, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
+            serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
         ]
         .iter()
         .map(|a| serde_json::from_value(a.clone()).unwrap())
@@ -5538,7 +5545,7 @@ mod tests {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(page_heard_keeper_program()).unwrap()).unwrap();
         let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
-        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" })).unwrap() else { panic!() };
+        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" })).unwrap() else { panic!() };
         let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
         let answer = if lolo {
             guest.step("Keeper", None, "INIT", Value::Null, None, None, None).unwrap();
@@ -5602,7 +5609,7 @@ mod tests {
     /// The delivered keeper's mount leg steps after its boot: native, or the boot and the leg through the operators.
     fn delivered_keeper_steps(lolo: bool) -> Vec<(String, String)> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let leg = serde_json::json!({ "guest": "@payload.value.guest", "wire": true, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" });
+        let leg = serde_json::json!({ "guest": "@payload.value.guest", "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k" });
         let mut begin = leg.clone();
         begin["guest"] = serde_json::json!("@entity.guest");
         begin["lolo"] = serde_json::json!("begin");
@@ -5665,7 +5672,7 @@ mod tests {
         let args: Vec<Value> = [
             serde_json::json!("Opener.Opener.OPEN"),
             serde_json::json!({ "program": delivered_keeper_program() }),
-            serde_json::json!({ "wire": true, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
+            serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
         ]
         .iter()
         .map(|a| serde_json::from_value(a.clone()).unwrap())
@@ -5702,11 +5709,11 @@ mod tests {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
         let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
-        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Split", "targetTrait": "Back", "event": "STORE" })).unwrap() else { panic!() };
+        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE" })).unwrap() else { panic!() };
         let refused = guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).expect_err("a leg with no client is refused");
         assert!(refused.message.contains("clientId"), "{}", refused.message);
         mount_session(&host, "t");
-        let Value::Object(control) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t" })).unwrap() else { panic!() };
+        let Value::Object(control) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t" })).unwrap() else { panic!() };
         assert!(guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &control).is_ok(), "control: with its client the leg begins");
     }
 
@@ -5717,7 +5724,7 @@ mod tests {
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
         let guest = GuestOf(Arc::clone(&host), Mutex::new(host.subscribe_live()));
         mount_session(&host, "t");
-        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t" })).unwrap() else { panic!() };
+        let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t" })).unwrap() else { panic!() };
         let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap());
         let id = begun["leg"].as_str().unwrap();
         assert!(guest.finish_leg(id).is_ok(), "control: the first finish answers");
@@ -5727,8 +5734,8 @@ mod tests {
     /// The two legs a browser kernel posts for the split program: the page mount, then a STORE to the server trait.
     fn split_legs() -> Vec<serde_json::Value> {
         vec![
-            serde_json::json!({ "wire": true, "orbital": "Split", "event": "INIT", "clientId": "tab-split", "route": "/", "mount": [{ "trait": "Face", "event": "INIT" }, { "trait": "Back", "event": "INIT" }] }),
-            serde_json::json!({ "wire": true, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "tab-split" }),
+            serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "event": "INIT", "clientId": "tab-split", "route": "/", "mount": [{ "trait": "Face", "event": "INIT" }, { "trait": "Back", "event": "INIT" }] }),
+            serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "tab-split" }),
         ]
     }
 
@@ -5805,7 +5812,7 @@ mod tests {
             let args: Vec<Value> = [
                 serde_json::json!("Opener.Opener.OPEN"),
                 serde_json::json!({ "program": if program.is_null() { serde_json::json!({}) } else { program } }),
-                serde_json::json!({ "wire": true, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
+                serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
             ]
             .iter()
             .map(|a| serde_json::from_value(a.clone()).unwrap())
@@ -7530,7 +7537,7 @@ mod tests {
     #[test]
     fn control_a_mount_request_naming_no_route_announces_nothing() {
         let runtime = desk_with_a_mount_listener();
-        dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "clientId": "tab-n", "mount": [{ "trait": "Agent", "event": "INIT" }] })).unwrap();
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-n", "mount": [{ "trait": "Agent", "event": "INIT" }] })).unwrap();
         let turn = runtime.kernel.host_turn(Some("tab-n"));
         let got = serde_json::to_value(&turn.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
         assert!(got.is_null() || got == "", "{got}");
@@ -7539,13 +7546,13 @@ mod tests {
     #[test]
     fn a_request_addresses_its_entity_and_runs_a_mount_batch() {
         let runtime = desk();
-        dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "entityId": "n9", "viewer": { "id": "u1" }, "clientId": "tab-a" })).unwrap();
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "entityId": "n9", "viewer": { "id": "u1" }, "clientId": "tab-a" })).unwrap();
         {
             let turn = runtime.kernel.host_turn(Some("tab-a"));
             assert_eq!(turn.snapshot_trait("Notes", Some("n9")).state, "idle");
             assert_eq!(turn.snapshot_trait("Notes", Some("n8")).state, "", "control: another entity was never addressed");
         }
-        let mounted = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "event": "INIT", "mount": [{ "trait": "Agent", "event": "INIT" }] })).unwrap();
+        let mounted = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "mount": [{ "trait": "Agent", "event": "INIT" }] })).unwrap();
         assert!(mounted.get("success").is_some(), "a mount batch answers one EventResponse: {mounted}");
     }
 
@@ -7555,7 +7562,7 @@ mod tests {
         let seen = |runtime: &Host| runtime.kernel.thread_session().map(|s| s.to_string());
         {
             let _asker = runtime.kernel.enter_session("s-u1");
-            dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" }, "clientId": "tab-b" })).unwrap();
+            dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" }, "clientId": "tab-b" })).unwrap();
             assert_eq!(seen(&runtime).as_deref(), Some("s-u1"), "the asker's session is restored");
         }
         assert_eq!(seen(&runtime), None, "control: with no asker the slot is empty again");
@@ -7587,7 +7594,7 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(schema).unwrap();
-        let base = serde_json::json!({ "wire": true, "orbital": "Board", "targetTrait": "Tiles", "event": "PING" });
+        let base = serde_json::json!({ "wire": true, "client": false, "orbital": "Board", "targetTrait": "Tiles", "event": "PING" });
         let mut streamed = base.clone();
         streamed["stream"] = serde_json::json!(true);
         let answer = dispatch_request(&runtime, streamed).unwrap();
@@ -7825,7 +7832,7 @@ mod tests {
         runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
         mount_session(&runtime, "tab-1");
         let mut stream = runtime.kernel.open_live_stream("tab-1", None).expect("tab-1 opens its live stream");
-        dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Reader", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Files", "event": "INIT" }] })).unwrap();
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Reader", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Files", "event": "INIT" }] })).unwrap();
         let frames = window_frames(&runtime, &mut stream);
         let text = serde_json::to_string(&frames).unwrap();
         assert!(text.contains("READ_DONE"), "the seed's completion is in tab-1's window: {text}");
@@ -8112,7 +8119,7 @@ mod tests {
 
     #[test]
     fn control_a_boot_steps_deferred_event_request_into_an_unbound_session_writes_as_no_one() {
-        let program = deferred_guarded_writer_with(Some(serde_json::json!({ "orbital": "Store", "targetTrait": "Writer", "event": "WRITE", "clientId": "seed-anonymous", "wire": true })));
+        let program = deferred_guarded_writer_with(Some(serde_json::json!({ "orbital": "Store", "targetTrait": "Writer", "event": "WRITE", "clientId": "seed-anonymous", "wire": true, "client": false })));
         assert!(kinds_written_with(program, Some("s-alice"), Some("alice")).is_empty());
     }
 
@@ -8389,7 +8396,7 @@ mod tests {
                     "events": [{ "key": "GO", "name": "GO" }, { "key": "DONE", "name": "DONE" }, { "key": "FAILED", "name": "FAILED" }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", "Tickets.Desk.LOOK", { "id": "t1" },
-                            { "orbital": "Tickets", "targetTrait": "Desk", "event": "LOOK", "clientId": "tab-1", "wire": true },
+                            { "orbital": "Tickets", "targetTrait": "Desk", "event": "LOOK", "clientId": "tab-1", "wire": true, "client": false },
                             { "key": "look-1", "emit": { "success": "DONE", "failure": "FAILED" } }]] },
                         { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.got", ["json/stringify", "@payload.value"]]] },
                         { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }] } }]
@@ -8472,7 +8479,7 @@ mod tests {
     fn handoff_answer(wire: bool) -> Vec<String> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(handoff_program()).unwrap();
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": wire, "orbital": "Handoff", "targetTrait": "Source", "event": "GO" })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": wire, "client": false, "orbital": "Handoff", "targetTrait": "Source", "event": "GO" })).unwrap();
         answer["emittedEvents"].as_array().unwrap().iter().map(|e| e["event"].as_str().unwrap().to_string()).collect()
     }
 
