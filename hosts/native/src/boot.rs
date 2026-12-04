@@ -347,7 +347,7 @@ mod composed_tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Desk",
-                "entity": { "name": "Memo", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "entity": { "name": "Memo", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
                 "traits": [{ "name": "Memos", "linkedEntity": "Memo",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
