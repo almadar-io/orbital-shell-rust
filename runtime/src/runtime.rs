@@ -1277,8 +1277,7 @@ impl Host {
             RuntimeEnvironment::Server,
             entity_source.clone(),
             kernel_config,
-        )
-        .shared();
+        );
         kernel.set_stateful(true);
         kernel.set_guest_hosting(Arc::new(HostGuests {
             substrate: config.substrate.clone(),
