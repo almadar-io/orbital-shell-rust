@@ -1729,6 +1729,10 @@ impl Host {
         let mut out = ValueMap::new();
         out.insert("status".to_string().into(), Value::Int(answer.status.into()));
         out.insert("body".to_string().into(), Value::string(answer.body));
+        if let Some(headers) = answer.headers {
+            let headers: ValueMap = headers.into_iter().map(|(k, v)| (k.into(), Value::string(v))).collect();
+            out.insert("headers".to_string().into(), Value::object(headers));
+        }
         Ok(Value::object(out))
     }
 
@@ -3736,7 +3740,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Hooked",
-                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "number" }, { "name": "body", "type": "string" }, { "name": "got", "type": "string" }] },
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "number" }, { "name": "body", "type": "string" }, { "name": "got", "type": "string" }, { "name": "location", "type": "string" }] },
                 "traits": [{
                     "name": "Caller", "linkedEntity": "Run",
                     "stateMachine": {
@@ -3744,7 +3748,7 @@ mod tests {
                         "events": [{ "key": "GO", "name": "Go" }, { "key": "DONE", "name": "Done" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", { "inbound": "@payload.hook", "body": "{}", "headers": {} }, { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.result.status"], ["set", "@entity.body", "@payload.result.body"]] },
+                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.result.status"], ["set", "@entity.body", "@payload.result.body"], ["set", "@entity.location", ["object/get", ["default", "@payload.result.headers", {}], "location", ""]]] },
                             { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }]
                     }
                 }, {
@@ -3753,7 +3757,7 @@ mod tests {
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "PING", "inbound": { "name": "hook", "answers": "PING_ANSWERED" } }],
-                        "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["emit", "PING_ANSWERED", { "status": 201, "body": "pong" }]] }]
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["emit", "PING_ANSWERED", { "status": 201, "body": "pong", "headers": { "location": "/runs/1" } }]] }]
                     }
                 }]
             }]
@@ -3904,6 +3908,25 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
         let snapshot = runtime.kernel.snapshot_trait("Caller", Some("default"));
         (snapshot.state.clone(), answered(&snapshot))
+    }
+
+    #[test]
+    fn an_inbound_program_dispatch_answers_the_handlers_headers() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(hooked_program()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            let payload: Value = serde_json::from_value(serde_json::json!({ "hook": "hook" })).unwrap();
+            let _ = tx.send(inner.dispatch_continuing("Caller", "default", "GO", payload, None, None).map(|_| ()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
+        let snapshot = runtime.kernel.snapshot_trait("Caller", Some("default"));
+        let row = serde_json::to_value(&snapshot.entity).unwrap();
+        assert_eq!(snapshot.state, "done", "{row}");
+        assert_eq!(row["location"], "/runs/1", "the handler's headers reach the caller: {row}");
+        let (_, refused) = go_hook("nope");
+        assert_eq!(refused["status"], 404, "control: a refusal still answers without headers: {refused}");
     }
 
     #[test]
