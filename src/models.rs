@@ -550,7 +550,7 @@ pub fn files(module: &OirModule) -> Vec<GeneratedFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orbital_core::ir::{render_default, OirConfigFieldType, OirEvent, OirTrait, OirTypeMap, OirValue};
+    use orbital_core::ir::{OirConfigFieldType, OirEvent, OirTrait, OirTypeMap, OirValue};
 
     pub(crate) fn module(with_trait: bool) -> OirModule {
         let mut m = OirModule::new("app", "1.0.0");

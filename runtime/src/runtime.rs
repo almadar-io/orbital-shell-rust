@@ -892,9 +892,8 @@ enum OpenLegScope {
     Plain,
 }
 
-/// The session and locale a begun leg runs in, held while it runs.
+/// The locale a begun leg runs in, held while it runs.
 pub struct LegScope {
-    _session: Option<orbital_core::runtime::kernel::SessionEntry>,
     _locale: Option<orbital_core::runtime::kernel::LocaleGuard>,
 }
 
@@ -1707,14 +1706,13 @@ impl Host {
         }
     }
 
-    /// The session and locale a begun leg's dispatch and answer run in.
+    /// The locale a begun leg's dispatch and answer run in; its session rides the leg's own `Posted`.
     pub fn enter_leg(&self, begun: &LegBegun) -> Result<LegScope, LegFailure> {
-        let session = begun.session().map(|session| self.kernel.enter_session(session));
         let locale = match begun.plan {
             RequestPlan::Input { .. } => None,
             _ => Some(self.enter_locale(begun.request.locale.as_deref()).map_err(|e| leg_failure(e.to_string(), e.refusal()))?),
         };
-        Ok(LegScope { _session: session, _locale: locale })
+        Ok(LegScope { _locale: locale })
     }
 
     /// Who a step of the open leg `leg` runs for (EXEC-SEED-7): the held completion `held`'s tab, else the leg's own
@@ -5502,17 +5500,6 @@ mod tests {
     #[test]
     fn a_lolo_kernels_leg_reads_what_its_committed_boot_wrote() {
         assert_eq!(keeper_through_the_operators(), keeper_leg_emits(false), "the .lolo path through the operators answers as native");
-    }
-
-    /// A leg answer's `(trait, event)` steps, then each event it emitted as `("emit", event)`.
-    fn leg_steps_and_emits(answer: &serde_json::Value) -> Vec<(String, String)> {
-        let steps = answer["transitions"].as_array().cloned().unwrap_or_default();
-        let emits = answer["emittedEvents"].as_array().cloned().unwrap_or_default();
-        steps
-            .iter()
-            .map(|t| (t["trait"].as_str().unwrap_or_default().to_string(), format!("{}>{}", t["event"].as_str().unwrap_or_default(), t["to"].as_str().unwrap_or_default())))
-            .chain(emits.iter().map(|e| ("emit".to_string(), e["event"].as_str().unwrap_or_default().to_string())))
-            .collect()
     }
 
     /// The keeper with its words written by BOOT, and READ heard on every route mount (`$MOUNT`).
