@@ -281,7 +281,7 @@ impl SelfSubstrate {
         let mut pushed = response.clone();
         runtime.kernel.stamp_emitted_sources(&mut pushed);
         turn.seal_outcomes(&mut pushed, &outcomes, None, false);
-        pushed.stamp_hops(&outcomes);
+        runtime.kernel.stamp_hops(&mut pushed, &outcomes);
         let ran = orbital_core::HostRan { orbital: None, trait_name, event, payload, entity_id: orbital_core::RUNTIME_SINGLETON };
         if let Some(item) = runtime.kernel.host_dispatch_item(&ran, pushed, asker.as_deref()) {
             live_send(&runtime.kernel, &runtime.live_tx, item);
@@ -1380,7 +1380,7 @@ impl Host {
                             kernel.stamp_emitted_sources(&mut response);
                             let turn = kernel.host_turn(client_id);
                             turn.seal_outcomes(&mut response, &outcomes, None, false);
-                            response.stamp_hops(&outcomes);
+                            kernel.stamp_hops(&mut response, &outcomes);
                             let ran = orbital_core::HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: &site.entity_id };
                             for item in kernel.live_items_of_completion(&ran, response, client_id) {
                                 live_send(kernel, &tx, item);
