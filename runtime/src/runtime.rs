@@ -1547,31 +1547,33 @@ impl Host {
         self.tick_pass_moving(&Posted::default(), now_ms, calendar)
     }
 
-    /// [`Self::tick_pass`] for `posted`, with what each tick that ran moved.
+    /// [`Self::tick_pass`] for `posted`, with what each tick that ran moved: each due tick is the one due-tick message
+    /// the timer sends (P-058 P1), waited on for its program session's outcomes, which are broadcast.
     fn tick_pass_moving(&self, posted: &Posted, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
         let mut ran = Vec::new();
         for (trait_name, tick) in self.due_ticks(now_ms, calendar) {
             if !self.kernel.tick_runs(&trait_name, &tick) {
                 continue;
             }
-            if let Some(outcomes) = self.run_due_tick(posted, &trait_name, &tick) {
-                ran.push(((trait_name, tick), outcomes));
+            match self.kernel.fire_due_tick(&trait_name, &tick, posted.mount.clone()).1 {
+                Some(Ok(outcomes)) => {
+                    let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(&tick));
+                    self.broadcast_persisted(&response, None);
+                    ran.push(((trait_name, tick), outcomes));
+                }
+                Some(Err(error)) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
+                None => {}
             }
         }
         ran
     }
 
     /// The tick timer's pass (P-058 L4): each due tick is sent to the program's mailbox as a message of its own, in the
-    /// order found, and reported as an owner's message is once its dispatch ends (`RuntimeKernel::send_due_tick`). With
-    /// no owners served each runs here as [`Self::tick_pass`] runs it.
+    /// order found, and reported as an owner's message is once its dispatch ends (`RuntimeKernel::send_due_tick`).
     pub fn send_due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) {
-        use orbital_core::runtime::kernel::owners::DueTickSent;
         for (trait_name, tick) in self.due_ticks(now_ms, calendar) {
-            if !self.kernel.tick_runs(&trait_name, &tick) {
-                continue;
-            }
-            if self.kernel.send_due_tick(&trait_name, &tick) == DueTickSent::Unserved {
-                self.run_due_tick(&Posted::default(), &trait_name, &tick);
+            if self.kernel.tick_runs(&trait_name, &tick) {
+                self.kernel.send_due_tick(&trait_name, &tick);
             }
         }
     }
@@ -1589,26 +1591,6 @@ impl Host {
             return Vec::new();
         }
         due
-    }
-
-    /// One due tick run here to its end: what it moved is broadcast.
-    fn run_due_tick(&self, posted: &Posted, trait_name: &str, tick: &str) -> Option<DispatchOutcomes> {
-        // A host's thread's tick is the program's mailbox's message (P-058 L8), as the timer's is; inside a run it fires here.
-        let (owned_trait, owned_tick) = (trait_name.to_string(), tick.to_string());
-        let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch_tick(&owned_trait, None, &owned_tick));
-        let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), None, start).ticking(trait_name, tick);
-        let finished = posted.turn(&self.kernel).post_dispatch(dispatch, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Program).wait().map_err(dispatch_host_error);
-        match finished {
-            Ok(outcomes) => {
-                let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(tick));
-                self.broadcast_persisted(&response, None);
-                Some(outcomes)
-            }
-            Err(error) => {
-                tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed");
-                None
-            }
-        }
     }
 
     /// `program/tick`: one [`Self::tick_pass`] now, answered `{ ran: [{ trait, tick }] }`.
