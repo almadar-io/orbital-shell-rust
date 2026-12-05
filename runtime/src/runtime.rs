@@ -1463,12 +1463,14 @@ impl Host {
         turn.resolve_rows(reference)
     }
 
-    /// Evaluate the request's dispatches as the viewer's `locale` until the guard drops.
+    /// Evaluate the request's dispatches in `session` as the viewer's `locale` until the guard drops.
     pub fn enter_locale(
         &self,
+        session: Option<&str>,
         locale: Option<&str>,
     ) -> Result<orbital_core::runtime::kernel::LocaleGuard, HostError> {
         self.kernel
+            .host_turn(session)
             .enter_locale(locale)
             .map_err(host_error)
     }
@@ -1710,7 +1712,7 @@ impl Host {
     pub fn enter_leg(&self, begun: &LegBegun) -> Result<LegScope, LegFailure> {
         let locale = match begun.plan {
             RequestPlan::Input { .. } => None,
-            _ => Some(self.enter_locale(begun.request.locale.as_deref()).map_err(|e| leg_failure(e.to_string(), e.refusal()))?),
+            _ => Some(self.enter_locale(begun.runs_in(), begun.request.locale.as_deref()).map_err(|e| leg_failure(e.to_string(), e.refusal()))?),
         };
         Ok(LegScope { _locale: locale })
     }
