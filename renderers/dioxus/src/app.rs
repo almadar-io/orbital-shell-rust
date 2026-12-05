@@ -46,21 +46,29 @@ fn bump(mut version: Signal<u32>) {
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 fn pump(version: Signal<u32>) {
     for _ in 0..8 {
-        let (calls, bridge, painted, queued) = APP.with(|cell| {
+        let (calls, bridge, painted, queued, sign_in) = APP.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let Some(state) = borrow.as_mut() else {
-                return (Vec::new(), None, false, false);
+                return (Vec::new(), None, false, false, None);
             };
             let calls = state.core.run();
+            let sign_in = state.core.sign_in.take();
             let events = std::mem::take(&mut state.core.pending_events);
             let queued = !events.is_empty();
             for (event, origin, payload) in events {
                 state.core.post_control(&event, origin.as_deref(), payload);
             }
-            (calls, state.core.bridge(), state.core.take_painted(), queued)
+            (calls, state.core.bridge(), state.core.take_painted(), queued, sign_in)
         });
         if painted {
             bump(version);
+        }
+        if let Some(return_to) = sign_in {
+            tracing::info!(target: "almadar::client", ?return_to, "the program opened the host's sign-in screen");
+            #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+            desktop_port_sign_in(version);
+            #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
+            tracing::error!(target: "almadar::client", "this host has no sign-in");
         }
         if let Some(bridge) = bridge {
             for call in calls {
@@ -323,6 +331,55 @@ fn desktop_identity_ask(ask: orbital_core::client::client_core::PendingHostAsk, 
                 answer_host_ask(ask, Ok(viewer.answer()), version);
             }
             Err(error) => answer_host_ask(ask, Err(HostAskFailure { kind: "cancelled", error }), version),
+        },
+    );
+}
+
+#[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+std::thread_local! {
+    static PORT_SIGN_IN_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The kernel's port opened the host's own sign-in screen (`ClientCore.sign_in`): run the desktop browser sign-in once,
+/// then tell the port the credential is held (it opens the page the viewer was sent from), and pump.
+#[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+fn desktop_port_sign_in(version: Signal<u32>) {
+    use crate::sign_in::desktop;
+    if PORT_SIGN_IN_OPEN.with(|open| open.replace(true)) {
+        return;
+    }
+    let Some(site) = desktop::site().map(str::to_string) else {
+        PORT_SIGN_IN_OPEN.with(|open| open.set(false));
+        tracing::error!(target: "almadar::client", "sign-in: this desktop app was started with no --sign-in-site");
+        return;
+    };
+    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge())) else {
+        PORT_SIGN_IN_OPEN.with(|open| open.set(false));
+        tracing::error!(target: "almadar::client", "sign-in: no server bridge to sign in");
+        return;
+    };
+    spawn_server_leg(
+        move || desktop::sign_in(&site).map(|signed| (site, signed)),
+        move |result| {
+            PORT_SIGN_IN_OPEN.with(|open| open.set(false));
+            match result {
+                Ok((site, (_viewer, tokens))) => {
+                    kernel.set_bearer(Some(tokens.id_token.clone()));
+                    if let Err(error) = desktop::remember(&site, &tokens.refresh_token) {
+                        tracing::error!(%error, "sign-in: the refresh token was not kept; the next launch signs in again");
+                    }
+                    let flag = desktop::signed_in();
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    desktop::keep_fresh(site, kernel, tokens, flag);
+                    APP.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held });
+                        }
+                    });
+                    pump(version);
+                }
+                Err(error) => tracing::error!(target: "almadar::client", %error, "sign-in: the viewer did not sign in"),
+            }
         },
     );
 }

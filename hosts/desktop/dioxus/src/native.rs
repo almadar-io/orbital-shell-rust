@@ -65,14 +65,19 @@ pub fn register_bundled_files(list: &str, read: impl Fn(&str) -> Result<Vec<u8>,
     Ok(bundled.files.len())
 }
 
-/// The file a restarted app reads the viewer's identity and locale from: `<home>/.almadar/native/<program>/kept.json`.
-fn kept_file(program: &str) -> Option<std::sync::Arc<orbital_core::client::client_kernel::FileKept>> {
+/// What a restarted app reads the viewer's identity and locale from. Where the OS keychain is built in (desktop with
+/// `native-sign-in`) the identity lives there and `<home>/.almadar/native/<program>/kept.json` holds only the locale;
+/// elsewhere that file holds the identity too.
+fn kept_keeper(program: &str) -> Option<std::sync::Arc<dyn orbital_core::client::client_kernel::PortKeeper>> {
     let home = std::env::var_os("HOME")?;
     let folder: String = program
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
         .collect();
     let path = std::path::Path::new(&home).join(".almadar").join("native").join(folder).join("kept.json");
+    #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+    return Some(std::sync::Arc::new(crate::sign_in::desktop::KeychainKept::new(program, path)));
+    #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
     Some(std::sync::Arc::new(orbital_core::client::client_kernel::FileKept::at(path)))
 }
 
@@ -87,7 +92,7 @@ pub fn start(
     css_texts: Vec<String>,
     title: &str,
 ) -> Result<(), String> {
-    let keep = kept_file(&schema.name);
+    let keep = kept_keeper(&schema.name);
     let (orbitals, traits) = shell::mount_schema(schema, lazy, keep)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native mount");
     open_window(css_texts, title);
@@ -104,7 +109,7 @@ pub fn start_server(
     title: &str,
 ) -> Result<(), String> {
     let bridge = Arc::new(orbital_core::client::SyncServerBridge::new(server_url));
-    let keep = kept_file(&schema.name);
+    let keep = kept_keeper(&schema.name);
     let (orbitals, traits) = shell::mount_remote(schema, bridge, lazy, keep)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native server mount");
     open_window(css_texts, title);

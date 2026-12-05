@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
-use orbital_core::client::client_kernel::FileKept;
+use orbital_core::client::client_kernel::PortKeeper;
 use orbital_core::runtime::LazySource;
 use orbital_core::{OrbitalSchema, Value};
 
@@ -35,7 +35,7 @@ pub fn mount_core(schema_json: &str) -> Result<(usize, usize), String> {
 pub fn mount_schema(
     schema: OrbitalSchema,
     lazy: Option<Arc<dyn LazySource>>,
-    keep: Option<Arc<FileKept>>,
+    keep: Option<Arc<dyn PortKeeper>>,
 ) -> Result<(usize, usize), String> {
     let server = KernelBridge::new(schema.clone()).map_err(|e| format!("server bridge: {e}"))?;
     Ok(mount_circuit(client_circuit(schema, Arc::new(server), lazy, keep)))
@@ -55,7 +55,7 @@ fn client_circuit(
     schema: OrbitalSchema,
     bridge: Arc<dyn ServerBridge>,
     lazy: Option<Arc<dyn LazySource>>,
-    keep: Option<Arc<FileKept>>,
+    keep: Option<Arc<dyn PortKeeper>>,
 ) -> ClientCore {
     let core = ClientCore::reading(schema, Some(bridge), lazy);
     match keep {
@@ -71,7 +71,7 @@ pub fn mount_remote(
     schema: OrbitalSchema,
     bridge: Arc<dyn ServerBridge>,
     lazy: Option<Arc<dyn LazySource>>,
-    keep: Option<Arc<FileKept>>,
+    keep: Option<Arc<dyn PortKeeper>>,
 ) -> Result<(usize, usize), String> {
     let core = client_circuit(schema, bridge, lazy, keep);
     let trait_count = core.schema.orbitals.iter().map(|o| o.traits.len()).sum();

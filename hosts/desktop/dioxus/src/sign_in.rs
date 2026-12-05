@@ -233,6 +233,8 @@ pub fn viewer_of(id_token: &str) -> Result<Viewer, String> {
 #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
 pub mod desktop {
     use super::*;
+    use orbital_core::client::client_kernel::{ClientIn, FileKept, PortKeeper};
+    use orbital_core::effects::FrameIdentity;
     use std::sync::OnceLock;
 
     /// How long a viewer has to finish signing in in the browser.
@@ -330,6 +332,72 @@ pub mod desktop {
     pub fn forget(site: &str) {
         if let Ok(entry) = entry(site) {
             let _ = entry.delete_credential();
+        }
+    }
+
+    /// A [`PortKeeper`] that holds the viewer's identity (the user record included) in the OS keychain under
+    /// `<program>#identity`, apart from the refresh-token account, and the locale in a file that holds nothing else.
+    pub struct KeychainKept {
+        account: String,
+        locale: FileKept,
+    }
+
+    impl KeychainKept {
+        pub fn new(program: &str, locale_file: impl Into<std::path::PathBuf>) -> Self {
+            let locale = FileKept::at(locale_file);
+            // A file written before the identity moved to the keychain may still hold it in plain text.
+            locale.keep_identity(None);
+            Self { account: format!("{program}#identity"), locale }
+        }
+
+        fn read_identity(&self) -> Option<FrameIdentity> {
+            let text = match entry(&self.account).and_then(|e| match e.get_password() {
+                Ok(text) => Ok(Some(text)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(format!("keychain: {e}")),
+            }) {
+                Ok(Some(text)) => text,
+                Ok(None) => return None,
+                Err(error) => {
+                    tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not read; starting with no identity");
+                    return None;
+                }
+            };
+            match serde_json::from_str(&text) {
+                Ok(identity) => Some(identity),
+                Err(error) => {
+                    tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not parsed; starting with no identity");
+                    None
+                }
+            }
+        }
+    }
+
+    impl PortKeeper for KeychainKept {
+        fn kept(&self) -> ClientIn {
+            let locale = match self.locale.kept() {
+                ClientIn::Kept { locale, .. } => locale,
+                _ => None,
+            };
+            ClientIn::Kept { identity: self.read_identity(), locale, trails: None }
+        }
+
+        fn keep_identity(&self, identity: Option<FrameIdentity>) {
+            let written = match identity {
+                Some(identity) => serde_json::to_string(&identity)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| entry(&self.account)?.set_password(&text).map_err(|e| format!("keychain: {e}"))),
+                None => entry(&self.account).map(|e| {
+                    let _ = e.delete_credential();
+                }),
+            };
+            if let Err(error) = written {
+                tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not written");
+            }
+        }
+
+        fn keep_locale(&self, locale: Option<String>) {
+            self.locale.keep_locale(locale);
         }
     }
 
