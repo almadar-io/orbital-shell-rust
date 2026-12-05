@@ -7,6 +7,7 @@
 pub mod components;
 
 use crossterm::event::KeyCode;
+use orbital_core::client::ClientIn;
 use orbital_core::client::client_core::{host_ask_route, ClientCore, HostAskOutcome};
 use orbital_core::client::helpers::*;
 use orbital_core::Value;
@@ -304,9 +305,12 @@ impl TuiApp {
     }
 
     fn switch_orbital(&mut self, idx: usize) {
-        self.core.set_orbital(idx);
+        let Some(orbital) = self.core.schema.orbitals.get(idx).map(|o| o.name.clone()) else { return };
         self.core.form_data.clear();
-        self.timed("INIT", |core| core.init_all_traits_blocking());
+        self.timed("INIT", |core| {
+            core.post(ClientIn::OpenOrbital { orbital });
+            core.run_blocking();
+        });
     }
 
     /// Draw one frame.

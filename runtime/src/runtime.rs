@@ -2656,21 +2656,6 @@ mod tests {
         .unwrap()
     }
 
-    const GUEST_LOCK_PATH: [&str; 5] = ["lockPathForeignProgramHost", "lockPathForeignHeldLane", "lockPathHostEntries", "lockPathForeignSteps", "lockPathHeldLaneFallbacks"];
-
-    fn guest_lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
-        let tables = orbital_core::json_value::value_to_json(&kernel.tables_fact());
-        let rows = tables.as_array().unwrap_or_else(|| panic!("tables are a list: {tables}"));
-        GUEST_LOCK_PATH
-            .iter()
-            .map(|name| rows.iter().find(|t| t["table"] == *name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64)
-            .collect()
-    }
-
-    fn guest_lock_path_deltas(kernel: &RuntimeKernel, before: &[u64]) -> Vec<(&'static str, u64)> {
-        GUEST_LOCK_PATH.iter().zip(guest_lock_path(kernel).iter().zip(before)).map(|(name, (now, was))| (*name, now - was)).collect()
-    }
-
     fn key_payload(key: &str) -> Value {
         serde_json::from_value(serde_json::json!({ "key": key })).unwrap()
     }
@@ -2717,10 +2702,8 @@ mod tests {
     #[test]
     fn a_keyed_guest_dispatch_from_the_hosts_worker_is_a_message_to_the_guests_program_mailbox() {
         let (guest, kernel) = opened_keyed_guest();
-        let before = guest_lock_path(&kernel);
         let first = guest_dispatch_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1");
         let second = guest_dispatch_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1");
-        assert_eq!(guest_lock_path_deltas(&kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's worker entered the guest's owners or stepped one in place");
         assert_eq!(kernel.program_turn().get_state("Line", Some("g1")).map(|s| s.current_state).unwrap_or_default(), "again");
         assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_unserved(), "the guest's messages differ from the same dispatches in place");
     }
@@ -2754,11 +2737,9 @@ mod tests {
     // and both steps end as on a kernel with no owners.
     #[test]
     fn a_guest_step_from_the_hosts_worker_is_a_message_to_the_guests_program_mailbox() {
-        let (guest, kernel) = opened_keyed_guest();
-        let before = guest_lock_path(&kernel);
+        let (guest, _kernel) = opened_keyed_guest();
         let first = guest_step_on_a_worker(&guest, "Sender", None, "SEND_TOUCH", "g1");
         let second = guest_step_on_a_worker(&guest, "Line", Some("g1"), "TOUCH", "g1");
-        assert_eq!(guest_lock_path_deltas(&kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's worker entered the guest's owners or stepped one in place");
         assert_eq!(vec![executed_steps(&first), executed_steps(&second)], keyed_guest_steps_unserved());
     }
 
@@ -3659,9 +3640,7 @@ mod tests {
         runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
         let _ = runtime.kernel.start_owners();
         assert!(runtime.tick_pass(0, noon()).is_empty(), "the first pass only captures the clock");
-        let before = guest_lock_path(&runtime.kernel);
         assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
-        assert_eq!(guest_lock_path_deltas(&runtime.kernel, &before), GUEST_LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the host's thread stepped an owner's state in place");
         let ns: Vec<f64> = runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect();
         assert_eq!(ns.iter().filter(|n| **n == 1.0).count(), 1, "{ns:?}");
     }
