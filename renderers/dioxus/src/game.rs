@@ -52,7 +52,7 @@ fn same_allocation(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// The node a scene pattern's host draws: its props under its `type`, plus the kernel's theme.
+#[cfg(test)]
 fn scene_node(
     pattern: &str,
     props: &Value,
@@ -225,23 +225,7 @@ thread_local! {
     static READY_WATCHERS: std::cell::RefCell<Vec<Signal<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Re-render `watcher`'s component whenever scene readiness changes, until [`unwatch_scenes_ready`].
-pub(crate) fn watch_scenes_ready(watcher: Signal<u64>) {
-    READY_WATCHERS.with(|w| w.borrow_mut().push(watcher));
-}
-
-pub(crate) fn unwatch_scenes_ready(watcher: Signal<u64>) {
-    READY_WATCHERS.with(|w| w.borrow_mut().retain(|s| *s != watcher));
-}
 static NEXT_SCENE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Whether at least one scene canvas is mounted and every one has drawn a ready frame.
-pub(crate) fn scenes_ready() -> bool {
-    SCENES_READY.with(|scenes| {
-        let scenes = scenes.borrow();
-        !scenes.is_empty() && scenes.iter().all(|(_, ready)| *ready)
-    })
-}
 
 fn set_scene_ready(key: u64, ready: Option<bool>) {
     let changed = SCENES_READY.with(|scenes| {
@@ -873,50 +857,6 @@ pub struct SceneCanvasRenderer {
     name: &'static str,
 }
 
-pub(crate) fn atlas_image(props: &Value, view: &DioxusView<'_>) -> Element {
-    let node = scene_node("atlas-image", props, view.canvas_theme.as_ref());
-    let (class_name, a11y) = scene_presentation(props);
-    let fill_parent = props
-        .as_object()
-        .and_then(|fields| fields.get("fill"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let inline_style = style_with_props("", props);
-    rsx! { SceneCanvas { node, sink: None, fill_parent, a11y, class_name, inline_style } }
-}
-
-pub(crate) fn atlas_panel(props: &Value, view: &DioxusView<'_>, fill_parent: bool) -> Element {
-    let mut node = (*scene_node("atlas-panel", props, view.canvas_theme.as_ref())).clone();
-    if let Some(fields) = node.as_object_mut() {
-        fields.remove("children");
-    }
-    let node = Arc::new(node);
-    let (class_name, mut a11y) = scene_presentation(props);
-    if fill_parent {
-        a11y.hidden = Some("true".to_string());
-    }
-    let inline_style = if fill_parent {
-        String::new()
-    } else {
-        style_with_props("", props)
-    };
-    rsx! { SceneCanvas { node, sink: None, fill_parent, a11y, class_name, inline_style } }
-}
-
-pub(crate) fn geometric_pattern_scene(props: &Value, view: &DioxusView<'_>) -> Element {
-    let node = scene_node("geometric-pattern-scene", props, view.canvas_theme.as_ref());
-    let mut a11y = SceneA11y::default();
-    a11y.hidden = Some("true".to_string());
-    rsx! { SceneCanvas {
-        node,
-        sink: None,
-        fill_parent: true,
-        a11y,
-        class_name: "almadar-game-canvas",
-        inline_style: String::new(),
-    } }
-}
-
 impl DioxusPatternRenderer for SceneCanvasRenderer {
     fn pattern_name(&self) -> &str {
         self.name
@@ -950,8 +890,7 @@ impl DioxusPatternRenderer for SceneCanvasRenderer {
 /// the scene filling it.
 fn graph_view_frame(props: &Value, node: Arc<serde_json::Value>, view: &DioxusView<'_>) -> Element {
     use orbital_core::client::helpers::{get_number, get_string_or};
-    let paints_surface = get_string_or(props, "surface", "auto") == "auto"
-        && try_consume_context::<crate::components::core::atoms::card::OnSurface>().is_none();
+    let paints_surface = get_string_or(props, "surface", "auto") == "auto";
     let surface = if paints_surface {
         "surface-content"
     } else {
@@ -980,6 +919,48 @@ fn graph_view_frame(props: &Value, node: Arc<serde_json::Value>, view: &DioxusVi
     }
 }
 
+/// The card root classes the web gives a learning molecule's frame.
+fn card_class(props: &Value) -> String {
+    use orbital_core::client::helpers::{get_string, get_string_or};
+    let variant = get_string_or(props, "variant", "bordered");
+    let padding = get_string_or(props, "padding", "md");
+    let variant_class = match variant.as_str() {
+            "elevated" => {
+                "bg-card surface-material border-[length:var(--border-width)] border-border shadow transition-all duration-normal hover:shadow-elevation-dialog hover:translate-y-[var(--hover-translate-y)]"
+            }
+            "interactive" => {
+                "bg-card surface-material border-[length:var(--border-width)] border-border shadow cursor-pointer transition-all duration-normal hover:shadow-elevation-dialog"
+            }
+            _ => "surface-content transition-all duration-normal hover:shadow-elevation-dialog hover:translate-y-[var(--hover-translate-y)]",
+        };
+    let padding_class = match padding.as_str() {
+        "none" => "",
+        "sm" => "p-card-sm",
+        "lg" => "p-card-lg",
+        _ => "p-card-md",
+    };
+    let look_class = match get_string_or(props, "look", "elevated").as_str() {
+        "flat-bordered" => "shadow-none border-[length:var(--border-width)] border-border",
+        "borderless-divider" => "shadow-none border-0 border-b border-border rounded-none",
+        "ticket" => "shadow-none border-dashed border-[length:var(--border-width)] border-border",
+        "invoice" => {
+            "shadow-none border-[length:var(--border-width-thick)] border-border rounded-sm"
+        }
+        "chip" => "shadow-none rounded-pill border-[length:var(--border-width)] border-border",
+        "tile-image-first" => "p-0 overflow-hidden",
+        _ => "",
+    };
+    let shadow_class = match get_string(props, "shadow").as_deref() {
+        Some("none") => "shadow-none",
+        Some("sm") => "shadow-elevation-card",
+        Some("md") => "shadow",
+        Some("lg") => "shadow-elevation-dialog",
+        _ => "",
+    };
+    let base = format!("rounded-container relative transition-all duration-normal chrome-panel {variant_class} {padding_class} {look_class} {shadow_class}");
+    merge_class_name(&base, props)
+}
+
 /// The card the web wraps around a learning molecule's canvas: the optional `h4` title over the
 /// canvas, which scales to the card width at the scene's aspect ratio.
 fn learning_card(
@@ -996,7 +977,7 @@ fn learning_card(
             return rsx! {};
         }
     };
-    let card_class = crate::components::core::atoms::card::card_class(props);
+    let card_class = card_class(props);
     let title = props
         .as_object()
         .and_then(|fields| fields.get("title"))
@@ -1031,12 +1012,6 @@ fn learning_card(
             }
         }
     }
-}
-
-pub(crate) fn fill_parent_atlas_panel(asset: &Value, mode: &str, view: &DioxusView<'_>) -> Element {
-    let props = serde_json::json!({ "asset": asset, "mode": mode });
-    let props = serde_json::from_value::<Value>(props).expect("atlas panel props");
-    atlas_panel(&props, view, true)
 }
 
 /// Renderer for the `game-hud` pattern — stats/items/elements resolved against
@@ -1147,15 +1122,12 @@ mod tests {
             whole,
             "the split scene is exactly the whole conversion, ints and type included"
         );
-        let changed: Value = serde_json::from_value(json!({ "mode": "2d", "width": 2.0,
-            "drawables": [{ "id": "a", "x": 1.0 }, { "id": "b", "x": 3 }] }))
-        .unwrap();
-        let next = scene_doc(
-            "split-reuse",
-            &changed.clone().shared_with(&first),
-            None,
-            true,
-        );
+        let changed_json = json!({ "mode": "2d", "width": 2.0,
+            "drawables": [{ "id": "a", "x": 1.0 }, { "id": "b", "x": 3 }] });
+        let changed: Value = serde_json::from_value(changed_json.clone()).unwrap();
+        // `shared_with` rebuilds only a value it holds alone, as the kernel hands it over; a clone would be kept whole.
+        let owned: Value = serde_json::from_value(changed_json).unwrap();
+        let next = scene_doc("split-reuse", &owned.shared_with(&first), None, true);
         let (before, after) = (
             shown.drawables.as_ref().unwrap(),
             next.drawables.as_ref().unwrap(),

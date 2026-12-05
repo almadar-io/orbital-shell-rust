@@ -13,9 +13,6 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-research-drag = []
-research-video = ["native", "dep:wry"]
-research-dock = []
 research-audio = []
 # Native (Blitz) shell: the SAME kernel circuit (`ClientCore` + `KernelBridge`,
 # offline, no HTTP) + renderers, painted through Blitz (Stylo CSS + Taffy +
@@ -79,11 +76,6 @@ orbital-canvas = { git = "https://github.com/almadar-io/orbital-canvas", branch 
 # integration (`document::Style`) the Blitz shells use for CSS injection.
 # We never enable `web` or `desktop` here.
 dioxus = { version = "0.7", default-features = false, features = ["minimal", "document"] }
-# Headless primitives (accordion/tabs/select/switch/…) — vendored under
-# vendor/ beside this crate (unpublished upstream). NOT optional: generated
-# renderers in `components/` use them on every target, so it must build on
-# wasm32 too (`web` feature = time/wasm-bindgen, inert on desktop).
-dioxus-primitives = { path = "vendor/dioxus-primitives", default-features = false, features = ["web"] }
 dioxus-sdk-time = "0.7.0"
 serde_json = "1.0"
 getrandom = "0.2"
@@ -162,16 +154,6 @@ name = "orbital-native-preview"
 path = "src/bin/orbital-native-preview.rs"
 required-features = ["native"]
 
-[[bin]]
-name = "orbital-native-catalog"
-path = "src/bin/orbital-native-catalog.rs"
-required-features = ["native"]
-
-[[bin]]
-name = "orbital-native-swapstress"
-path = "src/bin/orbital-native-swapstress.rs"
-required-features = ["native"]
-
 [dev-dependencies]
 pretty_assertions = "1.4"
 # A reactor for the DOM tests whose components wait on `timer::Delay` (dioxus-sdk-time sleeps on Tokio natively).
@@ -184,5 +166,4 @@ blitz-shell = { version = "0.2.3", default-features = false, optional = true }
 jni = "0.21.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-wry = { version = "0.57.1", default-features = false, optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }

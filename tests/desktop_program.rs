@@ -46,9 +46,10 @@ fn files(reply: DesktopReply) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn dioxus_coverage_lists_supported_patterns_and_the_declared_stubs() {
+fn dioxus_coverage_lists_the_scene_patterns_and_the_declared_stubs() {
     let DesktopReply::Coverage { supported, stubbed } = request(Path::new(BINARY), DesktopRequest::Coverage { renderer: "dioxus".into() }).unwrap() else { panic!() };
-    assert!(supported.iter().any(|p| p == "typography"));
+    assert!(supported.iter().any(|p| p == "canvas"), "the canvas wrapper draws scenes");
+    assert!(!supported.iter().any(|p| p == "typography"), "control: no component library since 2026-12-05");
     assert_eq!(stubbed.len(), orbital_client_dioxus::registry::STUBBED_PATTERNS.len());
 }
 
@@ -144,9 +145,9 @@ fn a_route_capture_of_a_boot_only_program_against_a_server_paints_the_kernel_ref
 }
 
 #[test]
-fn control_a_program_with_a_route_page_still_paints_it_against_a_server() {
+fn control_a_program_with_a_route_page_paints_the_refused_mount_against_an_unreachable_server() {
     let out = std::env::temp_dir().join(format!("orb-desktop-boot-control-{}", std::process::id()));
     let painted = served_shot(program(), Some("http://127.0.0.1:9"), &out).unwrap();
-    assert!(painted.contains("Hello frames"), "{painted}");
+    assert!(painted.contains("Connection refused") && !painted.contains("declares no orbitals"), "{painted}");
     std::fs::remove_dir_all(&out).unwrap();
 }

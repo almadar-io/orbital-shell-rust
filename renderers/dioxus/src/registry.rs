@@ -10,92 +10,6 @@ use orbital_core::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(crate) fn shared_root_attrs(props: &Value) -> Vec<Attribute> {
-    shared_root_attrs_with_defaults(props, &[])
-}
-
-pub(crate) fn shared_root_attrs_with_defaults(
-    props: &Value,
-    defaults: &[(&'static str, Value)],
-) -> Vec<Attribute> {
-    let fields = props.as_object();
-    let field = |name: &str| {
-        fields.and_then(|fields| fields.get(name)).or_else(|| {
-            defaults
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value)
-        })
-    };
-    let mut attrs = Vec::new();
-    for name in [
-        "id",
-        "aria-label",
-        "aria-labelledby",
-        "aria-describedby",
-        "aria-live",
-        "aria-current",
-        "aria-pressed",
-        "role",
-        "lang",
-        "dir",
-    ] {
-        if let Some(value) = field(name).and_then(Value::as_str) {
-            attrs.push(Attribute::new(name, value.to_string(), None, false));
-        }
-    }
-    for name in [
-        "aria-expanded",
-        "aria-selected",
-        "aria-hidden",
-        "aria-busy",
-        "aria-pressed",
-        "aria-disabled",
-    ] {
-        if let Some(Value::Bool(value)) = field(name) {
-            attrs.push(Attribute::new(name, value.to_string(), None, false));
-        }
-    }
-    if let Some(index) = field("tabIndex").and_then(Value::as_int) {
-        if index == -1 || index == 0 {
-            attrs.push(Attribute::new("tabindex", index, None, false));
-        }
-    }
-    for (name, value) in fields.into_iter().flat_map(|fields| fields.iter()) {
-        let name: &str = name.as_ref();
-        if !name.starts_with("data-") {
-            continue;
-        }
-        let text = match value {
-            Value::String(text) => text.to_string(),
-            Value::Int(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            _ => continue,
-        };
-        attrs.push(Attribute::new(data_attr_name(name), text, None, false));
-    }
-    attrs
-}
-
-/// A `data-*` attribute name as the `'static` name a Dioxus attribute carries: each distinct name a program declares
-/// is kept once for the run.
-fn data_attr_name(name: &str) -> &'static str {
-    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
-        std::sync::OnceLock::new();
-    let mut names = NAMES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match names.get(name) {
-        Some(kept) => kept,
-        None => {
-            let kept: &'static str = Box::leak(name.to_string().into_boxed_str());
-            names.insert(kept);
-            kept
-        }
-    }
-}
-
 pub(crate) fn entry_props(spec: &Value) -> Option<Value> {
     let fields = spec.as_object()?;
     if !fields.contains_key("enter") && !fields.contains_key("enterDelay") {
@@ -132,63 +46,9 @@ pub const RENDERER_ID: &str = "rust-dioxus";
 /// The error code a pattern this renderer lacks carries.
 pub const CODE_PATTERN_UNSUPPORTED: &str = "ORB_PATTERN_UNSUPPORTED_BY_RENDERER";
 
-/// Patterns whose full shared contract this renderer has not yet proven (G-ORB-238).
-/// Most draw the unsupported answer. Registered research bodies and PatternTile's
-/// Canvas paint path remain usable, but render-probe coverage still reports them
-/// as incomplete. `orbital-integration-tests` guards this classification.
-pub const STUBBED_PATTERNS: &[&str] = &[
-    "action-palette",
-    "action-tile",
-    "animated-graphic",
-    "avl-transition-detail",
-    "box",
-    "breadcrumb",
-    "choice-button",
-    "control-button",
-    "control-grid",
-    "data-grid",
-    "data-list",
-    "dialogue-bubble",
-    "draw-emitter",
-    "draw-fx-layer",
-    "draw-group",
-    "draw-mesh",
-    "draw-shape",
-    "draw-shape-layer",
-    "draw-skinned-mesh",
-    "draw-sprite",
-    "draw-sprite-layer",
-    "draw-text",
-    "draw-text-layer",
-    "empty-state",
-    "filter-group",
-    "form-actions",
-    "game-audio-cue",
-    "game-audio-toggle",
-    "game-menu",
-    "game-shell",
-    "health-bar",
-    "icon",
-    "input-group",
-    "law-reference-tooltip",
-    "loading-state",
-    "machine-panel",
-    "menu",
-    "modal",
-    "navigation",
-    "pagination",
-    "pattern-tile",
-    "score-display",
-    "search-input",
-    "sequence-bar",
-    "svg-connection",
-    "svg-flow",
-    "svg-node",
-    "svg-pulse",
-    "timer-display",
-    "trait-slot",
-    "video-embed",
-];
+/// Scene patterns whose full shared contract this renderer has not yet proven (G-ORB-238): they paint, and the
+/// desktop's coverage answer reports them as incomplete.
+pub const STUBBED_PATTERNS: &[&str] = &["pattern-tile", "svg-connection", "svg-flow", "svg-node", "svg-pulse"];
 
 /// Logs the first occurrence per pattern: the client renders every frame, so
 /// repeats leave the log, never the screen.
@@ -367,64 +227,18 @@ impl DioxusPatternRegistry {
     }
 }
 
-/// The registry this client ships: the generated core and game sets, then the
-/// hand-authored game overrides (registered last so they win by name; canvas /
-/// canvas-2d / game-hud have no generated dioxus body).
+/// The registry this client ships: the canvas wrapper only (owner ruling 2026-12-05). Rasm pages and every scene
+/// pattern draw through orbital-canvas; any other pattern gets the fallback.
 pub fn default_registry() -> DioxusPatternRegistry {
     let mut registry = DioxusPatternRegistry::new();
-    crate::components::core::register::register_dioxus(&mut registry);
-    crate::components::game::register::register_dioxus(&mut registry);
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    {
-        crate::game::register_overrides(&mut registry);
-        registry.register(Box::new(
-            crate::components::core::atoms::atlas_image::AtlasImageRenderer,
-        ));
-        registry.register(Box::new(
-            crate::components::core::atoms::atlas_panel::AtlasPanelRenderer,
-        ));
-    }
-    registry.register(Box::new(
-        crate::components::core::atoms::video_frame::VideoFrameRenderer,
-    ));
-    #[cfg(all(feature = "research-video", not(target_arch = "wasm32")))]
-    registry.register(Box::new(
-        crate::components::core::atoms::video_embed::VideoEmbedRenderer,
-    ));
-    #[cfg(all(
-        feature = "research-audio",
-        feature = "native-audio",
-        not(target_arch = "wasm32")
-    ))]
-    registry.register(Box::new(
-        crate::components::game::atoms::game_audio_cue::GameAudioCueRenderer,
-    ));
-    #[cfg(all(
-        feature = "research-drag",
-        feature = "native",
-        not(target_arch = "wasm32")
-    ))]
-    {
-        use crate::components::game::molecules::{
-            action_palette, action_tile, sequence_bar, trait_slot,
-        };
-        registry.register(Box::new(action_palette::ActionPaletteRenderer));
-        registry.register(Box::new(action_tile::ActionTileRenderer));
-        registry.register(Box::new(sequence_bar::SequenceBarRenderer));
-        registry.register(Box::new(trait_slot::TraitSlotRenderer));
-    }
-    registry.register(Box::new(
-        crate::components::core::molecules::activity_rail::ActivityRailRenderer,
-    ));
+    crate::game::register_overrides(&mut registry);
     registry
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        entry_props, shared_root_attrs, shared_root_attrs_with_defaults, DioxusPatternRegistry,
-    };
-    use dioxus::core::AttributeValue;
+    use super::{entry_props, DioxusPatternRegistry};
     use orbital_core::Value;
 
     #[test]
@@ -455,121 +269,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shared_root_attrs_forward_every_data_attribute_as_the_web_does() {
-        let props = serde_json::from_str(
-            r#"{"data-testid":"change-list-item","data-change-type":"added","data-rank":3,"datatype":"x","title":"t"}"#,
-        )
-        .unwrap();
-        let attrs: Vec<_> = shared_root_attrs(&props)
-            .iter()
-            .map(|attr| match &attr.value {
-                AttributeValue::Text(value) => (attr.name, value.clone()),
-                value => panic!("unexpected attribute value: {value:?}"),
-            })
-            .collect();
-        assert_eq!(
-            attrs,
-            vec![
-                ("data-testid", "change-list-item".to_string()),
-                ("data-change-type", "added".to_string()),
-                ("data-rank", "3".to_string()),
-            ],
-            "control: a key that only starts with `data` and a non-data prop are not forwarded"
-        );
-    }
+    struct Named;
 
-    #[test]
-    fn shared_root_attrs_preserve_declared_accessibility_values() {
-        let props = serde_json::from_str(
-            r#"{"id":"start-control","aria-label":"Start","aria-expanded":false,"aria-busy":true,"role":"button","lang":"ar","dir":"rtl","tabIndex":-1}"#,
-        )
-        .unwrap();
-        let attrs = shared_root_attrs(&props);
-        let values: Vec<_> = attrs
-            .iter()
-            .map(|attr| {
-                let value = match &attr.value {
-                    AttributeValue::Text(value) => value.clone(),
-                    AttributeValue::Int(value) => value.to_string(),
-                    value => panic!("unexpected attribute value: {value:?}"),
-                };
-                (attr.name, value)
-            })
-            .collect();
-        assert_eq!(
-            values,
-            vec![
-                ("id", "start-control".into()),
-                ("aria-label", "Start".into()),
-                ("role", "button".into()),
-                ("lang", "ar".into()),
-                ("dir", "rtl".into()),
-                ("aria-expanded", "false".into()),
-                ("aria-busy", "true".into()),
-                ("tabindex", "-1".into()),
-            ]
-        );
-    }
+    impl crate::renderer::DioxusPatternRenderer for Named {
+        fn pattern_name(&self) -> &str {
+            "probe"
+        }
 
-    #[test]
-    fn shared_root_attrs_prefer_authored_values_to_component_defaults() {
-        let props = serde_json::from_str(r#"{"aria-pressed":"mixed"}"#).unwrap();
-        let attrs = shared_root_attrs_with_defaults(
-            &props,
-            &[("aria-pressed", Value::String("false".into()))],
-        );
-        let pressed: Vec<_> = attrs
-            .iter()
-            .filter(|attr| attr.name == "aria-pressed")
-            .collect();
-        assert_eq!(pressed.len(), 1);
-        assert!(matches!(&pressed[0].value, AttributeValue::Text(value) if value == "mixed"));
-    }
-
-    #[test]
-    fn unproven_core_contracts_are_partial_coverage() {
-        let registry = super::default_registry();
-        for name in [
-            "animated-graphic",
-            "box",
-            "data-list",
-            "icon",
-            "input-group",
-            "law-reference-tooltip",
-            "modal",
-            "search-input",
-            "svg-flow",
-        ] {
-            assert!(registry.supports(name), "{name} has a research body");
-            assert!(registry.is_partial(name), "{name} is not contract-complete");
-            assert!(
-                !registry.is_complete(name),
-                "{name} is excluded from production coverage"
-            );
+        fn render(
+            &self,
+            _props: &Value,
+            _entity: Option<&Value>,
+            _view: &crate::renderer::DioxusView<'_>,
+            _registry: &DioxusPatternRegistry,
+        ) -> dioxus::prelude::Element {
+            dioxus::prelude::VNode::empty()
         }
     }
 
     #[test]
-    #[should_panic(expected = "duplicate Dioxus pattern renderer: animated-counter")]
+    #[should_panic(expected = "duplicate Dioxus pattern renderer: probe")]
     fn duplicate_pattern_renderer_is_rejected() {
         let mut registry = DioxusPatternRegistry::new();
-        registry.register_unique(Box::new(
-            crate::components::core::molecules::animated_counter::AnimatedCounterRenderer,
-        ));
-        registry.register_unique(Box::new(
-            crate::components::core::molecules::animated_counter::AnimatedCounterRenderer,
-        ));
-    }
-
-    #[cfg(all(feature = "research-audio", feature = "native-audio"))]
-    #[test]
-    fn research_audio_registers_only_the_cue_host() {
-        let registry = super::default_registry();
-        assert!(registry.supports("game-audio-cue"));
-        assert!(registry.is_partial("game-audio-cue"));
-        assert!(!registry.is_complete("game-audio-cue"));
-        assert!(!registry.supports("game-audio-toggle"));
+        registry.register_unique(Box::new(Named));
+        registry.register_unique(Box::new(Named));
     }
 }
 

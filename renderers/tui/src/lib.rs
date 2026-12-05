@@ -384,6 +384,7 @@ impl TuiApp {
     fn render_main_content(&mut self, frame: &mut Frame, area: Rect) {
         let mut main_contents = self.core.slot_contents("main");
         main_contents.extend(self.core.circuit_fault_content());
+        main_contents.extend(self.core.mount_fault_content());
         if main_contents.is_empty() {
             let empty = Paragraph::new("No content to display")
                 .alignment(Alignment::Center)
