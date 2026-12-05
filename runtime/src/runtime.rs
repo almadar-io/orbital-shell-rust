@@ -1748,7 +1748,7 @@ impl Host {
     fn tick_rows_listed(&self, trait_name: &str) -> Result<Vec<orbital_core::runtime::TickRow>, String> {
         let host = self.host.read().clone();
         let scope = self.sink.begin_dispatch_for(None);
-        let request = IoRequest::ListRows { entity_type: self.kernel.tick_entity_type(trait_name) };
+        let request = self.kernel.tick_rows_ask(trait_name);
         let rows = match scope.answer(&|request| host.answer(request), &request) {
             IoAnswer::Rows(rows) => rows?,
             other => return Err(format!("listing the rows a tick of {trait_name} covers was answered {other:?}")),
