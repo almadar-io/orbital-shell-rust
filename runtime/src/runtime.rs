@@ -786,24 +786,20 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         dispatches
     }
 
+    fn due(&self, due: Vec<(String, String)>) {
+        for (trait_name, tick) in self.host.hold_for_lolo(due) {
+            self.host.kernel.send_due_tick(&trait_name, &tick);
+        }
+    }
+
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
-        let mut outcomes: DispatchOutcomes = host.tick_pass_moving(&self.posted(), host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64)).into_iter().flat_map(|(_, moved)| moved).collect();
+        let mut outcomes = DispatchOutcomes::new();
         if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
             outcomes.extend(std::mem::take(&mut lolo.ran));
         }
         outcomes.extend(host.drain_completions().into_iter().filter_map(|completion| completion.outcomes.ok()).flatten());
         Ok(outcomes)
-    }
-
-    fn send_tick_pass(&self) -> Result<(), String> {
-        let host = &self.host;
-        host.send_due_ticks(host.monotonic_ms(), orbital_core::Calendar::at(host.kernel().clock_now() as i64));
-        if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
-            lolo.ran.clear();
-        }
-        drop(host.drain_completions());
-        Ok(())
     }
 }
 
@@ -1569,20 +1565,14 @@ impl Host {
         ran
     }
 
-    /// The tick timer's pass (P-058 L4): each due tick is sent to the program's mailbox as a message of its own, in the
-    /// order found, and reported as an owner's message is once its dispatch ends (`RuntimeKernel::send_due_tick`).
-    pub fn send_due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) {
-        for (trait_name, tick) in self.due_ticks(now_ms, calendar) {
-            if self.kernel.tick_runs(&trait_name, &tick) {
-                self.kernel.send_due_tick(&trait_name, &tick);
-            }
-        }
-    }
-
     /// The ticks the kernel's clock has due at `now_ms` ([`RuntimeKernel::due_ticks_at`]); none while a `.lolo` kernel runs
     /// this host's ticks, which holds each that runs instead.
     fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(String, String)> {
-        let due = self.kernel.due_ticks_at(now_ms, || calendar);
+        self.hold_for_lolo(self.kernel.due_ticks_at(now_ms, || calendar))
+    }
+
+    /// `due` unchanged, or nothing while a `.lolo` kernel runs this host's ticks: each is held once instead.
+    fn hold_for_lolo(&self, due: Vec<(String, String)>) -> Vec<(String, String)> {
         if let Some(lolo) = self.lolo_ticks.lock().as_mut() {
             for (trait_name, tick) in due {
                 if lolo.held.insert((trait_name.clone(), tick.clone())) {
@@ -2473,9 +2463,10 @@ mod tests {
     fn expiring_guest(expiry: Option<std::time::Duration>) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
         let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
+        // The guest's kernel keeps its own clock, which wakes at the quiet session's expiry (EXEC-DIST-9).
+        guest.kernel().keep_guest_clock(Arc::new(|_due: Vec<(String, String)>| {}));
         drop(guest.kernel().program_turn().admit_request(Some("tab-a"), true, false).expect("a mount sets a fresh session up"));
         std::thread::sleep(std::time::Duration::from_millis(60));
-        guest.tick_pass().expect("the guest's tick pass");
         guest
     }
 
@@ -3615,8 +3606,11 @@ mod tests {
         runtime.register_schema(ticking_program()).unwrap();
         runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
         runtime.tap_completions();
-        runtime.send_due_ticks(0, noon());
-        runtime.send_due_ticks(1000, noon());
+        for now in [0, 1000] {
+            for (trait_name, tick) in runtime.due_ticks(now, noon()) {
+                runtime.kernel.send_due_tick(&trait_name, &tick);
+            }
+        }
         let beats = || -> Vec<f64> {
             runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect()
         };
@@ -5016,13 +5010,11 @@ mod tests {
         serde_json::json!({ "name": "Beat", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "beats", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] })
     }
 
-    // P-058 L4, G-ORBITAL-CORE-290: an unwatched guest's tick pass sends each due tick to the guest kernel's mailbox as a
-    // message of its own, which parks on a call it must wait for. Red under the pass that ran every due tick in place
-    // inside its own message, which cannot park, so a tick whose store call had to wait was refused on the box.
+    // P-058 L4, G-ORBITAL-CORE-290: a guest's kernel keeps its own clock (loose5/9): each due tick goes to the guest
+    // kernel's mailbox as a message of its own, which parks on a call it must wait for.
     #[test]
     fn an_unwatched_guests_due_tick_is_a_message_of_the_guests_kernel() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost;
-        use orbital_core::runtime::kernel::owners::GuestTickSent;
         use orbital_core::runtime::kernel::schedule::Schedule;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(row_ticking_program(stored_beats(), false)).unwrap()).unwrap();
@@ -5031,22 +5023,32 @@ mod tests {
         schedule.run_free();
         host.kernel.follow_schedule(schedule.clone(), "guest");
         let guest: Arc<dyn GuestHost> = Arc::new(GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) });
-        let until = |what: &str, ready: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !ready() {
-                assert!(std::time::Instant::now() < deadline, "never reached: {what}");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        };
-        let passes = || schedule.passed().iter().filter(|point| point.starts_with("guest:message:guest-tick-pass")).count();
-        assert_eq!(host.kernel.send_guest_tick_pass("g", &guest), GuestTickSent::Sent, "the first pass only captures the clock");
-        until("the first pass ran", &|| passes() == 1 && !host.kernel.owner_work_in_flight());
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert_eq!(host.kernel.send_guest_tick_pass("g", &guest), GuestTickSent::Sent);
+        let hooked = Arc::clone(&guest);
+        host.kernel.keep_guest_clock(Arc::new(move |due| hooked.due(due)));
         let logs = || host.persistence.list("Log").unwrap().len();
-        until("the due tick ran as the guest kernel's message", &|| {
-            schedule.passed().iter().any(|point| point == "guest:message:due-tick:Pulse:beat") && logs() == 1 && !host.kernel.owner_work_in_flight()
-        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !(schedule.passed().iter().any(|point| point == "guest:message:due-tick:Pulse:beat") && logs() == 1 && !host.kernel.owner_work_in_flight()) {
+            assert!(std::time::Instant::now() < deadline, "the due tick never ran as the guest kernel's message");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        host.kernel.stop_clock();
+    }
+
+    // A `.lolo`-driven guest's `due` holds each tick for its kernel to run and sends none: a tick is held once while its leg is open.
+    #[test]
+    fn a_lolo_driven_guests_due_holds_the_tick_and_sends_none() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(serde_json::from_value(row_ticking_program(stored_beats(), false)).unwrap()).unwrap();
+        host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
+        guest.drive_by_lolo().unwrap();
+        let due = vec![("Pulse".to_string(), "beat".to_string())];
+        guest.due(due.clone());
+        guest.due(due);
+        assert!(!host.kernel.owner_work_in_flight(), "nothing was sent to the guest kernel");
+        assert!(host.persistence.list("Log").unwrap().is_empty(), "a held tick ran nothing");
+        assert_eq!(guest.take_parked_runs().len(), 1, "the tick is handed out once");
     }
 
     #[test]
