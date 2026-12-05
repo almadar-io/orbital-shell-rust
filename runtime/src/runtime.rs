@@ -121,7 +121,8 @@ impl SelfSubstrate {
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
         let posted = Posted { origin: asker.client().or(asker.session()).map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())) };
         Box::new(move || {
-            let _session = this.shared().zip(session).map(|(runtime, session)| runtime.kernel.enter_session(&session));
+            let runtime = this.shared();
+            let _turn = runtime.as_ref().zip(session.as_deref()).map(|(runtime, session)| runtime.kernel.host_turn(Some(session)));
             this.run_for(&posted, &op, &args)
         })
     }
@@ -433,7 +434,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let (owned_trait, owned_row, owned_event, owned_tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart =
             Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref()));
-        let outcomes = host.finish_guest_by(start, &posted, None, true, Some((trait_name, event))).map_err(|e| e.to_string())?;
+        let outcomes = host.finish_guest_by(start, &posted, None, false, Some((trait_name, event))).map_err(|e| e.to_string())?;
         if let Some(leg) = leg {
             let mut legs = host.legs.lock();
             let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
