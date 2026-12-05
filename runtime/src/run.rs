@@ -431,7 +431,6 @@ mod tests {
         let host = shared_worker_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
-            let _tab = host.kernel().enter_session("tab-1");
             host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
         }
         assert_eq!(state(&host, "Worker").as_deref(), Some("worked"), "the boot instance heard GO");
@@ -442,7 +441,6 @@ mod tests {
         let host = shared_worker_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
-            let _tab = host.kernel().enter_session("tab-1");
             host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
             assert_eq!(state_in(&host, Some("tab-1"), "Binder").as_deref(), Some("bound"), "the viewer's own instance stepped");
         }
@@ -454,7 +452,6 @@ mod tests {
         let host = shared_worker_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
-            let _tab = host.kernel().enter_session("tab-1");
             host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "INIT", orbital_core::Value::Null).unwrap();
         }
         assert_eq!(state(&host, "Worker").as_deref(), Some("ready"), "an INIT of the route trait reaches no boot trait");

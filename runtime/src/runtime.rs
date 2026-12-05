@@ -3185,7 +3185,6 @@ mod tests {
         let (inner, id) = (Arc::clone(&runtime), viewer.to_string());
         std::thread::spawn(move || {
             sign_in(&inner, &id, &id);
-            let _session = inner.kernel.enter_session(&id);
             let ran = inner.dispatch_continuing(Some(&id), "Agent", "default", "GO", Value::Null, None, None).map(|_| ());
             let _ = tx.send(ran.map(|()| inner.kernel.host_turn(Some(&id)).snapshot_trait("Agent", Some("default"))));
         });
@@ -6391,7 +6390,6 @@ mod tests {
         runtime.register_schema(opener).unwrap();
         // A browser tab's session subscribes, as the catalog's does: every item must come back into that session.
         {
-            let _tab = runtime.kernel.enter_session("tab-t");
             runtime.dispatch(Some("tab-t"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": program })).unwrap()).unwrap();
         }
         std::thread::sleep(wait);
