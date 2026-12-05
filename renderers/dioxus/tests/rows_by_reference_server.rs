@@ -18,7 +18,8 @@ fn schema() -> OrbitalSchema {
             "entity": {
                 "name": "Ticket", "persistence": "persistent",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "owner", "type": "string" }],
-                "read_policy": ["!=", ["object/get", "@entity", "owner"], "u2"]
+                "read_policy": ["!=", ["object/get", "@entity", "owner"], "u2"],
+                "access_waivers": { "update_anyone": true }
             },
             "traits": [{
                 "name": "Tickets", "linkedEntity": "Ticket",
