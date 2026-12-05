@@ -2001,10 +2001,12 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<ProcessEventResult, HostError> {
-        let turn = self.kernel.host_turn(session);
-        turn
-            .process_event(trait_name, Some(entity_id), event_name, payload)
-            .map_err(host_error)
+        let outcomes = self.dispatch_continuing_for(&Posted::default().in_session(session), trait_name, entity_id, event_name, payload, None, None)?;
+        outcomes
+            .into_iter()
+            .next()
+            .map(|(_, result)| result)
+            .ok_or_else(|| HostError::Configuration(format!("dispatching {event_name} to {trait_name} answered no outcome")))
     }
 
     /// An inbound delivery (`/api/hooks/<name>`): the kernel decides whether the name is served, runs
