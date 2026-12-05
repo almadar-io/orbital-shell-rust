@@ -4927,13 +4927,11 @@ mod tests {
             guest.drive_by_lolo().unwrap();
         }
         host.sink.complete(&site, "k1", Ok(Value::Null));
-        if !lolo {
-            // A served program's completion is a message to its owner: read what it did once that work has drained.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while host.kernel.owner_work_in_flight() {
-                assert!(std::time::Instant::now() < deadline, "the native completion's owner work never drained");
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+        // A completion is a message to its owner on either kernel (P-058 W19b A3): read what it did once that work drained.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while host.kernel.owner_work_in_flight() {
+            assert!(std::time::Instant::now() < deadline, "the completion's owner work never drained");
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if lolo {
             let runs: Vec<serde_json::Value> = guest.take_parked_runs().iter().map(orbital_core::json_value::value_to_json).collect();
@@ -5218,6 +5216,11 @@ mod tests {
             emit: orbital_core::runtime::resumable::CallRoutes { success: Some("INIT".to_string()), ..Default::default() },
         };
         host.sink.complete(&site, "k1", Ok(Value::Null));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while host.kernel.owner_work_in_flight() {
+            assert!(std::time::Instant::now() < deadline, "the completion's owner work never drained");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let handles = |runs: Vec<Value>| runs.iter().map(|r| orbital_core::json_value::value_to_json(r)["run"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let first = handles(guest.take_parked_runs());
         assert_eq!(first.len(), 2, "the due tick and the held completion: {first:?}");
@@ -5269,6 +5272,11 @@ mod tests {
         };
         guest.drive_by_lolo().unwrap();
         host.sink.complete(&site, "k1", Ok(Value::Null));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while host.kernel.owner_work_in_flight() {
+            assert!(std::time::Instant::now() < deadline, "the completion's owner work never drained");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let runs: Vec<serde_json::Value> = guest.take_parked_runs().iter().map(orbital_core::json_value::value_to_json).collect();
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "run": runs[0]["run"] })).unwrap() else { panic!() };
         let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&Value::Null, &options).map_err(|f| f.message).unwrap());
