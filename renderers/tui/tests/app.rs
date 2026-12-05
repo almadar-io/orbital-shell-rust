@@ -189,7 +189,6 @@ mod rows_by_reference {
     use super::*;
     use orbital_core::client::bridge::KernelBridge;
     use orbital_core::client::client_core::ClientCore;
-    use orbital_core::client::client_kernel::ClientKernel;
     use orbital_core::runtime::row_query::{row_set_marker, RowSetRef};
     use serde_json::json;
 
@@ -224,15 +223,16 @@ mod rows_by_reference {
         serde_json::from_value(json!({ "id": id, "title": title, "owner": owner })).unwrap()
     }
 
-    fn app() -> (TuiApp, Arc<ClientKernel>) {
+    fn app() -> TuiApp {
         let schema = schema();
         let server = KernelBridge::new(schema.clone()).unwrap();
         server
             .seed("Ticket", vec![row("t1", "alpha-row", "u1")])
             .unwrap();
         let bridge: Arc<dyn ServerBridge> = Arc::new(server);
-        let kernel = Arc::new(ClientKernel::new(schema.clone(), Some(bridge)).unwrap());
-        kernel
+        let core = ClientCore::new(schema, Some(bridge));
+        core.kernel()
+            .unwrap()
             .seed(
                 "Ticket",
                 vec![
@@ -242,11 +242,7 @@ mod rows_by_reference {
                 ],
             )
             .unwrap();
-        let app = TuiApp::with_core(
-            ClientCore::with_client_kernel(schema, kernel.clone()),
-            Vec::new(),
-        );
-        (app, kernel)
+        TuiApp::with_core(core, Vec::new())
     }
 
     fn list_all(app: &mut TuiApp) {
@@ -265,7 +261,7 @@ mod rows_by_reference {
 
     #[test]
     fn a_marker_paints_the_rows_the_kernel_resolves_and_a_hidden_row_is_omitted() {
-        let (mut app, _) = app();
+        let mut app = app();
         list_all(&mut app);
         let text = app.render_to_text(80, 12).unwrap();
         assert!(
@@ -281,11 +277,13 @@ mod rows_by_reference {
 
     #[test]
     fn a_rows_changed_repaint_re_resolves_the_reference() {
-        let (mut app, kernel) = app();
+        let mut app = app();
         list_all(&mut app);
         assert!(app.render_to_text(80, 12).unwrap().contains("alpha-row"));
         // the server runs the persist; the row it wrote reaches the client's rows before the repaint paints
-        kernel
+        app.core()
+            .kernel()
+            .unwrap()
             .seed("Ticket", vec![row("t1", "renamed", "u1")])
             .unwrap();
         app.send_event("RENAME", orbital_core::Value::Null);
@@ -299,7 +297,7 @@ mod rows_by_reference {
 
     #[test]
     fn control_a_slot_without_a_marker_paints_as_before() {
-        let (mut app, _) = app();
+        let mut app = app();
         app.send_event("OTHER", orbital_core::Value::Null);
         assert!(app.render_to_text(80, 12).unwrap().contains("plain"));
     }

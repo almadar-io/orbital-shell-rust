@@ -6,7 +6,6 @@ use crossterm::terminal::{
 use crossterm::ExecutableCommand;
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
 use orbital_core::client::client_core::ClientCore;
-use orbital_core::client::client_kernel::ClientKernel;
 use orbital_core::client::http::SyncServerBridge;
 use orbital_core::OrbitalSchema;
 use ratatui::backend::CrosstermBackend;
@@ -96,14 +95,7 @@ impl TuiApp {
         renderers: Vec<Box<dyn PatternRenderer>>,
     ) -> anyhow::Result<Self> {
         info!(schema = %schema.name, "Creating TUI app");
-        let core = match bridge {
-            Some(bridge) => {
-                let kernel = ClientKernel::new(schema.clone(), Some(bridge))
-                    .map_err(|e| anyhow::anyhow!("client kernel: {e}"))?;
-                ClientCore::with_client_kernel(schema, Arc::new(kernel))
-            }
-            None => ClientCore::new(schema, None),
-        };
+        let core = ClientCore::new(schema, bridge);
         Ok(Self::with_core(core, renderers))
     }
 }

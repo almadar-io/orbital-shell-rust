@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
-use orbital_core::client::ClientKernel;
+use orbital_core::client::client_kernel::FileKept;
+use orbital_core::runtime::LazySource;
 use orbital_core::{OrbitalSchema, Value};
 
 use crate::app::{AppState, APP};
@@ -25,13 +26,19 @@ pub const NS: &str = "almadar::ui_wasm_dioxus";
 pub fn mount_core(schema_json: &str) -> Result<(usize, usize), String> {
     let schema = orbital_core::schema::parse_schema(schema_json)
         .map_err(|e| format!("parse schema: {e}"))?;
-    mount_schema(schema)
+    mount_schema(schema, None, None)
 }
 
 /// [`mount_core`] of a program the host already parsed.
-pub fn mount_schema(schema: OrbitalSchema) -> Result<(usize, usize), String> {
+/// `lazy` is where the program's lazy pages are read from (EXEC-LOAD-2); `keep` remembers the viewer's identity and
+/// locale across restarts (native desktop only).
+pub fn mount_schema(
+    schema: OrbitalSchema,
+    lazy: Option<Arc<dyn LazySource>>,
+    keep: Option<Arc<FileKept>>,
+) -> Result<(usize, usize), String> {
     let server = KernelBridge::new(schema.clone()).map_err(|e| format!("server bridge: {e}"))?;
-    Ok(mount_circuit(client_circuit(schema, Arc::new(server))?))
+    Ok(mount_circuit(client_circuit(schema, Arc::new(server), lazy, keep)))
 }
 
 /// [`mount_core`] over a caller's bridge (a live server, or a seeded kernel): the circuit is a client-role kernel
@@ -39,16 +46,22 @@ pub fn mount_schema(schema: OrbitalSchema) -> Result<(usize, usize), String> {
 pub fn mount(
     schema: OrbitalSchema,
     bridge: Arc<dyn ServerBridge>,
+    lazy: Option<Arc<dyn LazySource>>,
 ) -> Result<(usize, usize), String> {
-    Ok(mount_circuit(client_circuit(schema, bridge)?))
+    Ok(mount_circuit(client_circuit(schema, bridge, lazy, None)))
 }
 
 fn client_circuit(
     schema: OrbitalSchema,
     bridge: Arc<dyn ServerBridge>,
-) -> Result<ClientCore, String> {
-    let kernel = ClientKernel::new(schema.clone(), Some(bridge)).map_err(|e| e.to_string())?;
-    Ok(ClientCore::with_client_kernel(schema, Arc::new(kernel)))
+    lazy: Option<Arc<dyn LazySource>>,
+    keep: Option<Arc<FileKept>>,
+) -> ClientCore {
+    let core = ClientCore::reading(schema, Some(bridge), lazy);
+    match keep {
+        Some(keeper) => core.keeping(keeper),
+        None => core,
+    }
 }
 
 /// Install a server-backed circuit before its first INIT. The native root starts
@@ -57,8 +70,10 @@ fn client_circuit(
 pub fn mount_remote(
     schema: OrbitalSchema,
     bridge: Arc<dyn ServerBridge>,
+    lazy: Option<Arc<dyn LazySource>>,
+    keep: Option<Arc<FileKept>>,
 ) -> Result<(usize, usize), String> {
-    let core = client_circuit(schema, bridge)?;
+    let core = client_circuit(schema, bridge, lazy, keep);
     let trait_count = core.schema.orbitals.iter().map(|o| o.traits.len()).sum();
     let orbital_count = core.schema.orbitals.len();
     let registry = crate::registry::default_registry();
@@ -73,12 +88,13 @@ pub fn mount_remote(
 }
 
 /// Mount a circuit the caller already wired. A core built with a client-role kernel
-/// ([`ClientCore::with_client_kernel`]) is the one that resolves row-set markers at paint.
+/// ([`ClientCore::reading`]) is the one that resolves row-set markers at paint.
 pub fn mount_circuit(mut core: ClientCore) -> (usize, usize) {
     let trait_count: usize = core.schema.orbitals.iter().map(|o| o.traits.len()).sum();
     let orbital_count = core.schema.orbitals.len();
 
-    core.mount_page_blocking();
+    core.start(None);
+    core.run_blocking();
     core.settle(8);
     tracing::info!(
         target: NS,

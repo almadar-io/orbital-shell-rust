@@ -174,7 +174,6 @@ impl TuiApp {
 
     fn mount(&mut self) {
         if !self.core.is_online() {
-            self.core.handle_offline_event("INIT");
             self.core.status_message = Some((
                 "Offline mode: Connect to server for full functionality".to_string(),
                 true,
@@ -182,7 +181,8 @@ impl TuiApp {
             return;
         }
         self.timed("INIT", |core| {
-            core.mount_page_blocking();
+            core.start(None);
+            core.run_blocking();
         });
     }
 
@@ -229,18 +229,14 @@ impl TuiApp {
             let Some((event, payload)) = host_ask_route(&completion, &refused) else {
                 continue;
             };
-            let Some(kernel) = self.core.client_kernel.clone() else {
-                self.core.status_message = Some((message, true));
-                continue;
-            };
-            match self
+            if self
                 .core
-                .begin_host_completion(&completion, &event, payload)
+                .post_host_completion(&completion, &event, payload)
+                .is_some()
             {
-                Ok(begun) => self.core.finish_control(&begun, kernel.settle(&begun)),
-                Err(error) => {
-                    self.core.status_message = Some((format!("{message}: {error}"), true));
-                }
+                self.core.run_blocking();
+            } else {
+                self.core.status_message = Some((message, true));
             }
         }
     }
@@ -248,7 +244,6 @@ impl TuiApp {
     /// Dispatch `event` as the active trait.
     pub fn send_event(&mut self, event: &str, payload: Value) {
         if !self.core.is_online() {
-            self.core.handle_offline_event(event);
             self.core.status_message =
                 Some((format!("Cannot execute '{}' in offline mode", event), true));
             return;
@@ -311,7 +306,7 @@ impl TuiApp {
     fn switch_orbital(&mut self, idx: usize) {
         self.core.set_orbital(idx);
         self.core.form_data.clear();
-        self.mount();
+        self.timed("INIT", |core| core.init_all_traits_blocking());
     }
 
     /// Draw one frame.

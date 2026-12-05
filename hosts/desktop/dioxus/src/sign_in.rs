@@ -333,11 +333,11 @@ pub mod desktop {
         }
     }
 
-    /// Keep `kernel`'s bearer current from `refresh_token` until a renewal fails or the viewer signs out
+    /// Keep `bridge`'s bearer current from `refresh_token` until a renewal fails or the viewer signs out
     /// (`signed_in` turns false): each round sleeps until shortly before the token expires, renews and re-stores.
     pub fn keep_fresh(
         site: String,
-        kernel: std::sync::Arc<orbital_core::client::client_kernel::ClientKernel>,
+        bridge: std::sync::Arc<dyn orbital_core::client::bridge::ServerBridge>,
         mut tokens: DeviceTokens,
         signed_in: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -352,14 +352,14 @@ pub mod desktop {
             match renew(&site, &tokens.refresh_token) {
                 Ok(renewed) => {
                     tokens = renewed.tokens;
-                    kernel.set_bearer(Some(tokens.id_token.clone()));
+                    bridge.set_bearer(Some(tokens.id_token.clone()));
                     if let Err(error) = remember(&site, &tokens.refresh_token) {
                         tracing::error!(%error, "sign-in: the renewed refresh token was not kept");
                     }
                 }
                 Err(error) => {
                     tracing::error!(%error, "sign-in: renewal failed; the viewer is signed out");
-                    kernel.set_bearer(None);
+                    bridge.set_bearer(None);
                     return;
                 }
             }

@@ -65,6 +65,17 @@ pub fn register_bundled_files(list: &str, read: impl Fn(&str) -> Result<Vec<u8>,
     Ok(bundled.files.len())
 }
 
+/// The file a restarted app reads the viewer's identity and locale from: `<home>/.almadar/native/<program>/kept.json`.
+fn kept_file(program: &str) -> Option<std::sync::Arc<orbital_core::client::client_kernel::FileKept>> {
+    let home = std::env::var_os("HOME")?;
+    let folder: String = program
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let path = std::path::Path::new(&home).join(".almadar").join("native").join(folder).join("kept.json");
+    Some(std::sync::Arc::new(orbital_core::client::client_kernel::FileKept::at(path)))
+}
+
 /// Mount a schema and open the native window. Blocks on the winit event loop
 /// until the window closes. `css_texts` are stylesheet contents (already read
 /// from disk by the caller — no path knowledge here); `title` labels the
@@ -76,10 +87,8 @@ pub fn start(
     css_texts: Vec<String>,
     title: &str,
 ) -> Result<(), String> {
-    let (orbitals, traits) = shell::mount_schema(schema)?;
-    if let Some(source) = lazy {
-        shell::with_core(|core| core.set_lazy_source(source))?;
-    }
+    let keep = kept_file(&schema.name);
+    let (orbitals, traits) = shell::mount_schema(schema, lazy, keep)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native mount");
     open_window(css_texts, title);
     Ok(())
@@ -95,10 +104,8 @@ pub fn start_server(
     title: &str,
 ) -> Result<(), String> {
     let bridge = Arc::new(orbital_core::client::SyncServerBridge::new(server_url));
-    let (orbitals, traits) = shell::mount_remote(schema, bridge)?;
-    if let Some(source) = lazy {
-        shell::with_core(|core| core.set_lazy_source(source))?;
-    }
+    let keep = kept_file(&schema.name);
+    let (orbitals, traits) = shell::mount_remote(schema, bridge, lazy, keep)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native server mount");
     open_window(css_texts, title);
     Ok(())

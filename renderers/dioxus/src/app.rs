@@ -12,6 +12,7 @@ use crate::recurse;
 use crate::registry::DioxusPatternRegistry;
 use crate::renderer::{DioxusView, EventSink, NavigationSink};
 use dioxus::prelude::*;
+use orbital_core::client::client_kernel::ClientIn;
 use orbital_core::client::helpers::{resolve_row_set_markers, SlotContent};
 use orbital_core::runtime::theme::resolve_preset_key;
 use orbital_core::{slot_role, SlotRole, ThemeMode, ThemePresets, Value, ValueMap};
@@ -43,173 +44,80 @@ fn bump(mut version: Signal<u32>) {
 }
 
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-fn remote_mount(version: Signal<u32>) {
-    let begun = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        kernel.open_feed();
-        match state.core.begin_mount_page() {
-            Ok(begun) => Some((kernel, begun)),
-            Err(error) => {
-                tracing::error!(target: "almadar::client", %error, "remote mount refused");
-                state.core.fail_mount(error.to_string());
-                state.core.status_message = Some((format!("Error: {error}"), true));
-                None
+fn pump(version: Signal<u32>) {
+    for _ in 0..8 {
+        let (calls, bridge, painted, queued) = APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(state) = borrow.as_mut() else {
+                return (Vec::new(), None, false, false);
+            };
+            let calls = state.core.run();
+            let events = std::mem::take(&mut state.core.pending_events);
+            let queued = !events.is_empty();
+            for (event, origin, payload) in events {
+                state.core.post_control(&event, origin.as_deref(), payload);
+            }
+            (calls, state.core.bridge(), state.core.take_painted(), queued)
+        });
+        if painted {
+            bump(version);
+        }
+        if let Some(bridge) = bridge {
+            for call in calls {
+                let bridge = bridge.clone();
+                spawn_server_leg(
+                    move || call.call(bridge.as_ref()),
+                    move |answer| {
+                        APP.with(|cell| {
+                            if let Some(state) = cell.borrow_mut().as_mut() {
+                                state.core.answer(answer);
+                            }
+                        });
+                        pump(version);
+                    },
+                );
             }
         }
-    });
-    let Some((kernel, begun)) = begun else { return };
-    let awaiting = if begun.has_legs() {
-        APP.with(|cell| {
-            cell.borrow_mut().as_mut().and_then(|state| {
-                state
-                    .core
-                    .begin_awaiting(&begun.awaiting(), web_time::Instant::now())
-            })
-        })
-    } else {
-        None
-    };
-    bump(version);
-    tracing::info!(target: "almadar::client", server_legs = begun.has_legs(), "remote mount begun");
-    remote_followups(version);
-    if !begun.has_legs() {
-        APP.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_mut() {
-                state.core.finish_mount_page(begun.settle(&kernel));
-            }
-        });
-        bump(version);
-        remote_followups(version);
-        return;
+        if !queued {
+            break;
+        }
     }
-    spawn_server_leg(
-        move || begun.settle(&kernel),
-        move |result| {
-            if let Err(error) = &result {
-                tracing::error!(target: "almadar::client", %error, "remote mount failed");
-            }
-            if let Ok(response) = &result {
-                tracing::info!(target: "almadar::client", success = response.success, emitted = response.emitted_events.len(), paints = response.client_effects_by_trait.as_ref().map_or(0, Vec::len), "remote mount settled");
-            }
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Some(token) = awaiting {
-                        state.core.end_awaiting(token);
-                    }
-                    state.core.finish_mount_page(result);
-                }
-            });
-            bump(version);
-            remote_followups(version);
-        },
-    );
+}
+
+#[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+fn remote_mount(version: Signal<u32>) {
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.core.start(None);
+        }
+    });
+    tracing::info!(target: "almadar::client", "remote mount begun");
+    pump(version);
 }
 
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 fn remote_control(event: String, source: Option<String>, payload: Value, version: Signal<u32>) {
-    let begun = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        match state.core.begin_control(&event, source.as_deref(), payload) {
-            Ok(begun) => Some((kernel, begun)),
-            Err(error) => {
-                tracing::error!(target: "almadar::client", %error, "remote control refused");
-                state.core.status_message = Some((format!("Error: {error}"), true));
-                None
-            }
-        }
+    let posted = APP.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|state| state.core.post_control(&event, source.as_deref(), payload))
     });
-    let Some((kernel, begun)) = begun else { return };
-    let awaiting = if begun.has_legs() {
-        APP.with(|cell| {
-            cell.borrow_mut().as_mut().and_then(|state| {
-                state
-                    .core
-                    .begin_awaiting(begun.awaiting(), web_time::Instant::now())
-            })
-        })
-    } else {
-        None
-    };
-    bump(version);
-    remote_followups(version);
-    if !begun.has_legs() {
-        APP.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_mut() {
-                state.core.finish_control(&begun, kernel.settle(&begun));
-            }
-        });
-        remote_followups(version);
+    if posted.is_none() {
+        tracing::error!(target: "almadar::client", %event, "remote control refused: no circuit");
         return;
     }
-    spawn_server_leg(
-        move || {
-            let result = kernel.settle(&begun);
-            (begun, result)
-        },
-        move |(begun, result)| {
-            if let Err(error) = &result {
-                tracing::error!(target: "almadar::client", %error, "remote control failed");
-            }
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Some(token) = awaiting {
-                        state.core.end_awaiting(token);
-                    }
-                    state.core.finish_control(&begun, result);
-                }
-            });
-            bump(version);
-            remote_followups(version);
-        },
-    );
-}
-
-#[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-fn remote_followups(version: Signal<u32>) {
-    if REMOTE_PUMPING.with(|pumping| pumping.replace(true)) {
-        return;
-    }
-    for _ in 0..8 {
-        let (navigate, events) = APP.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let Some(state) = borrow.as_mut() else {
-                return (false, Vec::new());
-            };
-            (
-                state.core.needs_page_mount(),
-                std::mem::take(&mut state.core.pending_events),
-            )
-        });
-        if !navigate && events.is_empty() {
-            break;
-        }
-        tracing::info!(target: "almadar::client", navigate, events = events.len(), "remote followups");
-        if navigate {
-            remote_mount(version);
-        }
-        for (event, source, payload) in events {
-            remote_control(event, source, payload, version);
-        }
-    }
-    REMOTE_PUMPING.with(|pumping| pumping.set(false));
+    pump(version);
 }
 
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 fn remote_frame(version: Signal<u32>) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     mobile_identity_events(version);
-    let heard = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        borrow.as_mut().is_some_and(|state| state.core.drain_host_feed())
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.core.wake_if_due();
+        }
     });
-    if heard {
-        bump(version);
-        remote_followups(version);
-    }
     if APP.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -217,57 +125,7 @@ fn remote_frame(version: Signal<u32>) {
     }) {
         bump(version);
     }
-    let begun = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        match state.core.begin_frame() {
-            Ok(Some(begun)) => Some((kernel, begun)),
-            Ok(None) => None,
-            Err(error) => {
-                state.core.finish_frame(Err(error));
-                None
-            }
-        }
-    });
-    let Some((kernel, begun)) = begun else { return };
-    let awaiting = if begun.has_legs() {
-        APP.with(|cell| {
-            cell.borrow_mut().as_mut().and_then(|state| {
-                state
-                    .core
-                    .begin_awaiting(&begun.awaiting(), web_time::Instant::now())
-            })
-        })
-    } else {
-        None
-    };
-    bump(version);
-    remote_followups(version);
-    if !begun.has_legs() {
-        APP.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_mut() {
-                state.core.finish_frame(kernel.settle_frame(&begun));
-            }
-        });
-        remote_followups(version);
-        return;
-    }
-    spawn_server_leg(
-        move || kernel.settle_frame(&begun),
-        move |result| {
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Some(token) = awaiting {
-                        state.core.end_awaiting(token);
-                    }
-                    state.core.finish_frame(result);
-                }
-            });
-            bump(version);
-            remote_followups(version);
-        },
-    );
+    pump(version);
 }
 
 /// Everything a running Dioxus Orbital app needs: the shared circuit and the
@@ -402,55 +260,29 @@ fn answer_host_ask(
         Err(error) => HostAskOutcome::Refused { error: error.error, kind: error.kind.to_string() },
     };
     let Some((event, payload)) = host_ask_route(&completion, &outcome) else { return };
-    let begun = APP.with(|cell| {
+    let posted = APP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        match state
-            .core
-            .begin_host_completion(&completion, &event, payload)
-        {
-            Ok(begun) => Some((kernel, begun, state.remote)),
-            Err(error) => {
-                tracing::error!(%error, op = %ask.op, "host-ask return refused");
-                None
-            }
-        }
+        let number = state.core.post_host_completion(&completion, &event, payload)?;
+        Some((number, state.remote))
     });
-    let Some((kernel, begun, remote)) = begun else {
+    let Some((_, remote)) = posted else {
+        tracing::error!(op = %ask.op, "host-ask return refused: no circuit");
         return;
     };
-    bump(version);
     #[cfg(feature = "native-http")]
-    if remote && begun.has_legs() {
-        spawn_server_leg(
-            move || {
-                let result = kernel.settle(&begun);
-                (begun, result)
-            },
-            move |(begun, result)| {
-                APP.with(|cell| {
-                    if let Some(state) = cell.borrow_mut().as_mut() {
-                        state.core.finish_control(&begun, result);
-                    }
-                });
-                bump(version);
-                remote_followups(version);
-            },
-        );
+    if remote {
+        pump(version);
         return;
     }
     #[cfg(not(feature = "native-http"))]
     let _ = remote;
-    let result = kernel.settle(&begun);
     APP.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
-            state.core.finish_control(&begun, result);
+            state.core.run_blocking();
         }
     });
     bump(version);
-    #[cfg(feature = "native-http")]
-    remote_followups(version);
 }
 
 /// `auth/sign-in { method: google }` and `auth/sign-out` on the desktop host: the browser hand-off and the keychain
@@ -462,8 +294,8 @@ fn desktop_identity_ask(ask: orbital_core::client::client_core::PendingHostAsk, 
         let error = HostAskFailure { kind: "unavailable", error: "this desktop app was started with no --sign-in-site".into() };
         return answer_host_ask(ask, Err(error), version);
     };
-    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.client_kernel.clone())) else {
-        let error = HostAskFailure { kind: "unavailable", error: "no client kernel to sign in".into() };
+    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge())) else {
+        let error = HostAskFailure { kind: "unavailable", error: "no server bridge to sign in".into() };
         return answer_host_ask(ask, Err(error), version);
     };
     if ask.op == "auth/sign-out" {
@@ -502,7 +334,7 @@ fn desktop_restore_sign_in() {
     use crate::sign_in::desktop;
     let Some(site) = desktop::site().map(str::to_string) else { return };
     let Some(refresh) = desktop::recall(&site) else { return };
-    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.client_kernel.clone())) else { return };
+    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge())) else { return };
     match desktop::renew(&site, &refresh) {
         Ok(renewed) => {
             kernel.set_bearer(Some(renewed.tokens.id_token.clone()));
@@ -556,7 +388,7 @@ fn mobile_identity_events(version: Signal<u32>) {
     if events.is_empty() {
         return;
     }
-    let kernel = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.client_kernel.clone()));
+    let kernel = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge()));
     for event in events {
         match event {
             SignInEvent::Token(token) => {
@@ -703,22 +535,20 @@ pub fn App() -> Element {
             let Some(state) = borrow.as_mut() else {
                 return false;
             };
-            state.core.navigate_to(&path, None);
+            state.core.post(ClientIn::Navigate { path, params: None, crumb: None });
             state.remote
         });
         #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
         if remote {
-            remote_mount(version);
+            pump(version);
             return;
         }
         #[cfg(not(all(feature = "native-http", not(target_arch = "wasm32"))))]
         let _ = remote;
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
-                if state.core.needs_page_mount() {
-                    state.core.mount_page_blocking();
-                    state.core.settle(8);
-                }
+                state.core.run_blocking();
+                state.core.settle(8);
             }
         });
         let next = version.peek().wrapping_add(1);
@@ -730,7 +560,7 @@ pub fn App() -> Element {
             let Some(state) = borrow.as_ref() else {
                 return false;
             };
-            if state.core.client_kernel.is_none() {
+            if state.core.kernel().is_none() {
                 return false;
             }
             let host_theme = THEME.with(|theme| theme.borrow().clone());
@@ -819,7 +649,7 @@ pub fn App() -> Element {
             viewport_width,
             canvas_theme: core.canvas_theme(),
             theme_mode: Some(theme_mode),
-            toggle_theme: core.client_kernel.as_ref().map(|_| toggle_theme),
+            toggle_theme: core.kernel().map(|_| toggle_theme),
         };
 
         let css_texts = CSS_TEXT.with(|c| c.borrow().clone());

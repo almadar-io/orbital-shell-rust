@@ -8,7 +8,7 @@
 //! (which is `&mut`-heavy and egui-shaped). Dioxus renderers are pure functions
 //! `props → Element`: they read entity/trait data from a read-only [`DioxusView`],
 //! emit user events through an [`EventSink`] (a `Callback` the root `App` wires
-//! into `ClientCore::send_event`), and recurse into children through the
+//! into `ClientCore::post_control`), and recurse into children through the
 //! [`DioxusPatternRegistry`] (no `ui_ptr`, no `&mut`). Nothing here touches the
 //! egui substrate — the shared `RenderContext` is left byte-identical.
 
@@ -70,7 +70,7 @@ pub struct DioxusView<'a> {
     /// The trait that authored the content currently being rendered — the source
     /// of any event a control here dispatches.
     pub source_trait: Option<String>,
-    /// Event sink wired by the root `App` into `ClientCore::send_event`.
+    /// Event sink wired by the root `App` into `ClientCore::post_control`, which posts the control to the kernel's port.
     pub sink: Option<EventSink>,
     pub source_sink: SourceSinkFactory,
     pub navigate: Option<NavigationSink>,

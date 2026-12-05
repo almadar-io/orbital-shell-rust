@@ -6,7 +6,7 @@ use orbital_client_dioxus::{offscreen, shell as dioxus};
 use orbital_client_tui::TuiApp;
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
 use orbital_core::client::client_core::ClientCore;
-use orbital_core::client::client_kernel::ClientKernel;
+use orbital_core::client::client_kernel::ClientIn;
 use orbital_core::client::http::SyncServerBridge;
 use orbital_core::client::render_probe::{GameCanvasOutcome, RenderTarget};
 use orbital_core::desktop_protocol::{CaptureViewport, DesktopProgram, DesktopReply, DesktopRequest, RENDERERS};
@@ -60,18 +60,9 @@ fn kernel(schema: &OrbitalSchema) -> Result<Arc<dyn ServerBridge>, String> {
     Ok(Arc::new(kernel))
 }
 
-/// The client-role circuit over `bridge`.
+/// The client-role circuit over `bridge`; the core paints a program the kernel refuses as an error-state.
 fn circuit(schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>) -> Result<ClientCore, String> {
-    // The kernel's refusal is painted as the web paints it (an error-state), not turned into a failed capture.
-    let kernel = match ClientKernel::new(schema.clone(), Some(bridge)) {
-        Ok(kernel) => kernel,
-        Err(refusal) => {
-            let mut core = ClientCore::new(schema.clone(), None);
-            core.refuse_circuit(refusal.to_string());
-            return Ok(core);
-        }
-    };
-    Ok(ClientCore::with_client_kernel(schema.clone(), Arc::new(kernel)))
+    Ok(ClientCore::reading(schema.clone(), Some(bridge), None))
 }
 
 /// One mounted app on one renderer: drive its circuit, capture what it shows.
@@ -152,9 +143,9 @@ fn screenshot_route(
     let mut surface = Surface::mount(renderer, &schema, bridge)?;
     let painted = surface.drive(|core| {
         // The window's first mount already opened the program's first page; another route is opened as navigation.
-        if core.page_mount_route().as_deref() != Some(route) {
-            core.navigate_to(route, None);
-            core.mount_page_blocking();
+        if core.page_path.as_deref() != Some(route) {
+            core.post(ClientIn::Location { path: route.to_string() });
+            core.run_blocking();
         }
         core.settle(8);
         // The window's frame loop: run frames until nothing ran and nothing awaits (bounded), as the app would paint.

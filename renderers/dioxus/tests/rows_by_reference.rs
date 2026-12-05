@@ -6,7 +6,6 @@ use orbital_client_dioxus::app::{painted_slot_contents, APP};
 use orbital_client_dioxus::shell::{mount_circuit, with_core};
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
 use orbital_core::client::client_core::ClientCore;
-use orbital_core::client::client_kernel::ClientKernel;
 use orbital_core::runtime::row_query::{row_set_marker, RowSetRef};
 use orbital_core::{OrbitalSchema, Value};
 use serde_json::json;
@@ -43,22 +42,25 @@ fn row(id: &str, title: &str, owner: &str) -> Value {
     serde_json::from_value(json!({ "id": id, "title": title, "owner": owner })).unwrap()
 }
 
-fn mount() -> Arc<ClientKernel> {
+fn seed_client(core: &ClientCore, rows: Vec<Value>) {
+    core.kernel().unwrap().seed("Ticket", rows).unwrap();
+}
+
+fn mount() {
     let schema = schema();
     let server = KernelBridge::new(schema.clone()).unwrap();
     server.seed("Ticket", vec![row("t1", "alpha-row", "u1")]).unwrap();
     let bridge: Arc<dyn ServerBridge> = Arc::new(server);
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), Some(bridge)).unwrap());
-    kernel.seed(
-        "Ticket",
+    let core = ClientCore::new(schema, Some(bridge));
+    seed_client(
+        &core,
         vec![
             row("t1", "alpha-row", "u1"),
             row("t2", "hidden-row", "u2"),
             row("t3", "gamma-row", "u1"),
         ],
-    ).unwrap();
-    mount_circuit(ClientCore::with_client_kernel(schema, kernel.clone()));
-    kernel
+    );
+    mount_circuit(core);
 }
 
 fn drive(event: &str, payload: Value) {
@@ -117,7 +119,7 @@ fn painted_items() -> Vec<String> {
 #[test]
 fn rows_by_reference_paint_resolved_hide_unreadable_rows_and_re_resolve_on_a_rows_changed_repaint()
 {
-    let kernel = mount();
+    mount();
     list_all();
     assert_eq!(
         painted_items(),
@@ -126,7 +128,7 @@ fn rows_by_reference_paint_resolved_hide_unreadable_rows_and_re_resolve_on_a_row
     );
 
     // the server runs the persist; the row it wrote reaches the client's rows before the repaint paints
-    kernel.seed("Ticket", vec![row("t1", "renamed", "u1")]).unwrap();
+    with_core(|core| seed_client(core, vec![row("t1", "renamed", "u1")])).unwrap();
     drive("RENAME", Value::Null);
     assert_eq!(
         painted_items(),
