@@ -3319,11 +3319,8 @@ mod tests {
     #[test]
     fn a_live_send_wakes_a_waiting_stream_so_its_item_arrives_at_once() {
         let runtime = idle_feed();
-        runtime.live_tx.send(LiveBroadcastItem::program_wide_completion(
-            vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }],
-            None,
-        )
-        .remove(0));
+        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+        live_send(&runtime.kernel, &runtime.live_tx, item);
         let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
         assert_eq!(entity["seen"], "DELTA", "a completion's program-wide emit reached the waiting stream well inside the pump's 5 s fallback: {entity}");
     }
@@ -5008,12 +5005,14 @@ mod tests {
         if lolo {
             guest.drive_by_lolo().unwrap();
         }
-        assert!(host.tick_pass(0, noon()).is_empty(), "the first pass only captures the clock");
-        let ran = host.tick_pass(1000, noon());
+        // The passes are on the process's monotonic clock, which the guest's own pass below reads.
+        let base = host.monotonic_ms();
+        assert!(host.tick_pass(base, noon()).is_empty(), "the first pass only captures the clock");
+        let ran = host.tick_pass(base + 1000, noon());
         let mut reported = ran.len();
         if lolo {
             assert!(ran.is_empty(), "a .lolo-driven host runs no tick itself");
-            assert_eq!(host.tick_pass(2000, noon()), Vec::new(), "a held tick is not held again while its leg is open");
+            assert_eq!(host.tick_pass(base + 2000, noon()), Vec::new(), "a held tick is not held again while its leg is open");
             let runs: Vec<serde_json::Value> = guest.take_parked_runs().iter().map(orbital_core::json_value::value_to_json).collect();
             assert_eq!(runs.len(), 1, "the due tick is handed out once: {runs:?}");
             assert_eq!((runs[0]["kind"].as_str(), runs[0]["trait"].as_str(), runs[0]["tick"].as_str()), (Some("tick"), Some("Pulse"), Some("beat")));
