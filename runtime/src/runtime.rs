@@ -417,10 +417,10 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         self.host.register_schema(schema).map_err(|e| e.to_string())
     }
 
-    fn mount(&self, route: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
+    fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
         host.kernel
-            .post_route_mount(&host.kernel.program_turn(), route_mount(route, None, seeds, None, payload), None, None, host.guest_post(false))
+            .post_route_mount(&host.kernel.program_turn(), route_mount(route, crumb, seeds, None, payload), None, None, host.guest_post(false))
             .wait()
             .map_err(|e| e.to_string())
     }
@@ -1070,11 +1070,7 @@ impl EntitySource for PersistenceEntitySource {
                 }
             }
         }
-        let mut data_with_id = data.clone();
-        if let Some(obj) = data_with_id.as_object_mut() {
-            obj.insert("id".to_string().into(), Value::string(id.to_string()));
-        }
-        self.adapter.create(entity_type, &data_with_id)
+        Err(format!("Entity not found: {entity_type}:{id}"))
     }
 
     fn query_page(&self, entity_type: &str, query: &RowQuery) -> QueryAnswer<RowPage> {
@@ -3926,11 +3922,35 @@ mod tests {
         assert_eq!(store.creates.load(Ordering::SeqCst), 0, "a failed update must not become a create");
         let control = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false });
         let source = PersistenceEntitySource::new(control.clone());
-        source.write("Beat", "fresh", &row(3.0)).expect("control: a write to an absent row creates it");
-        assert_eq!(control.creates.load(Ordering::SeqCst), 1, "control: the explicit absence creates");
         control.rows.create("Beat", &row(1.0)).unwrap();
         source.write("Beat", "r1", &row(4.0)).expect("control: a write to a present row updates it");
-        assert_eq!(control.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(control.creates.load(Ordering::SeqCst), 0, "control: an update of a present row writes it in place");
+    }
+
+    #[test]
+    fn an_update_of_a_row_that_does_not_exist_answers_not_found_and_creates_nothing() {
+        use orbital_core::runtime::entity_source::EntitySource as _;
+        use orbital_core::effects::executor::PersistenceHandler as _;
+        let row = |n: f64| -> Value { serde_json::from_value(serde_json::json!({ "id": "fresh", "n": n })).unwrap() };
+        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false });
+        let source = PersistenceEntitySource::new(store.clone());
+        let missing = source.write("Beat", "fresh", &row(3.0)).expect_err("an absent row is not updated");
+        assert_eq!(missing, "Entity not found: Beat:fresh");
+        assert_eq!(store.creates.load(Ordering::SeqCst), 0, "the host never turns an update into a create");
+        assert!(store.rows.list("Beat").unwrap().is_empty(), "nothing was created");
+    }
+
+    #[test]
+    fn control_an_update_of_an_existing_row_writes_it() {
+        use orbital_core::runtime::entity_source::EntitySource as _;
+        use orbital_core::effects::executor::PersistenceHandler as _;
+        let row = |n: f64| -> Value { serde_json::from_value(serde_json::json!({ "id": "r1", "n": n })).unwrap() };
+        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false });
+        store.rows.create("Beat", &row(1.0)).unwrap();
+        let source = PersistenceEntitySource::new(store.clone());
+        let written = source.write("Beat", "r1", &row(5.0)).expect("a present row updates");
+        assert_eq!(serde_json::to_value(&written).unwrap()["n"], 5.0);
+        assert_eq!(store.creates.load(Ordering::SeqCst), 0);
     }
 
     fn ask(runtime: &Host, op: &str, args: &[serde_json::Value]) -> Result<serde_json::Value, String> {
@@ -4985,6 +5005,31 @@ mod tests {
         let turn_a = plain.kernel.host_turn(Some("tab-d"));
         let got = serde_json::to_value(&turn_a.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone();
         assert_ne!(got, "Desk home", "control: a request with no crumb delivers none");
+    }
+
+    fn seeder_heard(runtime: &Host) -> serde_json::Value {
+        let turn = runtime.kernel.program_turn();
+        serde_json::to_value(&turn.snapshot_trait("Seeder", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["got"].clone()
+    }
+
+    #[test]
+    fn a_guest_mount_carries_the_navigates_crumb_to_the_mount_listener() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        let runtime = desk_hearing_mount("crumb");
+        let guest = GuestOf { host: Arc::clone(&runtime), live: Mutex::new(runtime.subscribe_live()) };
+        let seeds = [orbital_core::effects::MountSeed { r#trait: "Agent".to_string(), event: orbital_core::effects::LifecycleEvent::Init }];
+        guest.mount(Some("/desk"), Some("Desk home"), &seeds, Value::Null).expect("the guest mount runs");
+        assert_eq!(seeder_heard(&runtime), serde_json::json!("Desk home"),"the $MOUNT listener heard the crumb the navigate carried (G-ORB-646)");
+    }
+
+    #[test]
+    fn control_a_guest_mount_with_no_crumb_delivers_none() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        let runtime = desk_hearing_mount("crumb");
+        let guest = GuestOf { host: Arc::clone(&runtime), live: Mutex::new(runtime.subscribe_live()) };
+        let seeds = [orbital_core::effects::MountSeed { r#trait: "Agent".to_string(), event: orbital_core::effects::LifecycleEvent::Init }];
+        guest.mount(Some("/desk"), None, &seeds, Value::Null).expect("the guest mount runs");
+        assert_ne!(seeder_heard(&runtime), serde_json::json!("Desk home"),"control: no crumb in, none heard");
     }
 
     /// A `Seeder` whose `$MOUNT` listener writes a `Card` through a keyed self `program/dispatch` (a deferred ask whose

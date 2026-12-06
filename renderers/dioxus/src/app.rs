@@ -242,7 +242,8 @@ fn painted_trait_content_at(core: &ClientCore, now: web_time::Instant) -> ValueM
 }
 
 /// Why this host could not answer an ask, as the failure route's `kind` and `error` (EXEC-DIST-13).
-#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+#[derive(Debug)]
 pub(crate) struct HostAskFailure {
     pub kind: &'static str,
     pub error: String,
@@ -291,6 +292,117 @@ fn answer_host_ask(
         }
     });
     bump(version);
+}
+
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn invalid(error: &str) -> HostAskFailure {
+    HostAskFailure { kind: "invalid", error: error.to_string() }
+}
+
+/// The text of a base64 `data:` URL, which is the bytes the picked file holds; `None` for any other text.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn base64_data_url_body(content: &str) -> Option<&str> {
+    let (head, body) = content.strip_prefix("data:")?.split_once(',')?;
+    if !head.ends_with(";base64") {
+        return None;
+    }
+    let digits = body.trim_end_matches('=');
+    let padding = body.len() - digits.len();
+    (padding <= 2 && digits.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')).then_some(body)
+}
+
+/// `browser/read-file`: the bytes of a picked file value as the standard base64 of its data-URL content, `{ data, name,
+/// size, type }`; the host reads nothing else and does not interpret the content.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn read_file(args: &[Value]) -> Result<Value, HostAskFailure> {
+    let [file] = args else {
+        return Err(invalid("browser/read-file takes one picked file value"));
+    };
+    let Some(file) = file.as_object() else {
+        return Err(invalid("browser/read-file takes one picked file value"));
+    };
+    let text = |field: &str| file.get(field).and_then(Value::as_str).map(str::to_string);
+    let size = file.get("size").map(orbital_core::client::helpers::to_json).filter(serde_json::Value::is_number);
+    let (Some(name), Some(size), Some(kind), Some(content)) = (text("name"), size, text("type"), text("content")) else {
+        return Err(invalid("browser/read-file: the value is not a picked file (name, size, type and content)"));
+    };
+    let Some(data) = base64_data_url_body(&content) else {
+        return Err(HostAskFailure {
+            kind: "unavailable",
+            error: "browser/read-file: the file content is not a base64 data URL, so it holds no bytes".to_string(),
+        });
+    };
+    Ok(orbital_core::client::helpers::from_json(
+        serde_json::json!({ "data": data, "name": name, "size": size, "type": kind }),
+    ))
+}
+
+/// The inner ask of a `program/host-ask` relay: a guest's client ask, written as text by the guest's kernel.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn parse_relayed_ask(args: &[Value]) -> Result<(String, Vec<Value>), HostAskFailure> {
+    let [text] = args else {
+        return Err(invalid("program/host-ask takes the ask text a guest wrote"));
+    };
+    let Some(text) = text.as_str() else {
+        return Err(invalid("program/host-ask takes the ask text a guest wrote"));
+    };
+    let not_a_guest_ask = || invalid("program/host-ask: the ask is not one a guest wrote");
+    let serde_json::Value::Object(ask) = serde_json::from_str::<serde_json::Value>(text).map_err(|_| not_a_guest_ask())? else {
+        return Err(not_a_guest_ask());
+    };
+    let Some(op) = ask.get("op").and_then(serde_json::Value::as_str).filter(|op| *op != "program/host-ask") else {
+        return Err(not_a_guest_ask());
+    };
+    let inner_args = match ask.get("args") {
+        Some(serde_json::Value::Array(items)) => items.iter().cloned().map(orbital_core::client::helpers::from_json).collect(),
+        _ => Vec::new(),
+    };
+    Ok((op.to_string(), inner_args))
+}
+
+/// The asks this host answers on the spot, the same answer whether a trait asked directly or a viewer relays a guest's
+/// ask; `None` when the op needs the platform or is not this host's.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn answer_on_the_spot(op: &str, args: &[Value]) -> Option<Result<Value, HostAskFailure>> {
+    (op == "browser/read-file").then(|| read_file(args))
+}
+
+/// What `program/host-ask` answers: `{ answer }`, the inner ask's outcome written as text (`{ ok }`, `{ error, kind }`,
+/// or `{ unprovided }` naming an op this host has no action for), which the guest's opener returns into the guest.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn relay_answer(op: &str, inner: Option<Result<Value, HostAskFailure>>) -> Value {
+    let outcome = match inner {
+        Some(Ok(ok)) => serde_json::json!({ "ok": orbital_core::client::helpers::to_json(&ok) }),
+        Some(Err(failure)) => serde_json::json!({ "error": failure.error, "kind": failure.kind }),
+        None => serde_json::json!({ "unprovided": op }),
+    };
+    orbital_core::client::helpers::from_json(serde_json::json!({ "answer": outcome.to_string() }))
+}
+
+/// `program/host-ask`: the inner ask goes through this host's own answer path, unchanged.
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+fn relay_host_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+    let (op, args) = match parse_relayed_ask(&ask.args) {
+        Ok(inner) => inner,
+        Err(error) => return answer_host_ask(ask, Err(error), version),
+    };
+    #[cfg(feature = "native-audio")]
+    if op.starts_with("audio/") {
+        let answer = crate::audio::host_ask(ask.source_trait.clone(), op.clone(), args);
+        spawn(async move {
+            let result = answer.await.unwrap_or_else(|_| {
+                Err(crate::audio::AudioFailure {
+                    kind: "unavailable",
+                    error: "native audio worker stopped before answering".into(),
+                })
+            });
+            let result = result.map_err(|failure| HostAskFailure { kind: failure.kind, error: failure.error });
+            answer_host_ask(ask, Ok(relay_answer(&op, Some(result))), version);
+        });
+        return;
+    }
+    let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
+    answer_host_ask(ask, Ok(answered), version);
 }
 
 /// `auth/sign-in { method: google }` and `auth/sign-out` on the desktop host: the browser hand-off and the keychain
@@ -528,6 +640,14 @@ pub fn App() -> Element {
                 .unwrap_or_default()
         });
         for ask in asks {
+            if ask.op == "program/host-ask" {
+                relay_host_ask(ask, version);
+                continue;
+            }
+            if let Some(result) = answer_on_the_spot(&ask.op, &ask.args) {
+                answer_host_ask(ask, result, version);
+                continue;
+            }
             #[cfg(feature = "native-audio")]
             if ask.op.starts_with("audio/") {
                 let answer = crate::audio::host_ask(
@@ -839,7 +959,12 @@ pub fn probe_shared_substrate() {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_layout_row, keyed_slot_entries, slot_paint_rank, slot_wrapper_class};
+    use super::{
+        answer_on_the_spot, in_layout_row, keyed_slot_entries, parse_relayed_ask, read_file, relay_answer, slot_paint_rank,
+        slot_wrapper_class,
+    };
+    use orbital_core::client::helpers::{from_json, to_json};
+    use serde_json::json;
     use dioxus::prelude::*;
     use dioxus_core::{Mutations, ScopeId, VirtualDom};
     use orbital_core::client::helpers::SlotContent;
@@ -886,6 +1011,83 @@ mod tests {
     #[test]
     fn control_the_same_trait_repainting_keeps_its_subtree() {
         assert_eq!(created_after(&["LibraryPageSurface", "LibraryPageSurface"]), 1);
+    }
+
+    fn picked() -> serde_json::Value {
+        json!({ "name": "kick.wav", "size": 4, "type": "audio/wav", "content": "data:audio/wav;base64,AQIDBA==" })
+    }
+
+    fn outcome(result: Result<Value, super::HostAskFailure>) -> (Option<serde_json::Value>, Option<&'static str>) {
+        match result {
+            Ok(value) => (Some(to_json(&value)), None),
+            Err(failure) => (None, Some(failure.kind)),
+        }
+    }
+
+    fn relay_text(op: &str, args: serde_json::Value) -> Vec<Value> {
+        vec![Value::string(json!({ "op": op, "args": args, "completion": { "trait": "Clock", "success": "TICKED" } }).to_string())]
+    }
+
+    #[test]
+    fn browser_read_file_answers_the_base64_content_with_its_name_size_and_type() {
+        let (ok, _) = outcome(read_file(&[from_json(picked())]));
+        assert_eq!(ok, Some(json!({ "data": "AQIDBA==", "name": "kick.wav", "size": 4, "type": "audio/wav" })));
+    }
+
+    #[test]
+    fn control_browser_read_file_refuses_a_value_that_is_not_a_picked_file_as_invalid() {
+        let mut bad_size = picked();
+        bad_size["size"] = json!("big");
+        let mut no_content = picked();
+        no_content.as_object_mut().map(|fields| fields.remove("content"));
+        for args in [vec![], vec![from_json(picked()), from_json(picked())], vec![Value::string("kick.wav")], vec![from_json(no_content)], vec![from_json(bad_size)]] {
+            assert_eq!(outcome(read_file(&args)).1, Some("invalid"));
+        }
+    }
+
+    #[test]
+    fn control_browser_read_file_answers_unavailable_when_the_content_holds_no_bytes() {
+        let mut text = picked();
+        text["content"] = json!("plain text");
+        assert_eq!(outcome(read_file(&[from_json(text)])).1, Some("unavailable"));
+        let mut not_base64 = picked();
+        not_base64["content"] = json!("data:audio/wav;base64,AQ*DBA==");
+        assert_eq!(outcome(read_file(&[from_json(not_base64)])).1, Some("unavailable"));
+    }
+
+    #[test]
+    fn a_relay_of_an_answered_ask_writes_the_inner_answer_as_text() {
+        let (op, args) = parse_relayed_ask(&relay_text("browser/read-file", json!([picked()]))).expect("a guest ask");
+        let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
+        assert_eq!(
+            to_json(&answered),
+            json!({ "answer": json!({ "ok": { "data": "AQIDBA==", "name": "kick.wav", "size": 4, "type": "audio/wav" } }).to_string() })
+        );
+    }
+
+    #[test]
+    fn a_relay_of_an_inner_ask_this_host_has_no_action_for_writes_it_as_unprovided() {
+        let (op, args) = parse_relayed_ask(&relay_text("audio/clock", json!([]))).expect("a guest ask");
+        assert!(answer_on_the_spot(&op, &args).is_none());
+        assert_eq!(to_json(&relay_answer(&op, None)), json!({ "answer": json!({ "unprovided": "audio/clock" }).to_string() }));
+    }
+
+    #[test]
+    fn a_relay_writes_an_inner_refusal_as_text_so_the_guest_gets_its_failure_route() {
+        let (op, args) = parse_relayed_ask(&relay_text("browser/read-file", json!([]))).expect("a guest ask");
+        let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
+        let text = to_json(&answered)["answer"].as_str().map(str::to_string).unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("the answer is JSON text");
+        assert_eq!(parsed["kind"], json!("invalid"));
+        assert!(parsed.get("ok").is_none());
+    }
+
+    #[test]
+    fn control_a_malformed_relay_is_invalid_and_a_nested_relay_too() {
+        let nested = relay_text("program/host-ask", json!([]));
+        for args in [vec![Value::string("not json")], nested, vec![], vec![Value::string("[]")], vec![Value::Int(3)], vec![Value::string("{}")]] {
+            assert_eq!(parse_relayed_ask(&args).err().map(|failure| failure.kind), Some("invalid"));
+        }
     }
 
     #[test]
