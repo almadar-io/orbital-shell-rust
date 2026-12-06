@@ -531,11 +531,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                     .map_err(|e| failure(leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR)));
             }
             let parked = host.parked_runs.lock().remove(run).ok_or_else(|| failure(leg_failure(format!("program/dispatch: no held completion {run}"), Refusal::INVALID_REQUEST)))?;
-            let states = {
-                let _scope = host.sink.enter_parked(&parked);
-                let traits = host.kernel.orbital_of_trait(&parked.site.trait_name).and_then(|orbital| host.kernel.get_orbital(&orbital)).map(|detail| detail.traits).unwrap_or_default();
-                host.held_states_for(&Posted { of: Some(PostedFor::Parked(Arc::clone(&parked.requester))), ..Posted::default() }, &traits, &parked.site.entity_id)
-            };
+            let traits = host.kernel.orbital_of_trait(&parked.site.trait_name).and_then(|orbital| host.kernel.get_orbital(&orbital)).map(|detail| detail.traits).unwrap_or_default();
+            let states = host.held_states_for(&Posted { of: Some(PostedFor::Parked(Arc::clone(&parked.requester))), ..Posted::default() }, &traits, &parked.site.entity_id);
             let described = serde_json::json!({
                 "kind": "completion",
                 "trait": parked.site.trait_name,
@@ -627,16 +624,12 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     }
 
     fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
-        let host = &self.host;
-        let parked = {
-            let legs = host.legs.lock();
+        {
+            let legs = self.host.legs.lock();
             let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
-            let parked = open.adopted.get(run).ok_or_else(|| format!("leg {leg} holds no completion {run}"))?;
-            host.sink.enter_parked(parked)
-        };
-        let answered = step();
-        drop(parked);
-        answered
+            open.adopted.get(run).ok_or_else(|| format!("leg {leg} holds no completion {run}"))?;
+        }
+        step()
     }
 
     fn settle_leg(&self, leg: &str) -> Result<Value, String> {
@@ -882,10 +875,9 @@ pub enum LegStart {
     Begun(Box<LegBegun>),
 }
 
-/// The scope an open `.lolo` leg runs in, held while its steps and answer run.
+/// The scope an open `.lolo` leg runs in, held while its steps and answer run; a held completion's steps take their turn from its requester.
 enum OpenLegScope {
     Request { _scope: LegScope },
-    Completion { _parked: Option<orbital_core::runtime::kernel::viewer_dispatch::RunEntry> },
     Plain,
 }
 
@@ -1730,8 +1722,7 @@ impl Host {
     fn enter_open_leg(&self, open: &LegOf) -> Result<OpenLegScope, LegFailure> {
         match open {
             LegOf::Request(begun) => self.enter_leg(begun).map(|scope| OpenLegScope::Request { _scope: scope }),
-            LegOf::Completion(parked) => Ok(OpenLegScope::Completion { _parked: self.sink.enter_parked(parked) }),
-            LegOf::Plain { .. } | LegOf::Tick { .. } => Ok(OpenLegScope::Plain),
+            LegOf::Completion(_) | LegOf::Plain { .. } | LegOf::Tick { .. } => Ok(OpenLegScope::Plain),
         }
     }
 
@@ -4034,6 +4025,89 @@ mod tests {
     #[test]
     fn control_an_awaited_hook_answered_by_its_keyed_program_dispatchs_completion_reaches_its_caller() {
         assert_eq!(await_relay(false), (200, "completion".to_string()));
+    }
+
+    /// G-ORBITAL-CORE-330: the awaited delivery of `relay_program(false)` with every turn of the program's mailbox held at
+    /// its pick, so the instants between the keyed ask's booking and its completion's run are stopped on, not raced to.
+    /// At each held turn the delivery's lineage holds an open ticket and no answer has landed. With `withdraw` the booked
+    /// ask is cancelled while the work dispatch is held (its completion is never delivered). The answer the wait gave.
+    fn relay_held_at_every_turn(withdraw: bool) -> orbital_core::runtime::inbound::InboundAnswer {
+        use orbital_core::runtime::kernel::schedule::Schedule;
+        use std::sync::mpsc;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(relay_program(false)).unwrap();
+        let schedule = Schedule::new();
+        schedule.pick_runnables();
+        host.kernel.follow_schedule(schedule.clone(), "relay");
+        schedule.let_pass("relay");
+        let (lineage_tx, lineage_rx) = mpsc::channel();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let delivering = Arc::clone(&host);
+        let delivery = std::thread::spawn(move || {
+            let route = delivering.kernel.inbound_route("ask").unwrap_or_else(|refused| panic!("no route: {}", refused.body));
+            let credential = RuntimeKernel::inbound_credential(&route, delivering.secrets.as_ref()).unwrap_or_else(|failed| panic!("no credential: {}", failed.body));
+            let wait = delivering.kernel.await_inbound(&route);
+            let lineage = wait.lineage();
+            lineage_tx.send(lineage.clone()).unwrap();
+            let posted = Posted { mount: Some(lineage), ..Posted::default() };
+            let outcomes = match delivering.finish_sent(delivering.inbound_start(&route, [], "{}", credential), &posted) {
+                Ok(outcomes) => outcomes,
+                Err(error) => panic!("the delivering dispatch failed: {}", inbound_dispatch_failed(&error).body),
+            };
+            assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the delivering dispatch answered itself, so no later answer is under test");
+            sent_tx.send(()).unwrap();
+            done_tx.send(wait.answer(&outcomes, || false, None)).unwrap();
+        });
+        let lineage = lineage_rx.recv().expect("the delivery began its lineage");
+        let holding = |when: &str| {
+            assert!(lineage.open_tickets() > 0, "{when}: the lineage holds no open ticket while the answer is still coming");
+            assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "{when}: the wait ended before the answer could have come");
+        };
+        schedule.await_at("pick:program");
+        holding("the delivering dispatch's turn, held at its pick");
+        schedule.allow("pick:program");
+        sent_rx.recv().expect("the delivering dispatch's reply was sent");
+        holding("after the delivering dispatch's reply, before the work dispatch runs");
+        schedule.await_at("pick:program");
+        holding("the keyed work dispatch's turn, held at its pick");
+        if withdraw {
+            let keys = host.open_calls();
+            assert_eq!(keys.len(), 1, "the keyed ask is the one open call: {keys:?}");
+            assert!(host.handles.completions.cancel(&keys[0]), "the booked ask was still pending");
+            schedule.allow("pick:program");
+            schedule.run_free();
+        } else {
+            schedule.allow("pick:program");
+            schedule.await_at("pick:program");
+            holding("the work dispatch's reply sent, the completion mailed and not yet run");
+            schedule.allow("pick:program");
+            schedule.run_free();
+        }
+        let answer = done_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the wait gave an answer");
+        delivery.join().expect("the delivering thread ended cleanly");
+        let (settled_tx, settled_rx) = mpsc::channel();
+        lineage.when_settled(Box::new(move || {
+            let _ = settled_tx.send(());
+        }));
+        settled_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("every ticket of the lineage was given back");
+        answer
+    }
+
+    // G-ORBITAL-CORE-330: held at each turn between the keyed ask's booking and its completion's run, the lineage is never empty.
+    #[test]
+    fn an_awaited_hook_answered_by_a_keyed_dispatchs_completion_keeps_its_lineage_open_at_every_turn() {
+        let answer = relay_held_at_every_turn(false);
+        assert_eq!((answer.status, answer.body.as_str()), (200, "completion"));
+    }
+
+    // Control: the same schedule with the booked ask cancelled leaves the lineage empty with no answer coming, and the
+    // wait says so (`inbound-unanswered`), so the open tickets the test above reads are what keeps the wait alive.
+    #[test]
+    fn control_a_cancelled_keyed_ask_empties_the_lineage_and_the_wait_ends_unanswered() {
+        let answer = relay_held_at_every_turn(true);
+        assert_eq!(answer.status, 500, "{}", answer.body);
+        assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
     }
 
     fn hosted_relay(answer_in_cascade: bool) -> serde_json::Value {
