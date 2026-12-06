@@ -1633,7 +1633,12 @@ impl Host {
         };
         let headers: Vec<(&str, &str)> =
             headers.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.as_str(), v))).collect();
-        let answer = self.deliver_inbound_waiting(posted, name, headers, body, None, false);
+        let session = match ask.get("clientId") {
+            None => None,
+            Some(Value::String(client)) if !client.is_empty() => Some(client.as_str()),
+            Some(_) => return Err(shape.to_string()),
+        };
+        let answer = self.deliver_inbound_waiting(posted, name, headers, body, None, false, session);
         let mut out = ValueMap::new();
         out.insert("status".to_string().into(), Value::Int(answer.status.into()));
         out.insert("body".to_string().into(), Value::string(answer.body));
@@ -2022,7 +2027,7 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return failed,
         };
-        match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), posted) {
+        match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential, None), posted) {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
             Err(error) => inbound_dispatch_failed(&error),
         }
@@ -2036,11 +2041,22 @@ impl Host {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         raw_body: &str,
         credential: Option<String>,
+        as_session: Option<String>,
     ) -> orbital_core::runtime::kernel::viewer_dispatch::DispatchStart {
         let kernel = Arc::clone(&self.kernel);
         let (route, raw_body) = (route.clone(), raw_body.to_string());
         let headers: Vec<(String, String)> = headers.into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| kernel.start_inbound(&route, headers.iter().map(|(name, value)| (name.as_str(), value.as_str())), &raw_body, credential.as_deref()))
+        Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| {
+            let headers = headers.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+            if let Some(session) = &as_session {
+                match kernel.inbound_session(&route, Some(session.as_str())) {
+                    Some(_) => turn.start_inbound_in_session(&route, headers, &raw_body, credential.as_deref()),
+                    None => turn.start_inbound_as_session(session, &route, headers, &raw_body, credential.as_deref()),
+                }
+            } else {
+                kernel.start_inbound(&route, headers, &raw_body, credential.as_deref())
+            }
+        })
     }
 
     /// [`Self::deliver_inbound`] for a host that serves one caller at a time (the `orb` command runner): a delivery
@@ -2054,7 +2070,7 @@ impl Host {
         raw_body: &str,
         timeout: Option<std::time::Duration>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
-        self.deliver_inbound_waiting(&Posted::default(), name, headers, raw_body, timeout, true)
+        self.deliver_inbound_waiting(&Posted::default(), name, headers, raw_body, timeout, true, None)
     }
 
     /// [`Self::deliver_inbound_awaiting`] asked inside the work of `posted`; `drive_ticks` false for a guest whose host drives its ticks,
@@ -2079,7 +2095,7 @@ impl Host {
         };
         let wait = self.kernel.await_inbound(&route);
         let lineage = wait.lineage();
-        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential), &Posted { mount: Some(lineage.clone()), ..posted.clone() }) {
+        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential, session.map(str::to_string)), &Posted { mount: Some(lineage.clone()), ..posted.in_session(self.kernel.inbound_session(&route, session)) }) {
             Ok(outcomes) => outcomes,
             Err(error) => return inbound_dispatch_failed(&error),
         };
@@ -2369,6 +2385,137 @@ mod tests {
         Nothing,
         Finish(i64),
         Close,
+    }
+
+    fn freeable_guest_schema() -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({
+            "name": "Freeable", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Freeable",
+                "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Holder", "linkedEntity": "Doc",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "INIT", "name": "Init" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }]
+                    }
+                }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Holder" }] }]
+            }]
+        }))
+        .expect("schema")
+    }
+
+    #[test]
+    fn a_closed_hosted_guest_frees_its_host_and_kernel() {
+        use orbital_core::runtime::kernel::guest_hosting::{GuestHost as _, GuestHosting as _};
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
+        let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
+        guest.register(freeable_guest_schema()).expect("registers");
+        let kernel = Arc::downgrade(&guest.kernel());
+        drop(guest);
+        assert!(kernel.upgrade().is_none(), "a dropped guest host must free its kernel; strong refs left: {}", kernel.strong_count());
+    }
+
+    struct RecordingGuests {
+        inner: HostGuests,
+        opened: Mutex<Vec<std::sync::Weak<RuntimeKernel>>>,
+    }
+
+    impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for RecordingGuests {
+        fn open(&self, integrations: GuestIntegrations, cwd: Option<&str>, env: &[(String, Option<String>)], program: bool) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
+            let host = self.inner.open(integrations, cwd, env, program);
+            self.opened.lock().push(Arc::downgrade(&host.kernel()));
+            host
+        }
+
+        fn read_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), orbital_core::effects::executor::SubstrateFailure> {
+            self.inner.read_program(path)
+        }
+    }
+
+    /// Opens `program` through the served host's `program/open` with `open` options, closes it with `program/close`, and
+    /// answers the weak handles of every guest kernel opened, after the close settled.
+    fn open_then_close(program: serde_json::Value, open: serde_json::Value) -> Vec<std::sync::Weak<RuntimeKernel>> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }, opened: Mutex::new(Vec::new()) });
+        runtime.kernel.set_guest_hosting(recording.clone());
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "closed", "type": "boolean", "default": false }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "declared", "program"] }], "fs": [{ "glob": "/**", "modes": ["read"] }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object" }] },
+                        { "key": "OPENED", "name": "Opened" }, { "key": "CLOSE", "name": "Close" }, { "key": "CLOSED", "name": "Closed" }, { "key": "FAILED", "name": "Failed" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", open, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                        { "from": "idle", "to": "idle", "event": "CLOSE", "effects": [["program/close", "@entity.guest", { "emit": { "success": "CLOSED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "CLOSED", "effects": [["set", "@entity.closed", true]] },
+                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] }]
+                } }]
+            }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        mount_session(&runtime, "tab-g");
+        let send = |event: &str, payload: serde_json::Value| {
+            let args: Vec<Value> = [
+                serde_json::json!(format!("Opener.Opener.{event}")),
+                payload,
+                serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": event, "clientId": "tab-g" }),
+            ]
+            .iter()
+            .map(|a| serde_json::from_value(a.clone()).unwrap())
+            .collect();
+            orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
+        };
+        let wait_for = |field: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap();
+                assert!(entity["failures"].as_array().is_none_or(|f| f.is_empty()), "{entity}");
+                let done = match &entity[field] { serde_json::Value::String(s) => !s.is_empty(), serde_json::Value::Bool(b) => *b, _ => false };
+                if done {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "{field} never arrived: {entity}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        send("OPEN", serde_json::json!({ "program": program }));
+        wait_for("guest");
+        send("CLOSE", serde_json::json!({}));
+        wait_for("closed");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let opened = recording.opened.lock().clone();
+        opened
+    }
+
+    fn freeable_guest_program() -> serde_json::Value {
+        serde_json::to_value(freeable_guest_schema()).unwrap()
+    }
+
+    #[test]
+    fn a_split_guest_closed_through_program_close_frees_its_kernel() {
+        let opened = open_then_close(freeable_guest_program(), serde_json::json!({ "split": true, "declared": true }));
+        assert_eq!(opened.len(), 1, "one guest was hosted");
+        assert!(opened.iter().all(|k| k.upgrade().is_none()), "a closed guest's kernel must be freed; strong refs left: {:?}", opened.iter().map(std::sync::Weak::strong_count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_guest_host_still_held_keeps_its_kernel() {
+        use orbital_core::runtime::kernel::guest_hosting::{GuestHost as _, GuestHosting as _};
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
+        let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
+        guest.register(freeable_guest_schema()).expect("registers");
+        let kernel = Arc::downgrade(&guest.kernel());
+        assert!(kernel.upgrade().is_some(), "control: a guest host still held keeps its kernel");
+        drop(guest);
     }
 
     /// A hosted guest whose `PRESENT` starts nothing and whose later `FINISH` emits `BOUND { requestId }`; the opener presents
@@ -3842,7 +3989,7 @@ mod tests {
                         "events": [{ "key": "GO", "name": "Go" }, { "key": "DONE", "name": "Done" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", { "inbound": "@payload.hook", "body": "{}", "headers": {} }, { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.value.status"], ["set", "@entity.body", "@payload.value.body"]] },
+                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.value.status"], ["set", "@entity.body", "@payload.value.body"], ["set", "@entity.location", ["object/get", ["default", "@payload.value.headers", {}], "location", ""]]] },
                             { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }]
                     }
                 }, {
@@ -3923,7 +4070,7 @@ mod tests {
                         "events": [{ "key": "GO", "name": "Go" }, { "key": "DONE", "name": "Done" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", delivery, { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
-                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.result.status"], ["set", "@entity.body", "@payload.result.body"]] },
+                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.value.status"], ["set", "@entity.body", "@payload.value.body"]] },
                             { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }]
                     }
                 }, {
@@ -3953,14 +4100,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (inner, thread_asker) = (Arc::clone(&runtime), asker.map(str::to_string));
         std::thread::spawn(move || {
-            let _session = thread_asker.as_deref().map(|asker| inner.kernel.enter_session(asker));
-            let _ = tx.send(inner.dispatch_continuing("Caller", "default", "GO", Value::object(ValueMap::default()), None, None).map(|_| ()));
+            let _ = tx.send(inner.dispatch_continuing(thread_asker.as_deref(), "Caller", "default", "GO", Value::object(ValueMap::default()), None, None).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
-        let snapshot = {
-            let _session = asker.map(|asker| runtime.kernel.enter_session(asker));
-            runtime.kernel.snapshot_trait("Caller", Some("default"))
-        };
+        let snapshot = runtime.kernel.host_turn(asker).snapshot_trait("Caller", Some("default"));
         (snapshot.state.clone(), answered(&snapshot))
     }
 
@@ -4012,10 +4155,10 @@ mod tests {
         let inner = Arc::clone(&runtime);
         std::thread::spawn(move || {
             let payload: Value = serde_json::from_value(serde_json::json!({ "hook": "hook" })).unwrap();
-            let _ = tx.send(inner.dispatch_continuing("Caller", "default", "GO", payload, None, None).map(|_| ()));
+            let _ = tx.send(inner.dispatch_continuing(None, "Caller", "default", "GO", payload, None, None).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
-        let snapshot = runtime.kernel.snapshot_trait("Caller", Some("default"));
+        let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
         let row = serde_json::to_value(&snapshot.entity).unwrap();
         assert_eq!(snapshot.state, "done", "{row}");
         assert_eq!(row["location"], "/runs/1", "the handler's headers reach the caller: {row}");
@@ -4196,7 +4339,7 @@ mod tests {
             let lineage = wait.lineage();
             lineage_tx.send(lineage.clone()).unwrap();
             let posted = Posted { mount: Some(lineage), ..Posted::default() };
-            let outcomes = match delivering.finish_sent(delivering.inbound_start(&route, [], "{}", credential), &posted) {
+            let outcomes = match delivering.finish_sent(delivering.inbound_start(&route, [], "{}", credential, None), &posted) {
                 Ok(outcomes) => outcomes,
                 Err(error) => panic!("the delivering dispatch failed: {}", inbound_dispatch_failed(&error).body),
             };
