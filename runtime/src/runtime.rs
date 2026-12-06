@@ -3792,12 +3792,12 @@ mod tests {
         assert_eq!(ids(alice.clone()), ["a1", "a2"], "the named session's identity: {alice}");
         assert_eq!(alice["total"], 2);
         let bob = {
-            let _session = runtime.kernel.enter_session("s-alice");
+            let _held = runtime.kernel.host_turn(Some("s-alice"));
             ask(&runtime, "program/resolve-rows", &[reference.clone(), serde_json::json!({ "clientId": "s-bob" })]).unwrap()
         };
         assert_eq!(ids(bob), ["b1"], "control: another session reads its own rows, whatever session the thread entered");
         let anonymous = {
-            let _session = runtime.kernel.enter_session("s-alice");
+            let _held = runtime.kernel.host_turn(Some("s-alice"));
             ask(&runtime, "program/resolve-rows", &[reference.clone()]).unwrap()
         };
         assert_eq!(ids(anonymous), Vec::<String>::new(), "control: an ask naming no session is the program's, the anonymous viewer, even on a thread that entered one");
@@ -3814,7 +3814,7 @@ mod tests {
         assert_eq!(ids(named(serde_json::json!("s-alice")).unwrap()), ["a1", "a2"], "clientId names the session whose identity resolves, from any thread");
         assert_eq!(ids(named(serde_json::json!("s-bob")).unwrap()), ["b1"], "control: another clientId reads its own rows");
         {
-            let _session = runtime.kernel.enter_session("s-bob");
+            let _held = runtime.kernel.host_turn(Some("s-bob"));
             assert_eq!(ids(named(serde_json::json!("s-alice")).unwrap()), ["a1", "a2"], "control: clientId wins over the asking thread's session");
         }
         assert!(named(serde_json::json!(7)).unwrap_err().contains("clientId"), "edge: clientId is text");
@@ -7784,13 +7784,12 @@ mod tests {
     #[test]
     fn a_nested_request_in_its_own_session_leaves_the_askers_session_intact() {
         let runtime = desk();
-        let seen = |runtime: &Host| runtime.kernel.thread_session().map(|s| s.to_string());
         {
-            let _asker = runtime.kernel.enter_session("s-u1");
+            let asker = runtime.kernel.host_turn(Some("s-u1"));
             dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" }, "clientId": "tab-b" })).unwrap();
-            assert_eq!(seen(&runtime).as_deref(), Some("s-u1"), "the asker's session is restored");
+            assert_eq!(asker.thread_session().as_deref(), Some("s-u1"), "the asker's session is its own turn's");
         }
-        assert_eq!(seen(&runtime), None, "control: with no asker the slot is empty again");
+        assert_eq!(runtime.kernel.host_turn(None).thread_session(), None, "control: a turn with no asker reads no session");
     }
 
     #[test]
