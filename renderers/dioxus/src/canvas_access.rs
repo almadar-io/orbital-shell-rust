@@ -30,7 +30,7 @@ fn access_node(node: &SemanticNode) -> CanvasAccessNode {
         disabled: node.disabled,
         focused: node.focused,
         multiline: node.multiline,
-        order: node.order,
+        order: node.reading_position(),
         x: node.rect.x,
         y: node.rect.y,
         width: node.rect.w,
@@ -101,7 +101,7 @@ mod tests {
             expanded: None,
             owner: None,
             fixed: false,
-            order: 2.0,
+            order: Some(2.0),
             rect: Rect {
                 x: 4.0,
                 y: 5.0,
