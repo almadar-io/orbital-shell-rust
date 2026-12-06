@@ -149,7 +149,7 @@ impl SelfSubstrate {
                 let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
                 match runtime.kernel.program_turn().guest_tick_pass(&guest) {
                     Ok(orbital_core::runtime::kernel::GuestTicks::Painted(answer)) => StreamPoll::Item(answer),
-                    Ok(orbital_core::runtime::kernel::GuestTicks::Idle) => StreamPoll::Idle,
+                    Ok(orbital_core::runtime::kernel::GuestTicks::Idle) => StreamPoll::Waiting,
                     Ok(orbital_core::runtime::kernel::GuestTicks::Closed) => StreamPoll::Ended,
                     Err(error) => StreamPoll::Failed(error),
                 }
@@ -182,9 +182,9 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
         let item = match receiver.try_recv() {
             Ok(item) => item,
             Err(broadcast::error::TryRecvError::Empty) => return StreamPoll::Waiting,
-            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, skipped, session = client_id.as_deref().unwrap_or(""), "session live stream lagged: items were dropped");
-                continue;
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                receiver = receiver.resubscribe();
+                return StreamPoll::Item(resync_frame());
             }
             Err(broadcast::error::TryRecvError::Closed) => return StreamPoll::Ended,
         };
@@ -771,8 +771,11 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                         dispatches.push(value);
                     }
                 }
-                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                    tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, skipped, "guest live stream lagged: host dispatches were dropped");
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    *live = live.resubscribe();
+                    if let Ok(value) = serde_json::from_value(serde_json::json!({ "kind": "resync", "type": "resync" })) {
+                        dispatches.push(value);
+                    }
                 }
                 Err(_) => break,
             }
@@ -832,6 +835,7 @@ impl From<HostConfig> for KernelConfig {
             runtime_rows_in_kernel: config.runtime_rows_in_kernel,
             test_hosts: false,
             load_check: KernelConfig::default().load_check,
+            live_reconnect_window_ms: KernelConfig::default().live_reconnect_window_ms,
         }
     }
 }
@@ -986,6 +990,11 @@ pub struct TraceAsk {
     pub answer: String,
 }
 
+/// What a reader that fell behind the live broadcast receives in place of the items it missed: it reseeds, then reads on from the newest.
+fn resync_frame() -> Value {
+    Value::object(ValueMap::from_iter([("type".into(), Value::string("resync"))]))
+}
+
 /// Publish `item` to the kernel's client live windows and the live broadcast, and wake the streams waiting on it (their
 /// sources answer `Waiting`).
 fn live_send(kernel: &RuntimeKernel, tx: &broadcast::Sender<LiveBroadcastItem>, item: LiveBroadcastItem) {
@@ -1133,7 +1142,7 @@ pub struct Host {
     /// Orders a deferred completion after the dispatch that deferred its key, and after no other.
     sink: Arc<KernelCompletionSink>,
     trace: Arc<TraceJournal>,
-    _trace_lifetime: Arc<()>,
+    _trace_lifetime: Arc<trace::TraceLifetime>,
     persistence: Arc<dyn PersistenceAdapter>,
     /// The same `EntitySource` the kernel reads through.
     entity_source: Arc<dyn EntitySource>,
@@ -1308,7 +1317,7 @@ impl Host {
             &handles,
             &substrate,
         ))));
-        let trace_lifetime = Arc::new(());
+        let trace_lifetime = Arc::new(trace::TraceLifetime);
         let trace = Arc::new(TraceJournal::new(Arc::downgrade(&trace_lifetime)));
         let enabled_trace = Arc::downgrade(&trace);
         let observed_trace = Arc::downgrade(&trace);
@@ -1355,6 +1364,7 @@ impl Host {
                             failed: site.emit.failure.as_deref() == Some(event),
                             outcomes: result.as_ref().map(Clone::clone).map_err(|e| e.to_string()),
                         });
+                        orbital_core::runtime::os_host::stream_pump::wake_streams();
                     }
                     match result
                 {
@@ -1572,6 +1582,7 @@ impl Host {
                     lolo.fresh.push((trait_name, tick));
                 }
             }
+            orbital_core::runtime::os_host::stream_pump::wake_streams();
             return Vec::new();
         }
         due
@@ -2890,7 +2901,7 @@ mod tests {
         loop {
             match source() {
                 orbital_core::runtime::os_host::completion::StreamPoll::Item(item) => return Some(serde_json::to_value(item).unwrap()),
-                orbital_core::runtime::os_host::completion::StreamPoll::Idle | orbital_core::runtime::os_host::completion::StreamPoll::Waiting if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+                orbital_core::runtime::os_host::completion::StreamPoll::Waiting if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
                 _ => return None,
             }
         }
@@ -3443,6 +3454,32 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_that_lagged_receives_a_resync_item_and_no_error() {
+        use orbital_core::runtime::os_host::completion::StreamPoll;
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let mut source = host_live_stream(&runtime, None, None);
+        for _ in 0..(LIVE_BROADCAST_CAPACITY + 8) {
+            let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+            live_send(&runtime.kernel, &runtime.live_tx, item);
+        }
+        let StreamPoll::Item(first) = source() else { panic!("the lagged reader yields an item") };
+        assert_eq!(orbital_core::json_value::value_to_json(&first)["type"], "resync", "the reader is told to reseed");
+        assert!(matches!(source(), StreamPoll::Waiting), "after the resync the reader reads on from the newest, with nothing skipped-over left to replay");
+    }
+
+    #[test]
+    fn control_a_reader_that_kept_up_receives_its_items_and_no_resync() {
+        use orbital_core::runtime::os_host::completion::StreamPoll;
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let mut source = host_live_stream(&runtime, None, None);
+        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+        live_send(&runtime.kernel, &runtime.live_tx, item);
+        let StreamPoll::Item(first) = source() else { panic!("the reader gets the item") };
+        assert_ne!(orbital_core::json_value::value_to_json(&first)["type"], "resync");
+        assert!(matches!(source(), StreamPoll::Waiting));
+    }
+
+    #[test]
     fn control_a_waiting_stream_with_nothing_sent_stays_empty() {
         let runtime = idle_feed();
         let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
@@ -3471,7 +3508,7 @@ mod tests {
         assert_eq!(attached["type"], "trace-attached");
         assert_eq!(attached["programVersion"].as_f64(), Some(1.0));
         runtime.dispatch_continuing(None, "Watch", "other", "STOP", Value::Null, None, None).unwrap();
-        assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Idle));
+        assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Waiting));
         for _ in 0..205 {
             runtime.dispatch_continuing(None, "Watch", "selected", "STOP", Value::Null, None, None).unwrap();
         }
@@ -3631,7 +3668,7 @@ mod tests {
         assert!(outcome["definitionFingerprint"].as_str().is_some_and(|s| s.len() == 64));
         assert_eq!(outcome["observedState"], "idle");
         assert_eq!(outcome["transitionIndex"].as_f64(), Some(5.0));
-        assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Idle), "finishing the host does not record a dispatch twice");
+        assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Waiting), "finishing the host does not record a dispatch twice");
     }
 
     #[test]
@@ -3671,7 +3708,7 @@ mod tests {
         let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Other"] }));
         trace_poll(&mut source);
         runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
-        assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Idle));
+        assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Waiting));
     }
 
     #[test]
@@ -4748,8 +4785,8 @@ mod tests {
         let guest = GuestOf { host: host.clone(), live: Mutex::new(host.subscribe_live()) };
         assert!(guest.take_host_dispatches().is_empty(), "nothing yet");
         let response = orbital_core::EventResponse { success: true, ..Default::default() };
-        let _ = host.live_tx.send(LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
-        let _ = host.live_tx.send(LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
+        live_send(&host.kernel, &host.live_tx, LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "ARTIFACT_OPENED", &Value::Null, "", response, "viewer-1"));
+        live_send(&host.kernel, &host.live_tx, LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
         let taken = guest.take_host_dispatches();
         assert_eq!(taken.len(), 2, "the host-run dispatch and the pushed emit: {taken:?}");
         let json = orbital_core::json_value::value_to_json(&taken[0]);

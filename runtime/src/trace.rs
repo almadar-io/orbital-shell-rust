@@ -11,6 +11,15 @@ use std::sync::{mpsc, Arc};
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Held by the host for as long as it runs; its end wakes the trace streams so each tells its reader the host stopped.
+pub struct TraceLifetime;
+
+impl Drop for TraceLifetime {
+    fn drop(&mut self) {
+        orbital_core::runtime::os_host::stream_pump::wake_streams();
+    }
+}
+
 struct Subscription {
     id: u64,
     traits: Vec<String>,
@@ -25,7 +34,7 @@ pub(super) struct TraceJournal {
     pub file: Mutex<Option<(std::path::PathBuf, std::fs::File)>>,
     pub version: AtomicU64,
     pending_asks: Mutex<std::collections::HashMap<u64, Vec<TraceAsk>>>,
-    alive: std::sync::Weak<()>,
+    alive: std::sync::Weak<TraceLifetime>,
     instance: String,
     seq: AtomicU64,
     next_subscriber: AtomicU64,
@@ -44,7 +53,7 @@ impl Drop for TraceConnection {
 }
 
 impl TraceJournal {
-    pub fn new(alive: std::sync::Weak<()>) -> Self {
+    pub fn new(alive: std::sync::Weak<TraceLifetime>) -> Self {
         Self {
             alive,
             log: Mutex::new(VecDeque::new()),
@@ -166,7 +175,7 @@ impl TraceJournal {
             let _connection = &connection;
             match receiver.try_recv() {
                 Ok(item) => StreamPoll::Item(item),
-                Err(mpsc::TryRecvError::Empty) if host.upgrade().is_some() => StreamPoll::Idle,
+                Err(mpsc::TryRecvError::Empty) if host.upgrade().is_some() => StreamPoll::Waiting,
                 Err(_) if !disconnected => {
                     disconnected = true;
                     StreamPoll::Item(wire(
@@ -228,6 +237,7 @@ impl TraceJournal {
             };
             !selected || subscriber.sender.send(item).is_ok()
         });
+        orbital_core::runtime::os_host::stream_pump::wake_streams();
         if let Some((path, file)) = self.file.lock().as_mut() {
             use std::io::Write;
             let written = serde_json::to_string(&entry)
