@@ -1915,7 +1915,7 @@ impl Host {
         to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
         named: Option<(&str, &str)>,
     ) -> Result<DispatchOutcomes, HostError> {
-        let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), None, start);
+        let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), start);
         let dispatch = match target {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
             None => dispatch,
