@@ -2136,7 +2136,13 @@ impl Host {
                 bell.sleep(seen, None);
             });
             let kernel = Arc::clone(&self.kernel);
-            let answer = wait.answer(&outcomes, move || kernel.due_ticks_open() || !kernel.program_turn().pending_background_ticks().is_empty(), timeout);
+            // This host serves one caller, so every due tick, mailed message and finite keyed call still open is work the
+            // delivery caused: a retry a timer starts answers as the first try would (EXEC-CONC-10, EXEC-INBOUND-1).
+            let answer = wait.answer(
+                &outcomes,
+                move || kernel.due_ticks_open() || !kernel.program_turn().pending_background_ticks().is_empty() || kernel.owner_work_in_flight() || kernel.work_in_flight(),
+                timeout,
+            );
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             bell.ring();
             answer
