@@ -636,7 +636,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let host = &self.host;
         let lineage = host.legs.lock().get(leg).map(|open| open.lineage.clone()).ok_or_else(|| format!("no open leg {leg}"))?;
         let (sink, watched) = (Arc::clone(&host.sink), Arc::clone(&lineage));
-        host.kernel.await_lineage(&lineage, move |open| open <= sink.parked_in(&watched)).map_err(|e| e.to_string())?;
+        host.kernel.await_lineage(&lineage, move |open| open <= sink.parked_in(&watched));
         let taken = host.sink.take_parked_in(&lineage);
         let mut legs = host.legs.lock();
         let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
