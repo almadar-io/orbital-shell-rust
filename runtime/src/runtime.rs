@@ -1692,8 +1692,14 @@ impl Host {
         let turn = posted.turn(&self.kernel);
         let json = |key: &str| options.get(key).map(orbital_core::json_value::value_to_json);
         let text = |key: &str| json(key).and_then(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string));
-        let flag = |key: &str| json(key).and_then(|v| v.as_bool()).unwrap_or(false);
-        let flags = LegFlags { wire: flag("wire"), stream: flag("stream"), framed: flag("framed") };
+        let flag = |key: &str| -> Result<bool, LegFailure> {
+            match json(key) {
+                None | Some(serde_json::Value::Null) => Ok(false),
+                Some(serde_json::Value::Bool(stated)) => Ok(stated),
+                Some(_) => Err(leg_failure(format!("program/dispatch: the {key} option is a boolean"), Refusal::INVALID_REQUEST)),
+            }
+        };
+        let flags = LegFlags { wire: flag("wire")?, stream: flag("stream")?, framed: flag("framed")? };
         let request = orbital_core::EventRequest::from_dispatch(orbital_core::json_value::value_to_json(payload), &json)
             .map_err(|message| leg_failure(message, Refusal::INVALID_REQUEST))?;
         let Some(orbital) = text("orbital") else {
@@ -1704,7 +1710,7 @@ impl Host {
             Some(serde_json::Value::Bool(stated)) => Some(stated),
             Some(_) => return Err(leg_failure("program/dispatch: the client option is a boolean".to_string(), Refusal::INVALID_REQUEST)),
         };
-        let caller = RequestCaller { wire: flags.wire, input: flag("input"), client };
+        let caller = RequestCaller { wire: flags.wire, input: flag("input")?, client };
         match turn.open_request(&orbital, &request, caller).map_err(RequestFailure::into_parts)? {
             Opened::Answered(answer) => self.respond_leg(&[], answer, flags).map(LegStart::Answered),
             Opened::Run(open) => Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags }))),
@@ -6220,6 +6226,22 @@ mod tests {
         mount_session(&host, "t");
         let Value::Object(control) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t" })).unwrap() else { panic!() };
         assert!(guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &control).is_ok(), "control: with its client the leg begins");
+    }
+
+    #[test]
+    fn a_leg_flag_that_is_not_a_boolean_is_refused_by_name() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
+        mount_session(&host, "t");
+        for flag in ["wire", "stream", "framed", "input"] {
+            let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t", flag: "yes" })).unwrap() else { panic!() };
+            let refused = guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).expect_err("a mistyped flag is refused");
+            assert!(refused.message.contains(&format!("the {flag} option is a boolean")), "{}", refused.message);
+        }
+        let Value::Object(control) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "stream": false, "framed": null, "client": false, "orbital": "Split", "targetTrait": "Back", "event": "STORE", "clientId": "t" })).unwrap() else { panic!() };
+        assert!(guest.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &control).is_ok(), "control: booleans and null begin the leg");
     }
 
     #[test]
