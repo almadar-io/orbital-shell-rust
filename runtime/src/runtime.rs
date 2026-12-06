@@ -1637,6 +1637,10 @@ impl Host {
         let mut out = ValueMap::new();
         out.insert("status".to_string().into(), Value::Int(answer.status.into()));
         out.insert("body".to_string().into(), Value::string(answer.body));
+        if let Some(headers) = answer.headers {
+            let headers: ValueMap = headers.into_iter().map(|(k, v)| (k.into(), Value::string(v))).collect();
+            out.insert("headers".to_string().into(), Value::object(headers));
+        }
         Ok(Value::object(out))
     }
 
@@ -2063,6 +2067,7 @@ impl Host {
         raw_body: &str,
         timeout: Option<std::time::Duration>,
         drive_ticks: bool,
+        session: Option<&str>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
@@ -3829,7 +3834,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Hooked",
-                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "number" }, { "name": "body", "type": "string" }, { "name": "got", "type": "string" }] },
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "number" }, { "name": "body", "type": "string" }, { "name": "got", "type": "string" }, { "name": "location", "type": "string" }] },
                 "traits": [{
                     "name": "Caller", "linkedEntity": "Run",
                     "stateMachine": {
@@ -3846,7 +3851,7 @@ mod tests {
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "PING", "inbound": { "name": "hook", "answers": "PING_ANSWERED" } }],
-                        "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["emit", "PING_ANSWERED", { "status": 201, "body": "pong" }]] }]
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["emit", "PING_ANSWERED", { "status": 201, "body": "pong", "headers": { "location": "/runs/1" } }]] }]
                     }
                 }]
             }]
@@ -3864,6 +3869,127 @@ mod tests {
         }
     }
 
+    /// A `Caller` that delivers `{ inbound: "who", clientId? }` and a `who` hook answering `@user.id` as its body.
+    /// [`who_hook_program`] shaped as an MCP server is: the hook trait and the trait that reads `@user` both sit on a
+    /// boot page, and the identity travels from one to the other and back before the hook answers.
+    fn who_hook_boot_program(client: Option<&str>) -> orbital_core::OrbitalSchema {
+        let mut program = serde_json::to_value(who_hook_program(client)).unwrap();
+        let orbital = &mut program["orbitals"][0];
+        let traits = orbital["traits"].as_array_mut().unwrap();
+        traits[1] = serde_json::json!({
+            "name": "Who", "linkedEntity": "WhoRun",
+            "emits": [{ "event": "WHO_ANSWERED" }, { "event": "ASK" }],
+            "listens": [{ "event": "BACK", "triggers": "REPLY", "source": { "kind": "trait", "trait": "Tools" } }],
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "WHO", "inbound": { "name": "who", "answers": "WHO_ANSWERED" } }, { "key": "REPLY", "name": "Reply" }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "WHO", "effects": [["emit", "ASK", {}]] },
+                    { "from": "idle", "to": "idle", "event": "REPLY", "effects": [["emit", "WHO_ANSWERED", { "status": 200, "body": "@payload.id" }]] }]
+            }
+        });
+        traits.push(serde_json::json!({
+            "name": "Tools", "linkedEntity": "WhoRun",
+            "emits": [{ "event": "BACK" }],
+            "listens": [{ "event": "ASK", "triggers": "TOOL", "source": { "kind": "trait", "trait": "Who" } }],
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "TOOL", "name": "Tool" }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "TOOL", "effects": [["emit", "BACK", { "id": "@user.id" }]] }]
+            }
+        }));
+        orbital["pages"] = serde_json::json!([
+            { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Who" }, { "ref": "Tools" }] },
+            { "name": "Home", "path": "/", "traits": [{ "ref": "Caller" }] }]);
+        serde_json::from_value(program).expect("the program parses")
+    }
+
+    fn who_hook_program(client: Option<&str>) -> orbital_core::OrbitalSchema {
+        let mut delivery = serde_json::json!({ "inbound": "who", "body": "{}", "headers": {} });
+        if let Some(client) = client {
+            delivery["clientId"] = serde_json::json!(client);
+        }
+        serde_json::from_value(serde_json::json!({
+            "name": "WhoHooked",
+            "inbound": ["who"],
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "WhoHooked",
+                "entity": { "name": "WhoRun", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "number" }, { "name": "body", "type": "string" }, { "name": "got", "type": "string" }] },
+                "traits": [{
+                    "name": "Caller", "linkedEntity": "WhoRun",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                        "events": [{ "key": "GO", "name": "Go" }, { "key": "DONE", "name": "Done" }, { "key": "FAILED", "name": "Failed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", delivery, { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.status", "@payload.result.status"], ["set", "@entity.body", "@payload.result.body"]] },
+                            { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }]
+                    }
+                }, {
+                    "name": "Who", "linkedEntity": "WhoRun",
+                    "emits": [{ "event": "WHO_ANSWERED" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "WHO", "inbound": { "name": "who", "answers": "WHO_ANSWERED" } }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "WHO", "effects": [["emit", "WHO_ANSWERED", { "status": 200, "body": "@user.id" }]] }]
+                    }
+                }]
+            }]
+        }))
+        .expect("the program parses")
+    }
+
+    /// Run `Caller.GO` of [`who_hook_program`] in the program session, or in `asker`'s session when given, after
+    /// signing `s-alice` in as alice.
+    fn go_who(client: Option<&str>, asker: Option<&str>) -> (String, serde_json::Value) {
+        go_who_in(who_hook_program(client), asker)
+    }
+
+    fn go_who_in(program: orbital_core::OrbitalSchema, asker: Option<&str>) -> (String, serde_json::Value) {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(program).unwrap();
+        sign_in(&runtime, "s-alice", "alice");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (inner, thread_asker) = (Arc::clone(&runtime), asker.map(str::to_string));
+        std::thread::spawn(move || {
+            let _session = thread_asker.as_deref().map(|asker| inner.kernel.enter_session(asker));
+            let _ = tx.send(inner.dispatch_continuing("Caller", "default", "GO", Value::object(ValueMap::default()), None, None).map(|_| ()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
+        let snapshot = {
+            let _session = asker.map(|asker| runtime.kernel.enter_session(asker));
+            runtime.kernel.snapshot_trait("Caller", Some("default"))
+        };
+        (snapshot.state.clone(), answered(&snapshot))
+    }
+
+    #[test]
+    fn an_inbound_delivery_naming_a_session_runs_as_that_sessions_identity() {
+        let (state, answer) = go_who(Some("s-alice"), None);
+        assert_eq!(state, "done", "{answer}");
+        assert_eq!(answer["body"], "alice", "the hook reads the named session's identity: {answer}");
+        let (state, answer) = go_who(None, None);
+        assert_eq!(state, "done", "{answer}");
+        assert_eq!(answer["body"], "anonymous", "control: a delivery naming no session runs as no one: {answer}");
+        let (state, answer) = go_who(Some("s-unknown"), None);
+        assert_eq!(state, "done", "{answer}");
+        assert_eq!(answer["body"], "anonymous", "edge: a session nobody signed in to is the anonymous viewer: {answer}");
+        let (state, refused) = go_who(Some("s-alice"), Some("s-mallory"));
+        assert_eq!(state, "failed", "edge: a viewer's own step may not name another session: {refused}");
+        assert!(refused.as_str().is_some_and(|e| e.contains("program-session")), "{refused}");
+    }
+
+    #[test]
+    fn an_inbound_delivery_naming_a_session_keeps_its_identity_across_boot_traits() {
+        let (state, answer) = go_who_in(who_hook_boot_program(Some("s-alice")), None);
+        assert_eq!(state, "done", "{answer}");
+        assert_eq!(answer["body"], "alice", "a boot trait the hook asks reads the named session's identity: {answer}");
+        let (state, answer) = go_who_in(who_hook_boot_program(None), None);
+        assert_eq!(state, "done", "{answer}");
+        assert_eq!(answer["body"], "anonymous", "control: a delivery naming no session is anonymous: {answer}");
+    }
+
     fn go_hook(hook: &str) -> (String, serde_json::Value) {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(hooked_program()).unwrap();
@@ -3876,6 +4002,25 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
         let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
         (snapshot.state.clone(), answered(&snapshot))
+    }
+
+    #[test]
+    fn an_inbound_program_dispatch_answers_the_handlers_headers() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(hooked_program()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            let payload: Value = serde_json::from_value(serde_json::json!({ "hook": "hook" })).unwrap();
+            let _ = tx.send(inner.dispatch_continuing("Caller", "default", "GO", payload, None, None).map(|_| ()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
+        let snapshot = runtime.kernel.snapshot_trait("Caller", Some("default"));
+        let row = serde_json::to_value(&snapshot.entity).unwrap();
+        assert_eq!(snapshot.state, "done", "{row}");
+        assert_eq!(row["location"], "/runs/1", "the handler's headers reach the caller: {row}");
+        let (_, refused) = go_hook("nope");
+        assert_eq!(refused["status"], 404, "control: a refusal still answers without headers: {refused}");
     }
 
     #[test]
