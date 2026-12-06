@@ -592,7 +592,7 @@ pub fn App() -> Element {
             let Some(state) = borrow.as_mut() else {
                 return false;
             };
-            state.core.post(ClientIn::Navigate { path, params: None, crumb: None });
+            state.core.post(ClientIn::Navigate { path, params: None, crumb: None, replace: None });
             state.remote
         });
         #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
