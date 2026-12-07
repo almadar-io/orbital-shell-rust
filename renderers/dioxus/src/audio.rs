@@ -557,6 +557,10 @@ fn music_stop(fade_ms: u64) -> AudioPlay {
 
 fn load_audio(source: &str) -> Result<Vec<u8>, String> {
     let source = source.to_string();
+    if source.starts_with("data:") {
+        return timeline::data_url_bytes(&source)
+            .ok_or_else(|| "a data: audio source must carry a base64 body".to_string());
+    }
     if source.starts_with("http://") || source.starts_with("https://") {
         let response = ureq::get(&source)
             .call()
@@ -670,10 +674,7 @@ fn timeline_ask(
                 if decoded.contains_key(source) {
                     continue;
                 }
-                let bytes = match timeline::data_url_bytes(source) {
-                    Some(bytes) => bytes,
-                    None => load_audio(source).map_err(|error| AudioFailure::unavailable(format!("audio/schedule: {error}")))?,
-                };
+                let bytes = load_audio(source).map_err(|error| AudioFailure::unavailable(format!("audio/schedule: {error}")))?;
                 let decoder = Decoder::try_from(Cursor::new(bytes))
                     .map_err(|error| AudioFailure::unavailable(format!("audio/schedule: a source did not decode: {error}")))?;
                 let channels = decoder.channels();
@@ -804,6 +805,12 @@ mod tests {
             muted: false,
             volume: 0.7,
         }
+    }
+
+    #[test]
+    fn load_audio_reads_a_base64_data_url_and_refuses_a_data_url_without_one() {
+        assert_eq!(load_audio("data:audio/wav;base64,SGVsbG8=").unwrap(), b"Hello".to_vec());
+        assert!(load_audio("data:text/plain,hello").is_err());
     }
 
     #[test]

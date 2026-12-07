@@ -32,7 +32,7 @@ orbital-canvas = { git = "https://github.com/almadar-io/orbital-canvas", branch 
 
 [features]
 gpu = ["dep:orbital-canvas"]
-desktop = ["dep:orbital-client-dioxus", "dep:orbital-client-tui", "dep:tracing-subscriber", "orbital-core/client-http"]
+desktop = ["dep:orbital-client-dioxus", "dep:orbital-client-tui", "dep:tracing-subscriber"]
 
 [[bin]]
 name = "orb-desktop"

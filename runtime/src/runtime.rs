@@ -119,7 +119,7 @@ impl SelfSubstrate {
         // In a program step the asking session is the step's asker (EXEC-FIELD-3), not the program session.
         let session = asker.session().map(str::to_string);
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
-        let posted = Posted { origin: asker.client().or(asker.session()).map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())) };
+        let posted = Posted { origin: asker.client().or(asker.session()).map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: None };
         Box::new(move || {
             let runtime = this.shared();
             let _turn = runtime.as_ref().zip(session.as_deref()).map(|(runtime, session)| runtime.kernel.host_turn(Some(session)));
@@ -221,7 +221,7 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
 
     /// The op for the asking dispatch's tab, in its route mount (the kernel's sink names both on the asker).
     fn run_as(&self, asker: &orbital_core::runtime::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
-        self.run_for(&Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())) }, op, args)
+        self.run_for(&Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: None }, op, args)
     }
 }
 
@@ -744,33 +744,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let mut dispatches = Vec::new();
         loop {
             match live.try_recv() {
-                Ok(item) => {
-                    let target = if matches!(item.target, orbital_core::effects::LiveTarget::Origin) { "origin" } else { "peers" };
-                    let json = match item.dispatch {
-                        Some(dispatch) => {
-                            let Some(client) = item.origin_client_id else { continue };
-                            serde_json::json!({
-                                "kind": "dispatch",
-                                "clientId": client,
-                                "target": "origin",
-                                "orbitalName": dispatch.orbital_name,
-                                "request": &dispatch.request,
-                                "response": dispatch.response,
-                            })
-                        }
-                        // A pushed emit (a program-wide trait's, a persisted row's, a call's message): the viewer folds it
-                        // as its served client folds the live stream's emits.
-                        None => serde_json::json!({
-                            "kind": "push",
-                            "clientId": item.origin_client_id.unwrap_or_default(),
-                            "target": target,
-                            "emitted": { "event": item.event, "payload": item.payload.map(|p| orbital_core::json_value::value_to_json(&p)), "source": item.source },
-                        }),
-                    };
-                    if let Ok(value) = serde_json::from_value(json) {
-                        dispatches.push(value);
-                    }
-                }
+                Ok(item) => dispatches.extend(item.host_item_value()),
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     *live = live.resubscribe();
                     if let Ok(value) = serde_json::from_value(serde_json::json!({ "kind": "resync", "type": "resync" })) {
@@ -898,6 +872,8 @@ struct Posted {
     mount: Option<Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>>,
     /// Who the work steps for, carried from where it began; `None` is the program's own work.
     of: Option<PostedFor>,
+    /// The locale the request that began the work entered in: its dispatch runs in it on every turn, resumes included (EXEC-SEED-1).
+    locale: Option<String>,
 }
 
 /// Who posted work steps for (P-058 step 11 B3): a request's session, the run that asked, or the run whose deferred ask a
@@ -926,6 +902,14 @@ impl Posted {
             Some(session) => Posted { of: Some(PostedFor::Session(Arc::from(session))), ..self.clone() },
             None => self.clone(),
         }
+    }
+}
+
+/// The locale a begun leg's dispatches run in; an input request names none (as [`Host::enter_leg`] enters none).
+fn leg_locale(begun: &LegBegun) -> Option<String> {
+    match begun.plan {
+        RequestPlan::Input { .. } => None,
+        _ => begun.request.locale.clone(),
     }
 }
 
@@ -1727,16 +1711,16 @@ impl Host {
     fn leg_posted(&self, leg: &str, held: Option<&str>) -> Result<Posted, String> {
         let legs = self.legs.lock();
         let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
-        let (origin, of) = match (held, &open.begun) {
+        let (origin, of, locale) = match (held, &open.begun) {
             (Some(run), _) => {
                 let requester = &open.adopted.get(run).ok_or_else(|| format!("leg {leg} holds no completion {run}"))?.requester;
-                (requester.client_id.clone(), Some(PostedFor::Parked(Arc::clone(requester))))
+                (requester.client_id.clone(), Some(PostedFor::Parked(Arc::clone(requester))), None)
             }
-            (None, LegOf::Request(begun)) => (begun.request.client_id.clone(), begun.runs_in().map(|session| PostedFor::Session(Arc::from(session)))),
-            (None, LegOf::Completion(parked)) => (parked.requester.client_id.clone(), Some(PostedFor::Parked(Arc::clone(&parked.requester)))),
-            (None, LegOf::Plain { .. } | LegOf::Tick { .. }) => (None, None),
+            (None, LegOf::Request(begun)) => (begun.request.client_id.clone(), begun.runs_in().map(|session| PostedFor::Session(Arc::from(session))), leg_locale(begun)),
+            (None, LegOf::Completion(parked)) => (parked.requester.client_id.clone(), Some(PostedFor::Parked(Arc::clone(&parked.requester))), None),
+            (None, LegOf::Plain { .. } | LegOf::Tick { .. }) => (None, None, None),
         };
-        Ok(Posted { origin, mount: Some(open.lineage.clone()), of })
+        Ok(Posted { origin, mount: Some(open.lineage.clone()), of, locale })
     }
 
     /// The scope an open `.lolo` leg's steps and answer run in: a request's session and locale, or the session and
@@ -1772,7 +1756,7 @@ impl Host {
             (e.to_string(), refusal.code, refusal.status)
         };
         let RequestRun { request, entity_id, payload, plan, .. } = &begun.open;
-        let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), ..outer.in_session(begun.runs_in()) };
+        let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: leg_locale(begun).or_else(|| outer.locale.clone()), ..outer.in_session(begun.runs_in()) };
         match plan {
             RequestPlan::Input { trait_name } => self.dispatch_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), None, None).map_err(failed),
             RequestPlan::Targeted { trait_name, delivery, log } => {
@@ -1946,6 +1930,7 @@ impl Host {
             Some((trait_name, event)) => dispatch.naming(trait_name, event),
             None => dispatch,
         };
+        let dispatch = dispatch.in_locale(posted.locale.as_deref());
         posted.turn(&self.kernel).post_dispatch(dispatch, to).wait().map_err(dispatch_host_error)
     }
 
@@ -5315,6 +5300,76 @@ mod tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Face" }, { "ref": "Back" }] }]
             }]
         })
+    }
+
+    /// A program declaring `en` and `ar` whose `Greeter` asks a fetch on `GO` and, when the fetch's `L` arrives, keeps the
+    /// greeting it reads in the locale it runs in.
+    fn greeting_program() -> serde_json::Value {
+        serde_json::json!({
+            "name": "App", "typeContractVersion": 1, "locales": ["en", "ar"],
+            "messages": { "en": { "App:hello": "Hello" }, "ar": { "App:hello": "Marhaba" } },
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Pick", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
+                "traits": [{
+                    "name": "Greeter", "linkedEntity": "Pick",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "GO", "name": "Go" }, { "key": "L", "name": "Listed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [["fetch", "Card", { "emit": { "success": "L" } }]] },
+                            { "from": "idle", "to": "idle", "event": "L", "effects": [["set", "@entity.seen", ["i18n/t", "App:hello"]]] }] }
+                }]
+            }, {
+                "name": "Cards",
+                "entity": { "name": "Card", "persistence": "persistent", "collection": "cards", "read_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": []
+            }]
+        })
+    }
+
+    /// What `Greeter` kept after a `GO` leg entered in `locale`: answered natively, or by a `.lolo` leg whose fetch's `L`
+    /// arrives on a later step of the leg (a turn after the one that asked).
+    fn greeting_after_a_leg(locale: Option<&str>, lolo: bool) -> String {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(serde_json::from_value(greeting_program()).unwrap()).unwrap();
+        mount_session(&host, "tab-1");
+        let mut request = serde_json::json!({ "orbital": "Main", "targetTrait": "Greeter", "event": "GO", "clientId": "tab-1", "wire": true, "client": false });
+        if let Some(locale) = locale {
+            request["locale"] = serde_json::json!(locale);
+        }
+        let Value::Object(options) = serde_json::from_value::<Value>(request).unwrap() else { panic!() };
+        let payload = Value::Null;
+        if !lolo {
+            host.request_answer(&payload, &options).expect("the native leg answers");
+        } else {
+            let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
+            guest.drive_by_lolo().unwrap();
+            let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).expect("the leg begins"));
+            let id = begun["leg"].as_str().unwrap().to_string();
+            guest.in_leg(&id, Box::new(|| guest.step("Greeter", None, "GO", Value::Null, None, Some(&id), None).map(|_| Value::Null))).unwrap();
+            guest.in_leg(&id, Box::new(|| guest.step("Greeter", None, "L", Value::Null, None, Some(&id), None).map(|_| Value::Null))).unwrap();
+            guest.finish_leg(&id).map_err(|f| f.message).unwrap();
+        }
+        let turn = host.kernel.host_turn(Some("tab-1"));
+        serde_json::to_value(&turn.snapshot_trait("Greeter", None).entity).unwrap()["seen"].as_str().unwrap_or_default().to_string()
+    }
+
+    // G-CROSS-992 (EXEC-SEED-1): the locale a request entered with is the locale its dispatch runs in on every turn.
+    #[test]
+    fn a_native_leg_with_a_suspending_ask_answered_later_runs_its_trait_in_the_requests_locale() {
+        assert_eq!(greeting_after_a_leg(Some("ar"), false), "Marhaba");
+    }
+
+    #[test]
+    fn a_lolo_leg_whose_ask_is_answered_on_a_later_step_runs_that_step_in_the_requests_locale() {
+        assert_eq!(greeting_after_a_leg(Some("ar"), true), "Marhaba");
+    }
+
+    #[test]
+    fn control_a_leg_naming_no_locale_runs_its_trait_in_the_first_declared_locale_natively_and_through_lolo() {
+        assert_eq!(greeting_after_a_leg(None, false), "Hello");
+        assert_eq!(greeting_after_a_leg(None, true), "Hello");
     }
 
     /// Each of `legs` answered by a fresh host running `program`: natively, or through a `.lolo` leg (`begin_leg`, one

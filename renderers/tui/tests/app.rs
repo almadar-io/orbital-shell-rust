@@ -739,3 +739,76 @@ mod code_block_buffer {
         assert_eq!(sent[3].0, "HOV");
     }
 }
+
+fn dock_text(extra: serde_json::Value) -> String {
+    let mut props = serde_json::json!({
+        "type": "dock-layout",
+        "main": { "type": "typography", "content": "m" },
+        "secondarySidebar": { "type": "typography", "content": "s" }
+    });
+    props.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    app(vec![orbital("Notes", &props)]).render_to_text(100, 20).unwrap()
+}
+
+#[test]
+fn dock_layout_draws_the_secondary_sidebar_as_a_percentage_ratio_with_its_default() {
+    let text = dock_text(serde_json::json!({}));
+    assert!(text.contains("secondary 25%"), "{text}");
+    assert!(!text.contains("280px"), "{text}");
+}
+
+#[test]
+fn dock_layout_draws_a_given_secondary_sidebar_ratio_and_its_minimum_size() {
+    let text = dock_text(serde_json::json!({ "secondarySidebarWidth": 40, "secondarySidebarMinSize": 200 }));
+    assert!(text.contains("secondary 40% min 200px"), "{text}");
+}
+
+#[test]
+fn control_a_collapsed_secondary_sidebar_draws_no_secondary_region() {
+    let text = dock_text(serde_json::json!({ "secondarySidebarCollapsed": true }));
+    assert!(!text.contains("secondary"), "{text}");
+}
+
+#[test]
+fn search_input_draws_each_suggestion_with_its_badge() {
+    let text = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({
+            "type": "search-input",
+            "placeholder": "Find",
+            "suggestions": [
+                { "label": "Ada Lovelace", "value": "ada", "badge": "Person" },
+                { "label": "Backlog", "value": "b", "description": "open items" }
+            ]
+        }),
+    )])
+    .render_to_text(100, 20)
+    .unwrap();
+    assert!(text.contains("Ada Lovelace  [Person]"), "{text}");
+    assert!(text.contains("Backlog  open items"), "{text}");
+}
+
+#[test]
+fn guest_view_paints_its_children_and_machine_panel_lists_its_hops() {
+    let text = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({
+            "type": "guest-view",
+            "guest": "guest-1", "source": "Guest", "deliver": "GUEST_EVENT",
+            "children": [{ "type": "typography", "content": "inside-guest" }]
+        }),
+    )])
+    .render_to_text(100, 20)
+    .unwrap();
+    assert!(text.contains("inside-guest"), "{text}");
+    let panel = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({
+            "type": "machine-panel",
+            "transitions": [{ "traitName": "Door", "from": "closed", "to": "open", "event": "OPEN" }]
+        }),
+    )])
+    .render_to_text(100, 20)
+    .unwrap();
+    assert!(panel.contains("Door: closed -> open on OPEN"), "{panel}");
+}

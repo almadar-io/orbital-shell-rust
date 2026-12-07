@@ -47,9 +47,13 @@ impl PatternRenderer for DockLayoutRenderer {
         }
         regions.push("main".to_string());
         if has("secondarySidebar") && !get_bool_or(props, "secondarySidebarCollapsed", false) {
+            let min = match props.as_object().and_then(|o| o.get("secondarySidebarMinSize")) {
+                Some(_) => format!(" min {}px", get_number_or(props, "secondarySidebarMinSize", 240.0) as i64),
+                None => String::new(),
+            };
             regions.push(format!(
-                "secondary {}px",
-                get_number_or(props, "secondarySidebarWidth", 280.0) as i64
+                "secondary {}%{min}",
+                get_number_or(props, "secondarySidebarWidth", 25.0) as i64
             ));
         }
         let mut lines = vec![Line::from(regions.join(" | "))];

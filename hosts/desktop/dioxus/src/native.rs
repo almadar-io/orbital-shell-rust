@@ -76,7 +76,7 @@ pub fn register_bundled_files(list: &str, read: impl Fn(&str) -> Result<Vec<u8>,
 
 /// What a restarted app reads the viewer's identity and locale from. Where the OS keychain is built in (desktop with
 /// `native-sign-in`) the identity lives there and `<home>/.almadar/native/<program>/kept.json` holds only the locale;
-/// elsewhere that file holds the identity too.
+/// elsewhere that file holds the locale too and no identity is kept, so the viewer signs in again after a restart.
 fn kept_keeper(program: &str) -> Option<std::sync::Arc<dyn orbital_core::client::client_kernel::PortKeeper>> {
     let home = std::env::var_os("HOME")?;
     let folder: String = program

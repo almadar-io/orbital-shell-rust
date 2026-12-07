@@ -261,7 +261,19 @@ fn answer_host_ask(
     if let Err(error) = &answer {
         tracing::error!(op = %ask.op, source_trait = %ask.source_trait, kind = error.kind, message = %error.error, "native host ask failed");
     }
+    let succeeded = answer.is_ok();
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.core.post(ClientIn::HostAsked { op: ask.op.clone(), succeeded });
+        }
+    });
     let Some(completion) = ask.completion else {
+        APP.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.core.run_blocking();
+            }
+        });
+        bump(version);
         return;
     };
     let outcome = match answer {

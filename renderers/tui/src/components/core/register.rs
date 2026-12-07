@@ -202,6 +202,8 @@ use crate::components::core::organisms::detail_panel::DetailPanelRenderer as Det
 use crate::components::core::organisms::dock_layout::DockLayoutRenderer as DockLayoutRenderer;
 use crate::components::core::organisms::drawer_slot::DrawerSlotRenderer as DrawerSlotRenderer;
 use crate::components::core::organisms::flow_canvas::FlowCanvasRenderer as FlowCanvasRenderer;
+use crate::components::core::organisms::machine_panel::MachinePanelRenderer as MachinePanelRenderer;
+use crate::components::core::molecules::guest_view::GuestViewRenderer as GuestViewRenderer;
 use crate::components::core::organisms::form::FormRenderer as FormRenderer;
 use crate::components::core::organisms::form_section::FormRenderer as FormSectionRenderer;
 use crate::components::core::organisms::layers_panel::LayersPanelRenderer as LayersPanelRenderer;
@@ -424,6 +426,8 @@ pub fn register_terminal(registry: &mut crate::PatternRegistry) {
     registry.register(Box::new(DetailPanelRenderer));
     registry.register(Box::new(DockLayoutRenderer));
     registry.register(Box::new(DrawerSlotRenderer));
+    registry.register(Box::new(MachinePanelRenderer));
+    registry.register(Box::new(GuestViewRenderer));
     registry.register(Box::new(FlowCanvasRenderer));
     registry.register(Box::new(FormRenderer));
     registry.register(Box::new(FormSectionRenderer));

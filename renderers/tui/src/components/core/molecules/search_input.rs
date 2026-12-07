@@ -29,17 +29,50 @@ impl PatternRenderer for SearchInputRenderer {
         _entity: Option<&Value>,
         _ctx: &mut RenderContext<'_>,
     ) {
+        use ratatui::layout::{Constraint, Layout};
         use ratatui::style::{Color, Style};
         use ratatui::text::{Line, Span};
         use ratatui::widgets::{Block, Borders, Paragraph};
         let placeholder = get_string_or(props, "placeholder", "Search...");
+        let suggestions = get_array(props, "suggestions");
+        let [box_area, list_area] = Layout::vertical([
+            Constraint::Length(3.min(area.height)),
+            Constraint::Min(0),
+        ])
+        .areas(area);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw("🔍 "),
                 Span::styled(placeholder, Style::default().fg(Color::DarkGray)),
             ]))
             .block(Block::default().borders(Borders::ALL)),
-            area,
+            box_area,
         );
+        let rows: Vec<Line> = suggestions
+            .iter()
+            .filter_map(|s| s.as_object())
+            .map(|o| {
+                let text = |k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                let mut spans = vec![Span::raw(text("label").to_string())];
+                let badge = text("badge");
+                if !badge.is_empty() {
+                    spans.push(Span::styled(
+                        format!("  [{badge}]"),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                }
+                let description = text("description");
+                if !description.is_empty() {
+                    spans.push(Span::styled(
+                        format!("  {description}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .collect();
+        if !rows.is_empty() {
+            frame.render_widget(Paragraph::new(rows), list_area);
+        }
     }
 }
