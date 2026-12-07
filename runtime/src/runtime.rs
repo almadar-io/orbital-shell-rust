@@ -2067,7 +2067,7 @@ impl Host {
                     None => turn.start_inbound_as_session(session, &route, headers, &raw_body, credential.as_deref()),
                 }
             } else {
-                kernel.start_inbound(&route, headers, &raw_body, credential.as_deref())
+                turn.start_inbound(&route, headers, &raw_body, credential.as_deref())
             }
         })
     }
@@ -3293,10 +3293,10 @@ mod tests {
                             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                                 first,
                                 ["program/dispatch", "Notes.ADD_NOTE", { "title": "second" }, { "emit": { "success": "POSTED", "failure": "POSTED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "POSTED", "effects": [["set", "@entity.title", "@payload.text"]] },
-                            { "from": "done", "to": "done", "event": "POSTED", "effects": [["set", "@entity.title", "@payload.text"]] },
-                            { "from": "failed", "to": "failed", "event": "POSTED", "effects": [["set", "@entity.title", "@payload.text"]] },
-                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.got", "@payload.text"]] },
+                            { "from": "idle", "to": "idle", "event": "POSTED", "effects": [["set", "@entity.title", "@payload.value"]] },
+                            { "from": "done", "to": "done", "event": "POSTED", "effects": [["set", "@entity.title", "@payload.value"]] },
+                            { "from": "failed", "to": "failed", "event": "POSTED", "effects": [["set", "@entity.title", "@payload.value"]] },
+                            { "from": "idle", "to": "done", "event": "DONE", "effects": [["set", "@entity.got", "@payload.value"]] },
                             { "from": "idle", "to": "failed", "event": "FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }]))
                 }, {
                     "name": "Notes", "linkedEntity": "Note",
@@ -3329,12 +3329,15 @@ mod tests {
         });
         let snapshot = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested dispatch returns").unwrap();
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
-        let text = |field: &str| entity[field].as_str().unwrap_or_default().to_string();
+        let text = |field: &str| match &entity[field] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Null => String::new(),
+            answer => answer.to_string(),
+        };
         (runtime, snapshot.state, text("got"), text("title"))
     }
 
     #[test]
-    #[ignore = "G-ORBITAL-SHELL-RUST-039: an unkeyed nested program/dispatch returns no reply text to its route"]
     fn a_second_dispatch_in_the_same_step_keeps_its_own_route_after_the_first_nested_one() {
         let (runtime, state, got, title) = go_as_with_title("u1");
         assert_eq!(state, "done", "{got}");
@@ -3347,7 +3350,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "G-ORBITAL-SHELL-RUST-039: an unkeyed nested program/dispatch returns no reply text to its route"]
     fn a_program_dispatch_runs_the_declared_input_through_the_server_as_the_asking_viewer() {
         let (runtime, state, got) = go_as("u1");
         assert_eq!(state, "done", "{got}");
@@ -3358,7 +3360,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "G-ORBITAL-SHELL-RUST-039: an unkeyed nested program/dispatch returns no reply text to its route"]
     fn control_the_nested_dispatch_keeps_the_asking_viewer_so_the_inputs_guard_refuses_another() {
         let (runtime, state, got) = go_as("u2");
         assert_eq!(state, "done", "a refused dispatch is still an answer a model can be told");
@@ -4272,8 +4273,10 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
-            if snapshot.state != "idle" {
-                return (snapshot.state.clone(), answered(&snapshot));
+            let answer = answered(&snapshot);
+            let recorded = if snapshot.state == "done" { !answer["status"].is_null() } else { !answer.is_null() };
+            if snapshot.state != "idle" && recorded {
+                return (snapshot.state.clone(), answer);
             }
             assert!(std::time::Instant::now() < deadline, "the keyed delivery never completed");
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -5379,6 +5382,8 @@ mod tests {
         if lolo {
             guest.drive_by_lolo().unwrap();
         }
+        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, site: Some(site.clone()) };
+        let _ = host.sink.begin_dispatch().answer(&|_: &orbital_core::runtime::resumable::IoRequest| orbital_core::runtime::resumable::IoAnswer::ServiceDeferred, &call);
         host.sink.complete(&site, "k1", Ok(Value::Null));
         // A completion is a message to its owner on either kernel (P-058 W19b A3): read what it did once that work drained.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -5676,6 +5681,8 @@ mod tests {
             entity_id: orbital_core::RUNTIME_SINGLETON.to_string(),
             emit: orbital_core::runtime::resumable::CallRoutes { success: Some("INIT".to_string()), ..Default::default() },
         };
+        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, site: Some(site.clone()) };
+        let _ = host.sink.begin_dispatch().answer(&|_: &orbital_core::runtime::resumable::IoRequest| orbital_core::runtime::resumable::IoAnswer::ServiceDeferred, &call);
         host.sink.complete(&site, "k1", Ok(Value::Null));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while host.kernel.owner_work_in_flight() {
@@ -5732,6 +5739,8 @@ mod tests {
             emit: orbital_core::runtime::resumable::CallRoutes { success: Some("STORE".to_string()), ..Default::default() },
         };
         guest.drive_by_lolo().unwrap();
+        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, site: Some(site.clone()) };
+        let _ = host.sink.begin_dispatch().answer(&|_: &orbital_core::runtime::resumable::IoRequest| orbital_core::runtime::resumable::IoAnswer::ServiceDeferred, &call);
         host.sink.complete(&site, "k1", Ok(Value::Null));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while host.kernel.owner_work_in_flight() {

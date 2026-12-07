@@ -423,6 +423,7 @@ impl CustomPaintSource for GamePaintSource {
             if let Ok(epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                 host.set_epoch_clock(epoch.as_secs_f64() * 1000.0);
             }
+            host.set_motion(!crate::native::reduced_motion());
             (host.frame_packet()?, host.has_scene_events())
         };
         let (texture, handle, _, _) = self.target.as_ref()?;

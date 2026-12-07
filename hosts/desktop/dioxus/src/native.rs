@@ -36,6 +36,15 @@ fn system_reduced_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+#[cfg(target_os = "linux")]
+fn system_reduced_motion() -> bool {
+    std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "false")
+        .unwrap_or(false)
+}
+
 #[cfg(target_os = "android")]
 pub fn set_android_app(app: android_activity::AndroidApp) {
     blitz_shell::set_android_app(app);
@@ -120,7 +129,7 @@ pub fn start_server(
 pub fn open_window(css_texts: Vec<String>, title: &str) {
     tracing::info!(target: shell::NS, css_sheets = css_texts.len(), "native window");
     CSS_TEXT.with(|c| *c.borrow_mut() = css_texts);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     set_reduced_motion(system_reduced_motion());
 
     let attrs = dioxus_native::WindowAttributes::default().with_title(title.to_string());
