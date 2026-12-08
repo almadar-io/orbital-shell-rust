@@ -4797,6 +4797,21 @@ mod tests {
         assert_eq!(wired["success"], true, "control: a `wire` dispatch whose door states `client: false` is the program's own: {wired}");
     }
 
+    /// G-ORBITAL-CORE-351, twin of `exec_dist::server_page_access_reach`: a client's mount of a trait no route page binds
+    /// (`Signer` here) is refused before anything runs; a route page's trait (`Meter`) mounts, and the program's own mount runs.
+    #[test]
+    fn a_native_host_refuses_a_client_mount_of_a_trait_no_page_it_may_open_binds() {
+        let runtime = reach();
+        mount_session(&runtime, "c1");
+        let gated = |response: &serde_json::Value| response["rejections"][0]["code"] == "not-client-sendable";
+        let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "event": "INIT", "mount": [{ "trait": "Signer", "event": "INIT" }], "clientId": "c1" })).unwrap();
+        assert!(gated(&refused), "{refused}");
+        let page = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": true, "orbital": "Bucket", "event": "INIT", "mount": [{ "trait": "Meter", "event": "INIT" }], "clientId": "c1" })).unwrap();
+        assert!(!gated(&page), "control: a route page's trait mounts: {page}");
+        let program = dispatch_request(&runtime, serde_json::json!({ "orbital": "Bucket", "event": "INIT", "mount": [{ "trait": "Signer", "event": "INIT" }] })).unwrap();
+        assert!(!gated(&program), "control: the program's own mount: {program}");
+    }
+
     /// G-CROSS-959 deny by default, twin of `request_tests::a_wire_request_with_no_client_option_is_on_the_client_channel`:
     /// a `wire` dispatch whose door states no `client` option is a client's, so an internal step is refused; a
     /// `client` option that is not a boolean refuses the request.
