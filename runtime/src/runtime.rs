@@ -119,7 +119,7 @@ impl SelfSubstrate {
         // In a program step the asking session is the step's asker (EXEC-FIELD-3), not the program session.
         let session = asker.session().map(str::to_string);
         // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
-        let posted = Posted { origin: asker.client().or(asker.session()).map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: None };
+        let posted = Posted { origin: asker.client().or(asker.session()).map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: asker.locale().map(str::to_string) };
         Box::new(move || {
             let runtime = this.shared();
             let _turn = runtime.as_ref().zip(session.as_deref()).map(|(runtime, session)| runtime.kernel.host_turn(Some(session)));
@@ -221,7 +221,7 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
 
     /// The op for the asking dispatch's tab, in its route mount (the kernel's sink names both on the asker).
     fn run_as(&self, asker: &orbital_core::runtime::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
-        self.run_for(&Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: None }, op, args)
+        self.run_for(&Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: asker.locale().map(str::to_string) }, op, args)
     }
 }
 
