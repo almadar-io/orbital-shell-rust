@@ -121,7 +121,7 @@ fn boot_only_program() -> OrbitalSchema {
         "orbitals": [{
             "name": "Boot",
             "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{ "name": "Work", "linkedEntity": "Run", "stateMachine": {
+            "traits": [{ "name": "Work", "owner": "program", "linkedEntity": "Run", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }]
             } }],

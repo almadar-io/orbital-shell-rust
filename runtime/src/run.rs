@@ -215,7 +215,7 @@ mod tests {
                     { "name": "id", "type": "string" }, { "name": "due", "type": "boolean", "nullable": true }
                 ] },
                 "traits": [{
-                    "name": "Starter", "linkedEntity": "Flow",
+                    "name": "Starter", "owner": "program", "linkedEntity": "Flow",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "started" }],
                         "events": [{ "key": "INIT", "name": "INIT" }, { "key": "DUE", "name": "DUE" }],
@@ -323,7 +323,7 @@ mod tests {
                     { "name": "id", "type": "string" }, { "name": "inited", "type": "boolean", "default": false }
                 ] },
                 "traits": [{
-                    "name": "Starter", "linkedEntity": "Box",
+                    "name": "Starter", "owner": "program", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "ready", "isInitial": true }],
                         "events": [{ "key": "INIT", "name": "INIT" }],
@@ -331,7 +331,7 @@ mod tests {
                     },
                     "emits": [{ "event": "GO" }]
                 }, {
-                    "name": "Worker", "linkedEntity": "Box",
+                    "name": "Worker", "owner": "program", "linkedEntity": "Box",
                     "listens": [{ "event": "GO", "triggers": "GO", "source": { "kind": "trait", "trait": "Starter" } }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }, { "name": "busy" }],
@@ -393,7 +393,7 @@ mod tests {
                 "name": "Jobs",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "booted", "type": "boolean", "default": false }] },
                 "traits": [{
-                    "name": "Worker", "linkedEntity": "Job",
+                    "name": "Worker", "owner": "program", "linkedEntity": "Job",
                     "listens": [{ "event": "GO", "triggers": "GO", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Asker" } }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "worked" }],

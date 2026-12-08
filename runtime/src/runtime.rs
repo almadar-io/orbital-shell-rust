@@ -2783,11 +2783,11 @@ mod tests {
             { "name": "Back",
               "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
               "traits": [
-                  { "name": "Sender", "linkedEntity": "Job",
+                  { "name": "Sender", "owner": "program", "linkedEntity": "Job",
                     "emits": [{ "event": "TOUCH", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] } },
-                  { "name": "Line", "linkedEntity": "Job",
+                  { "name": "Line", "owner": "program", "linkedEntity": "Job",
                     "listens": [{ "event": "TOUCH", "triggers": "TOUCH", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "touched" }, { "name": "again" }], "transitions": [
                         { "from": "idle", "to": "touched", "event": "TOUCH" },
@@ -4122,7 +4122,7 @@ mod tests {
         let orbital = &mut program["orbitals"][0];
         let traits = orbital["traits"].as_array_mut().unwrap();
         traits[1] = serde_json::json!({
-            "name": "Who", "linkedEntity": "WhoRun",
+            "name": "Who", "owner": "program", "linkedEntity": "WhoRun",
             "emits": [{ "event": "WHO_ANSWERED" }, { "event": "ASK" }],
             "listens": [{ "event": "BACK", "triggers": "REPLY", "source": { "kind": "trait", "trait": "Tools" } }],
             "stateMachine": {
@@ -4134,7 +4134,7 @@ mod tests {
             }
         });
         traits.push(serde_json::json!({
-            "name": "Tools", "linkedEntity": "WhoRun",
+            "name": "Tools", "owner": "program", "linkedEntity": "WhoRun",
             "emits": [{ "event": "BACK" }],
             "listens": [{ "event": "ASK", "triggers": "TOOL", "source": { "kind": "trait", "trait": "Who" } }],
             "stateMachine": {
@@ -4651,8 +4651,7 @@ mod tests {
         assert!(outcome.get("ok").is_none(), "control: the host shapes nothing: {outcome}");
     }
 
-    // Host twin of the embedded server's `dispatch_wire` (embed.rs): a browser folds a `[optimistic]` trait's host
-    // report only when `transitions` shows the host passing through the state it holds (`host_report_continues`).
+    // Host twin of the embedded server's `dispatch_wire` (embed.rs): the answer lists the steps the host ran.
     #[test]
     fn a_wire_answer_lists_the_hops_the_host_ran_as_the_embedded_hosts_do() {
         let runtime = desk();
@@ -4925,7 +4924,7 @@ mod tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Front" }] }] },
               { "name": "Personas",
                 "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
-                "traits": [{ "name": "P", "linkedEntity": "Run",
+                "traits": [{ "name": "P", "owner": "program", "linkedEntity": "Run",
                     "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                         "events": [{ "key": "ACT", "name": "Act", "input": true }],
                         "transitions": [{ "from": "ready", "to": "ready", "event": "ACT", "effects": [["set", "@entity.n", 1]] }] } }],
@@ -5230,7 +5229,7 @@ mod tests {
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
+                "traits": [{ "name": "Signer", "owner": "program", "linkedEntity": "Person", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "out" }, { "name": "refused" }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", "tab-9", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
@@ -6080,7 +6079,7 @@ mod tests {
             "orbitals": [{
                 "name": "Keep",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "number", "default": 0 }] },
-                "traits": [{ "name": "Keeper", "linkedEntity": "Cell",
+                "traits": [{ "name": "Keeper", "owner": "program", "linkedEntity": "Cell",
                     "listens": [{ "event": "$MOUNT", "triggers": "READ" }],
                     "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
@@ -6089,7 +6088,7 @@ mod tests {
                         { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.words", 3]] },
                         { "from": "idle", "to": "idle", "event": "READ", "effects": [["when", ["=", "@entity.words", 0], ["emit", "ASKED", {}]]] },
                         { "from": "idle", "to": "idle", "event": "ASKED" }] } },
-                    { "name": "Viewer", "linkedEntity": "Cell", "stateMachine": {
+                    { "name": "Viewer", "owner": "program", "linkedEntity": "Cell", "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "INIT", "name": "Init" }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }],
@@ -6202,7 +6201,7 @@ mod tests {
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "number", "default": 0 }, { "name": "reads", "type": "number", "default": 0 }] },
                 "auxiliaryEntities": [{ "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
                 "traits": [
-                    { "name": "Keeper", "linkedEntity": "Cell",
+                    { "name": "Keeper", "owner": "program", "linkedEntity": "Cell",
                       "listens": [{ "event": "PAGE", "triggers": "READ", "source": { "kind": "trait", "trait": "Viewer" } }],
                       "stateMachine": machine(
                         serde_json::json!([{ "name": "idle", "isInitial": true }, { "name": "asked" }]),
@@ -6211,7 +6210,7 @@ mod tests {
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.words", 3]] },
                             { "from": "idle", "to": "asked", "event": "READ", "guard": ["=", "@entity.words", 0], "effects": [["set", "@entity.reads", 1]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [["set", "@entity.reads", 1]] }])) },
-                    { "name": "Viewer", "linkedEntity": "View",
+                    { "name": "Viewer", "owner": "program", "linkedEntity": "View",
                       "stateMachine": machine(
                         serde_json::json!([{ "name": "idle", "isInitial": true }]),
                         serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "PAGE", "name": "Page" }]),
@@ -6268,7 +6267,7 @@ mod tests {
                 "name": "Keep",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "number", "default": 0 }] },
                 "traits": [
-                    { "name": "Asker", "linkedEntity": "Cell",
+                    { "name": "Asker", "owner": "program", "linkedEntity": "Cell",
                       "listens": [{ "event": "$MOUNT", "triggers": "READ" }, { "event": "ANSWER", "triggers": "WORDS", "source": { "kind": "trait", "trait": "Answerer" } }],
                       "stateMachine": machine(
                         serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "READ", "name": "Read" }, { "key": "WORDS", "name": "Words" }, { "key": "ASK", "name": "Ask" }, { "key": "ASKED", "name": "Asked" }]),
@@ -6277,14 +6276,14 @@ mod tests {
                             { "from": "idle", "to": "idle", "event": "WORDS", "effects": [["set", "@entity.words", 3]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [["when", ["=", "@entity.words", 0], ["emit", "ASKED", {}]]] },
                             { "from": "idle", "to": "idle", "event": "ASKED" }])) },
-                    { "name": "Answerer", "linkedEntity": "Cell",
+                    { "name": "Answerer", "owner": "program", "linkedEntity": "Cell",
                       "listens": [{ "event": "ASK", "triggers": "ANSWER_ASK", "source": { "kind": "trait", "trait": "Asker" } }],
                       "stateMachine": machine(
                         serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "ANSWER_ASK", "name": "Answer ask" }, { "key": "ANSWER", "name": "Answer" }]),
                         serde_json::json!([
                             { "from": "idle", "to": "idle", "event": "INIT" },
                             { "from": "idle", "to": "idle", "event": "ANSWER_ASK", "effects": [["emit", "ANSWER", {}]] }])) },
-                    { "name": "Viewer", "linkedEntity": "Cell", "stateMachine": machine(serde_json::json!([{ "key": "INIT", "name": "Init" }]), serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])) }],
+                    { "name": "Viewer", "owner": "program", "linkedEntity": "Cell", "stateMachine": machine(serde_json::json!([{ "key": "INIT", "name": "Init" }]), serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])) }],
                 "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Answerer" }] }, { "name": "Home", "path": "/", "traits": [{ "ref": "Viewer" }] }]
             }]
         })
@@ -7308,7 +7307,7 @@ mod tests {
                 "name": "Signing",
                 "entity": { "name": "SignBox", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "token", "type": "string" }] },
                 "traits": [{
-                    "name": "Signer", "linkedEntity": "SignBox",
+                    "name": "Signer", "owner": "program", "linkedEntity": "SignBox",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "PRESENTED", "name": "Presented", "payloadSchema": [{ "name": "token", "type": "string", "required": true }] }, { "key": "VERIFIED", "name": "Verified" }],
@@ -8124,7 +8123,7 @@ mod tests {
         }, {
             "name": "LineOrbital",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
-            "traits": [{ "name": "Line", "linkedEntity": "Job",
+            "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "ShellOrbital", "trait": "Clock" } }],
                 "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "WORK", "name": "Work", "payloadSchema": [{ "name": "key", "type": "string" }] }],
@@ -8414,7 +8413,7 @@ mod tests {
                 "name": "Jobs",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{
-                    "name": "Bg", "linkedEntity": "Job",
+                    "name": "Bg", "owner": "program", "linkedEntity": "Job",
                     "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "orbital", "orbital": "Main", "trait": "Panel" } }],
                     "emits": [{ "event": "UPLOADED", "scope": "external" }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -8630,7 +8629,7 @@ mod tests {
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
         let frame = serde_json::to_value(items[0].frame_value()).unwrap();
-        assert_eq!(ran(&frame["response"]), vec![("Files".to_string(), "idle".to_string(), "READ_DONE".to_string())], "a tab adopts an optimistic trait's state only from a step the host ran from the state it holds (EXEC-DIST-4): {frame}");
+        assert_eq!(ran(&frame["response"]), vec![("Files".to_string(), "idle".to_string(), "READ_DONE".to_string())], "a deferred completion's push lists the steps the host ran: {frame}");
     }
 
     #[test]
@@ -8796,7 +8795,7 @@ mod tests {
                 "name": "Seed",
                 "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{
-                    "name": "Seeder", "linkedEntity": "Run",
+                    "name": "Seeder", "owner": "program", "linkedEntity": "Run",
                     "stateMachine": machine(
                         serde_json::json!([{ "name": "idle", "isInitial": true }]),
                         serde_json::json!([{ "key": "GO", "name": "Go", "input": true }, { "key": "NEXT", "name": "Next" }, { "key": "WROTE", "name": "Wrote" }, { "key": "REFUSED", "name": "Refused" }]),
