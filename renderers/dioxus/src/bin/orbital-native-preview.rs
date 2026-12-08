@@ -1,7 +1,7 @@
 //! Desktop preview for the dioxus-native (Blitz) render path.
 //!
 //! Usage:
-//!   orbital-native-preview <schema.orb> [--css <file.css>]... [--theme NAME] [--server URL] [--sign-in-site URL] [--events A,B,C] [--event NAME PAYLOAD_JSON]... [--capture-gpu PNG WIDTH HEIGHT] [--capture-scale DPR]
+//!   orbital-native-preview <schema.orb> [--css <file.css>]... [--theme NAME] [--server URL] [--sign-in-site URL] [--events A,B,C] [--navigate PATH]... [--event NAME PAYLOAD_JSON]... [--capture-gpu PNG WIDTH HEIGHT] [--capture-scale DPR]
 //!
 //! Resolves the schema with `orb resolve` (the pipeline `orb verify` runs),
 //! seeds singleton entities, opens a Blitz window, and optionally fires a
@@ -28,6 +28,7 @@ fn main() {
     let mut schema_path: Option<String> = None;
     let mut css_paths: Vec<String> = Vec::new();
     let mut events: Vec<(String, String)> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
     let mut gpu_capture: Option<(String, u32, u32)> = None;
     let mut capture_scale: f32 = 1.0;
     let mut export_client: Option<String> = None;
@@ -55,6 +56,13 @@ fn main() {
                         .filter(|s| !s.is_empty())
                         .map(|name| (name.to_string(), String::new())),
                 );
+            }
+            "--navigate" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--navigate requires a path");
+                    std::process::exit(2);
+                };
+                paths.push(path);
             }
             "--event" => {
                 let (Some(name), Some(payload)) = (args.next(), args.next()) else {
@@ -125,7 +133,7 @@ fn main() {
         }
     }
     let Some(schema_path) = schema_path else {
-        eprintln!("usage: orbital-native-preview <schema.orb> [--css <file.css>]... [--theme NAME] [--server URL] [--events A,B,C] [--event NAME PAYLOAD_JSON]... [--capture-gpu PNG WIDTH HEIGHT] [--capture-scale DPR]");
+        eprintln!("usage: orbital-native-preview <schema.orb> [--css <file.css>]... [--theme NAME] [--server URL] [--events A,B,C] [--navigate PATH]... [--event NAME PAYLOAD_JSON]... [--capture-gpu PNG WIDTH HEIGHT] [--capture-scale DPR]");
         std::process::exit(2);
     };
 
@@ -178,7 +186,7 @@ fn main() {
             .collect()
     };
 
-    if !events.is_empty() || gpu_capture.is_some() {
+    if !events.is_empty() || !paths.is_empty() || gpu_capture.is_some() {
         // Scripted-event mode: mount, fire the list, print the snapshot — no
         // window (the headless harness grows from this).
         #[cfg(feature = "native-http")]
@@ -186,15 +194,22 @@ fn main() {
             let schema = orbital_core::schema::parse_schema(&schema_json)
                 .unwrap_or_else(|e| panic!("parse schema failed: {e}"));
             let bridge = std::sync::Arc::new(orbital_core::client::SyncServerBridge::new(url));
-            orbital_client_dioxus::shell::mount(schema, bridge, None)
+            orbital_client_dioxus::shell::mount(schema, bridge, Some(lazy.clone()))
                 .unwrap_or_else(|e| panic!("server mount failed: {e}"));
         } else {
-            orbital_client_dioxus::shell::mount_core(&schema_json)
-                .unwrap_or_else(|e| panic!("mount failed: {e}"));
+            headless_mount(&schema_json, lazy.clone());
         }
         #[cfg(not(feature = "native-http"))]
-        orbital_client_dioxus::shell::mount_core(&schema_json)
-            .unwrap_or_else(|e| panic!("mount failed: {e}"));
+        headless_mount(&schema_json, lazy.clone());
+        for path in &paths {
+            let (page, status) = orbital_client_dioxus::shell::with_core(|core| {
+                core.post(orbital_core::client::client_kernel::ClientIn::Navigate { path: path.clone(), params: None, crumb: None, replace: None });
+                core.run_blocking();
+                (core.current_page.clone(), core.status_message.clone())
+            })
+            .unwrap_or_else(|e| panic!("navigate {path} failed: {e}"));
+            eprintln!("navigate {path}: page {page:?} status {status:?}");
+        }
         for (event, payload) in &events {
             orbital_client_dioxus::shell::drive_event(event, payload)
                 .unwrap_or_else(|e| panic!("event {event} failed: {e}"));
@@ -230,6 +245,12 @@ fn main() {
     }
     orbital_client_dioxus::native::start(schema, Some(lazy), css_texts, &title)
         .unwrap_or_else(|e| panic!("native start failed: {e}"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn headless_mount(schema_json: &str, lazy: std::sync::Arc<dyn orbital_core::runtime::LazySource>) {
+    let schema = orbital_core::schema::parse_schema(schema_json).unwrap_or_else(|e| panic!("parse schema failed: {e}"));
+    orbital_client_dioxus::shell::mount_schema(schema, Some(lazy), None).unwrap_or_else(|e| panic!("mount failed: {e}"));
 }
 
 /// wasm32 stub — see the module docs. The browser entry point is the
