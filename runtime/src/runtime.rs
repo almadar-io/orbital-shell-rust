@@ -1302,9 +1302,11 @@ impl Host {
         let enabled_trace = Arc::downgrade(&trace);
         let observed_trace = Arc::downgrade(&trace);
         let cost_trace = Arc::downgrade(&trace);
+        let steps_trace = Arc::downgrade(&trace);
         kernel.set_dispatch_observer(Some(Arc::new(orbital_core::runtime::dispatch_trace::DispatchObserver {
             enabled: Box::new(move || enabled_trace.upgrade().is_some_and(|trace| trace.needs_completion())),
             cost: Box::new(move || cost_trace.upgrade().is_some_and(|trace| trace.wants_cost())),
+            steps: Box::new(move || steps_trace.upgrade().is_some_and(|trace| trace.wants_steps())),
             completed: Box::new(move |observed| {
                 if let Some(trace) = observed_trace.upgrade() {
                     trace.record(observed);
@@ -2411,7 +2413,7 @@ mod tests {
 
     #[test]
     fn a_closed_hosted_guest_frees_its_host_and_kernel() {
-        use orbital_core::runtime::kernel::guest_hosting::{GuestHost as _, GuestHosting as _};
+        use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
         let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         guest.register(freeable_guest_schema()).expect("registers");
@@ -2511,7 +2513,7 @@ mod tests {
 
     #[test]
     fn a_guest_host_still_held_keeps_its_kernel() {
-        use orbital_core::runtime::kernel::guest_hosting::{GuestHost as _, GuestHosting as _};
+        use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
         let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         guest.register(freeable_guest_schema()).expect("registers");
@@ -2969,7 +2971,7 @@ mod tests {
     use super::super::store::DriverAdapter;
     use orbital_core::Value;
 
-    const EMULATOR_ISSUER: &str = "firebase-auth-emulator@example.com";
+    const UNSIGNED_ISSUER: &str = "unsigned-issuer@example.com";
 
     /// A program with a `[runtime]` `[identity]` entity and a trait whose `SIGN_IN` runs `jws/verify` over an unsigned
     /// emulator token (EXEC-IDENTITY-5) into `identity/sign-in`.
@@ -2984,7 +2986,7 @@ mod tests {
                     "name": "TestSigner", "linkedEntity": "TestPrincipal",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "SIGN_IN", "effects": [
-                            ["let", [["v", ["jws/verify", "@payload.token", [], { "issuer": EMULATOR_ISSUER, "audience": "test", "allowUnsigned": true }]]],
+                            ["let", [["v", ["jws/verify", "@payload.token", [], { "issuer": UNSIGNED_ISSUER, "audience": "test", "allowUnsigned": true }]]],
                                 ["identity/sign-in", "@v"]]] }] }
                 }]
             }]
@@ -3005,7 +3007,7 @@ mod tests {
         }
         mount_session(runtime, client);
         let header = orbital_core::codec::base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
-        let claims = serde_json::json!({ "iss": EMULATOR_ISSUER, "aud": "test", "sub": subject, "exp": 4_000_000_000u64 });
+        let claims = serde_json::json!({ "iss": UNSIGNED_ISSUER, "aud": "test", "sub": subject, "exp": 4_000_000_000u64 });
         let token = format!("{header}.{}.", orbital_core::codec::base64url_encode(claims.to_string().as_bytes()));
         let payload: Value = serde_json::from_value(serde_json::json!({ "token": token })).unwrap();
         let turn = runtime.kernel.host_turn(Some(client));
@@ -3568,6 +3570,49 @@ mod tests {
         let refused = trace_poll(&mut source);
         assert_eq!(refused["type"], "trace-disconnected");
         assert_eq!(refused["reason"], "trace cost must be a boolean when supplied");
+    }
+
+    #[test]
+    fn trace_stream_carries_steps_only_to_the_subscriber_that_asked_for_them() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        let mut plain = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
+        let mut stepped = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"], "steps": true }));
+        trace_poll(&mut plain);
+        trace_poll(&mut stepped);
+        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        let plain_item = trace_poll(&mut plain);
+        let stepped_item = trace_poll(&mut stepped);
+        assert!(plain_item["dispatch"].get("steps").is_none(), "{plain_item}");
+        let step = &stepped_item["dispatch"]["steps"][0];
+        assert_eq!(step["entityId"], "default", "{stepped_item}");
+        assert_eq!(step["request"]["trait"], "Watch");
+        assert_eq!(step["request"]["from"], "idle");
+        assert_eq!(step["request"]["event"], "STOP");
+        assert!(step["request"]["now"].as_f64().is_some(), "{stepped_item}");
+        assert_eq!(stepped_item["dispatch"]["seq"], plain_item["dispatch"]["seq"], "one dispatch, two views");
+        assert!(runtime.trace().iter().all(|entry| serde_json::to_value(entry).unwrap().get("steps").is_none()), "the journal keeps no steps");
+    }
+
+    #[test]
+    fn control_a_trace_stream_without_a_steps_subscriber_records_no_steps() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        let mut plain = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
+        trace_poll(&mut plain);
+        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        assert!(trace_poll(&mut plain)["dispatch"].get("steps").is_none());
+        assert!(!runtime.trace.wants_steps());
+    }
+
+    #[test]
+    fn a_trace_steps_option_that_is_not_a_boolean_is_refused_by_name() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"], "steps": "yes" }));
+        let refused = trace_poll(&mut source);
+        assert_eq!(refused["type"], "trace-disconnected");
+        assert_eq!(refused["reason"], "trace steps must be a boolean when supplied");
     }
 
     #[test]
@@ -7203,9 +7248,9 @@ mod tests {
         let keys = dir.join("keys.txt");
         let fs_grant = serde_json::json!([{ "glob": format!("{}/**", dir.to_str().unwrap()), "modes": ["read"] }]);
         let header = orbital_core::codec::base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
-        let claims = serde_json::json!({ "iss": "firebase-auth-emulator@example.com", "aud": "test", "sub": "u1", "exp": 4_000_000_000u64 });
+        let claims = serde_json::json!({ "iss": "unsigned-issuer@example.com", "aud": "test", "sub": "u1", "exp": 4_000_000_000u64 });
         let token = format!("{header}.{}.", orbital_core::codec::base64url_encode(claims.to_string().as_bytes()));
-        let sign_in = serde_json::json!(["let", [["v", ["jws/verify", "@entity.token", [], { "issuer": "firebase-auth-emulator@example.com", "audience": "test", "allowUnsigned": true }]]], ["identity/sign-in", "@v"]]);
+        let sign_in = serde_json::json!(["let", [["v", ["jws/verify", "@entity.token", [], { "issuer": "unsigned-issuer@example.com", "audience": "test", "allowUnsigned": true }]]], ["identity/sign-in", "@v"]]);
         let presented = match verify {
             "keyed" => serde_json::json!([["set", "@entity.token", "@payload.token"], ["os/getenv", "ORB_GUEST_ENV_PROBE", { "key": "verify", "emit": { "success": "VERIFIED", "failure": "VERIFIED" } }]]),
             "late" | "store-late" | "deferred-store-late" => serde_json::json!([["set", "@entity.token", "@payload.token"], ["os/read-file", keys.to_str().unwrap(), { "key": "verify", "emit": { "success": "VERIFIED", "failure": "VERIFIED" } }]]),

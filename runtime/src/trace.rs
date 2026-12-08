@@ -24,6 +24,7 @@ struct Subscription {
     id: u64,
     traits: Vec<String>,
     cost: bool,
+    steps: bool,
     entity: Option<String>,
     sender: mpsc::Sender<Value>,
 }
@@ -82,6 +83,11 @@ impl TraceJournal {
         self.subscribers.lock().iter().any(|s| s.cost)
     }
 
+    /// Whether a subscriber asked for each dispatch's seeds as replay steps (EXEC-DIST-14).
+    pub fn wants_steps(&self) -> bool {
+        self.subscribers.lock().iter().any(|s| s.steps)
+    }
+
     pub fn needs_completion(&self) -> bool {
         self.enabled() || !self.pending_asks.lock().is_empty()
     }
@@ -135,6 +141,8 @@ impl TraceJournal {
             Some("trace instance and seedEntityId must be strings when supplied")
         } else if options.get("cost").is_some_and(|v| v.as_bool().is_none()) {
             Some("trace cost must be a boolean when supplied")
+        } else if options.get("steps").is_some_and(|v| v.as_bool().is_none()) {
+            Some("trace steps must be a boolean when supplied")
         } else if traits.is_empty() {
             Some("trace subscription requires explicit traits")
         } else if instance.is_some_and(|i| i != self.instance) {
@@ -157,6 +165,7 @@ impl TraceJournal {
             id,
             traits,
             cost: options.get("cost").and_then(Value::as_bool).unwrap_or(false),
+            steps: options.get("steps").and_then(Value::as_bool).unwrap_or(false),
             entity: options
                 .get("seedEntityId")
                 .and_then(Value::as_str)
@@ -194,6 +203,7 @@ impl TraceJournal {
             return;
         }
         let (seed, seed_entity_id, seed_traits) = observed.seed_summary();
+        let steps = observed.steps_value();
         let costed = observed.outcomes.iter().any(|o| o.cost.is_some());
         let plain_outcomes: Vec<_> = observed.outcomes.iter().map(|o| o.without_cost()).collect();
         let entry = TraceEntry {
@@ -235,6 +245,10 @@ impl TraceJournal {
                 (Some(costed), true) => costed.clone(),
                 _ => envelope.clone(),
             };
+            let item = match (&steps, subscriber.steps) {
+                (Some(steps), true) => with_steps(item, steps),
+                _ => item,
+            };
             !selected || subscriber.sender.send(item).is_ok()
         });
         orbital_core::runtime::os_host::stream_pump::wake_streams();
@@ -253,6 +267,13 @@ impl TraceJournal {
         }
         log.push_back(entry);
     }
+}
+
+/// A trace item with its dispatch's replay steps, for the subscriber that asked for them (EXEC-DIST-14).
+fn with_steps(item: Value, steps: &serde_json::Value) -> Value {
+    let mut json = serde_json::to_value(&item).expect("trace wire serializes");
+    json["dispatch"]["steps"] = steps.clone();
+    wire(json)
 }
 
 fn wire(json: serde_json::Value) -> Value {
