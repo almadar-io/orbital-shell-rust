@@ -1401,9 +1401,11 @@ impl Host {
         let enabled_trace = Arc::downgrade(&trace);
         let observed_trace = Arc::downgrade(&trace);
         let cost_trace = Arc::downgrade(&trace);
+        let steps_trace = Arc::downgrade(&trace);
         kernel.set_dispatch_observer(Some(Arc::new(orbital_core::runtime::dispatch_trace::DispatchObserver {
             enabled: Box::new(move || enabled_trace.upgrade().is_some_and(|trace| trace.needs_completion())),
             cost: Box::new(move || cost_trace.upgrade().is_some_and(|trace| trace.wants_cost())),
+            steps: Box::new(move || steps_trace.upgrade().is_some_and(|trace| trace.wants_steps())),
             completed: Box::new(move |observed| {
                 if let Some(trace) = observed_trace.upgrade() {
                     trace.record(observed);
@@ -3413,6 +3415,49 @@ mod tests {
         let refused = trace_poll(&mut source);
         assert_eq!(refused["type"], "trace-disconnected");
         assert_eq!(refused["reason"], "trace cost must be a boolean when supplied");
+    }
+
+    #[test]
+    fn trace_stream_carries_steps_only_to_the_subscriber_that_asked_for_them() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        let mut plain = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
+        let mut stepped = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"], "steps": true }));
+        trace_poll(&mut plain);
+        trace_poll(&mut stepped);
+        runtime.dispatch_continuing("Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        let plain_item = trace_poll(&mut plain);
+        let stepped_item = trace_poll(&mut stepped);
+        assert!(plain_item["dispatch"].get("steps").is_none(), "{plain_item}");
+        let step = &stepped_item["dispatch"]["steps"][0];
+        assert_eq!(step["entityId"], "default", "{stepped_item}");
+        assert_eq!(step["request"]["trait"], "Watch");
+        assert_eq!(step["request"]["from"], "idle");
+        assert_eq!(step["request"]["event"], "STOP");
+        assert!(step["request"]["now"].as_f64().is_some(), "{stepped_item}");
+        assert_eq!(stepped_item["dispatch"]["seq"], plain_item["dispatch"]["seq"], "one dispatch, two views");
+        assert!(runtime.trace().iter().all(|entry| serde_json::to_value(entry).unwrap().get("steps").is_none()), "the journal keeps no steps");
+    }
+
+    #[test]
+    fn control_a_trace_stream_without_a_steps_subscriber_records_no_steps() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        let mut plain = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
+        trace_poll(&mut plain);
+        runtime.dispatch_continuing("Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        assert!(trace_poll(&mut plain)["dispatch"].get("steps").is_none());
+        assert!(!runtime.trace.wants_steps());
+    }
+
+    #[test]
+    fn a_trace_steps_option_that_is_not_a_boolean_is_refused_by_name() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
+        let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"], "steps": "yes" }));
+        let refused = trace_poll(&mut source);
+        assert_eq!(refused["type"], "trace-disconnected");
+        assert_eq!(refused["reason"], "trace steps must be a boolean when supplied");
     }
 
     #[test]
