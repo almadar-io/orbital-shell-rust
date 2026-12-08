@@ -1,8 +1,7 @@
-//! The desktop host's sign-in (RFC 8252 loopback; owner 2026-11-23). There is no Firebase SDK for a native desktop
-//! app, so the host opens the app's hand-off page (`native-sign-in.html`, the web template's second page) in the
-//! system browser with a loopback port and a one-time state. The page signs the viewer in with the web SDK and
+//! The desktop host's sign-in (RFC 8252 loopback; owner 2026-11-23). The host opens the app's hand-off page (`native-sign-in.html`, the web template's second page) in the
+//! system browser with a loopback port and a one-time state. The page signs the viewer in on the site's issuer and
 //! form-POSTs the ID token and refresh token back here, and the host keeps the refresh token and renews the ID token
-//! through the site's own Firebase config. The kernel and core know no provider: the host hands the ID token to the
+//! through that issuer. The kernel and core know no provider: the host hands the ID token to the
 //! transport's bearer slot (EXEC-IDENTITY-4) and answers `auth/sign-in` with the viewer it names (EXEC-DIST-13).
 //! Everything here is std only with the transport passed in, so it is tested with the crate's default features.
 
@@ -125,41 +124,6 @@ fn tokens_of(form: &[(String, String)], state: &str) -> Result<DeviceTokens, Str
     }
 }
 
-/// The site's web API key, from its served `/__/firebase/init.json`.
-pub fn site_api_key(init_json: &str) -> Result<String, String> {
-    let config: serde_json::Value = serde_json::from_str(init_json).map_err(|e| format!("firebase init.json: {e}"))?;
-    config
-        .get("apiKey")
-        .and_then(serde_json::Value::as_str)
-        .filter(|key| !key.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "firebase init.json names no apiKey".to_string())
-}
-
-/// The refresh call: the URL and the form body, posted by the caller's HTTPS transport.
-pub fn refresh_request(token_origin: &str, api_key: &str, refresh_token: &str) -> (String, String) {
-    let body = form_urlencoded::Serializer::new(String::new())
-        .append_pair("grant_type", "refresh_token")
-        .append_pair("refresh_token", refresh_token)
-        .finish();
-    (format!("{}/v1/token?key={api_key}", token_origin.trim_end_matches('/')), body)
-}
-
-/// Read a refresh answer; a refusal (an `error` record, a missing field) is an error naming why.
-pub fn parse_refresh(text: &str) -> Result<Renewed, String> {
-    let answer: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("token refresh: {e}"))?;
-    if let Some(message) = answer.get("error").and_then(|e| e.get("message")).and_then(serde_json::Value::as_str) {
-        return Err(format!("token refresh refused: {message}"));
-    }
-    let text_of = |name: &str| answer.get(name).and_then(serde_json::Value::as_str).map(str::to_string);
-    match (text_of("id_token"), text_of("refresh_token"), text_of("expires_in").and_then(|s| s.parse::<u64>().ok())) {
-        (Some(id_token), Some(refresh_token), Some(expires_in_secs)) => {
-            Ok(Renewed { tokens: DeviceTokens { id_token, refresh_token }, expires_in_secs })
-        }
-        _ => Err("token refresh: the answer carries no id_token, refresh_token or expires_in".into()),
-    }
-}
-
 /// The publisher's `/__/auth.json` when the app signs in on our own issuer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuerDeclaration {
@@ -168,16 +132,10 @@ pub struct IssuerDeclaration {
     pub google_client_id: String,
 }
 
-/// What the site's `/__/auth.json` selects: a 200 is the issuer, a 404 is Firebase; anything else is an error, never a fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Declared {
-    Issuer(IssuerDeclaration),
-    Firebase,
-}
-
-pub fn parse_declaration(status: u16, text: &str) -> Result<Declared, String> {
+/// What the site's `/__/auth.json` declares: a 200 is the issuer, a 404 is no sign-in; anything else is an error, never a fallback.
+pub fn parse_declaration(status: u16, text: &str) -> Result<Option<IssuerDeclaration>, String> {
     if status == 404 {
-        return Ok(Declared::Firebase);
+        return Ok(None);
     }
     if !(200..300).contains(&status) {
         return Err(format!("/__/auth.json answered {status}"));
@@ -190,7 +148,7 @@ pub fn parse_declaration(status: u16, text: &str) -> Result<Declared, String> {
             .map(str::to_string)
             .ok_or_else(|| format!("/__/auth.json has no {name}"))
     };
-    Ok(Declared::Issuer(IssuerDeclaration { issuer: field("issuer")?, app: field("app")?, google_client_id: field("googleClientId")? }))
+    Ok(Some(IssuerDeclaration { issuer: field("issuer")?, app: field("app")?, google_client_id: field("googleClientId")? }))
 }
 
 /// The issuer's refresh call: the URL and the JSON body, posted by the caller's HTTPS transport.
@@ -239,7 +197,6 @@ pub mod desktop {
     const SIGN_IN_WITHIN: std::time::Duration = std::time::Duration::from_secs(300);
     /// Renew the ID token this long before it expires.
     const RENEW_AHEAD_SECS: u64 = 300;
-    const TOKEN_ORIGIN: &str = "https://securetoken.googleapis.com";
     const KEYCHAIN_SERVICE: &str = "almadar-native-sign-in";
 
     static SITE: OnceLock<String> = OnceLock::new();
@@ -281,35 +238,15 @@ pub mod desktop {
         }
     }
 
-    /// Renew the pair with the refresh token: through the issuer the site declares, or, when it declares none (404),
-    /// through the site's own Firebase web config.
+    /// Renew the pair with the refresh token through the issuer the site declares.
     pub fn renew(site: &str, refresh_token: &str) -> Result<Renewed, String> {
         let (status, declaration) = body_of(ureq::get(&format!("{}/__/auth.json", site.trim_end_matches('/'))).call())
             .map_err(|e| format!("sign-in: the site's auth declaration: {e}"))?;
-        match parse_declaration(status, &declaration)? {
-            Declared::Issuer(issuer) => {
-                let (url, body) = issuer_refresh_request(&issuer, refresh_token);
-                let (status, answer) = body_of(ureq::post(&url).set("content-type", "application/json").send_string(&body))
-                    .map_err(|e| format!("token refresh: {e}"))?;
-                parse_issuer_refresh(status, &answer)
-            }
-            Declared::Firebase => renew_firebase(site, refresh_token),
-        }
-    }
-
-    fn renew_firebase(site: &str, refresh_token: &str) -> Result<Renewed, String> {
-        let init = ureq::get(&format!("{}/__/firebase/init.json", site.trim_end_matches('/')))
-            .call()
-            .map_err(|e| format!("sign-in: the site's firebase config: {e}"))?
-            .into_string()
-            .map_err(|e| e.to_string())?;
-        let (url, body) = refresh_request(TOKEN_ORIGIN, &site_api_key(&init)?, refresh_token);
-        let answer = match ureq::post(&url).set("content-type", "application/x-www-form-urlencoded").send_string(&body) {
-            Ok(reply) => reply.into_string().map_err(|e| e.to_string())?,
-            Err(ureq::Error::Status(_, reply)) => reply.into_string().map_err(|e| e.to_string())?,
-            Err(e) => return Err(format!("token refresh: {e}")),
-        };
-        parse_refresh(&answer)
+        let issuer = parse_declaration(status, &declaration)?.ok_or_else(|| format!("sign-in: {site} declares no issuer"))?;
+        let (url, body) = issuer_refresh_request(&issuer, refresh_token);
+        let (status, answer) = body_of(ureq::post(&url).set("content-type", "application/json").send_string(&body))
+            .map_err(|e| format!("token refresh: {e}"))?;
+        parse_issuer_refresh(status, &answer)
     }
 
     fn entry(site: &str) -> Result<keyring::Entry, String> {
@@ -440,31 +377,15 @@ mod tests {
         assert!(browser.join().unwrap().starts_with("HTTP/1.1 400"));
     }
 
-    #[test]
-    fn the_api_key_comes_from_the_sites_served_firebase_config() {
-        assert_eq!(site_api_key(r#"{"apiKey":"AIza-1","projectId":"p"}"#).unwrap(), "AIza-1");
-        assert!(site_api_key(r#"{"projectId":"p"}"#).is_err(), "control: no key, no refresh");
-    }
-
-    #[test]
-    fn a_refresh_posts_the_refresh_token_and_reads_the_new_pair() {
-        let (url, body) = refresh_request("https://securetoken.googleapis.com", "AIza-1", "r1");
-        assert_eq!(url, "https://securetoken.googleapis.com/v1/token?key=AIza-1");
-        assert_eq!(body, "grant_type=refresh_token&refresh_token=r1");
-        let renewed = parse_refresh(r#"{"id_token":"id2","refresh_token":"r2","expires_in":"3600"}"#).unwrap();
-        assert_eq!(renewed, Renewed { tokens: DeviceTokens { id_token: "id2".into(), refresh_token: "r2".into() }, expires_in_secs: 3600 });
-        assert!(parse_refresh(r#"{"error":{"message":"TOKEN_EXPIRED"}}"#).is_err(), "control: a refused refresh is an error");
-    }
-
     fn declaration() -> IssuerDeclaration {
         IssuerDeclaration { issuer: "https://auth.example.io/".into(), app: "kflow".into(), google_client_id: "g".into() }
     }
 
     #[test]
-    fn a_200_declaration_selects_the_issuer_and_a_404_selects_firebase() {
+    fn a_200_declaration_names_the_issuer_and_a_404_declares_no_sign_in() {
         let file = r#"{"issuer":"https://auth.example.io/","app":"kflow","googleClientId":"g"}"#;
-        assert_eq!(parse_declaration(200, file).unwrap(), Declared::Issuer(declaration()));
-        assert_eq!(parse_declaration(404, "").unwrap(), Declared::Firebase);
+        assert_eq!(parse_declaration(200, file).unwrap(), Some(declaration()));
+        assert_eq!(parse_declaration(404, "").unwrap(), None);
     }
 
     #[test]

@@ -147,13 +147,6 @@ pub fn boot(
         }
         tracing::warn!(target: orbital_core::logging::ns::SERVER_DATA, %error, "credential store unavailable; the environment answers");
     }
-    let problems = boot_env_problems(env, production);
-    if production && !problems.is_empty() {
-        anyhow::bail!("refusing to start in production:\n- {}", problems.join("\n- "));
-    }
-    for problem in &problems {
-        tracing::warn!(target: orbital_core::logging::ns::SERVER_DATA, %problem, "deployment config");
-    }
     let orbitals = runtime.list_orbitals();
     for orbital in &orbitals {
         tracing::debug!(
@@ -183,36 +176,6 @@ pub fn start_tick_driver(runtime: &Arc<Host>) {
         })
         .map(|_| ())
         .unwrap_or_else(|error| tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, %error, "the tick driver did not start"));
-}
-
-/// What a deployment lacks: under `production` a Firestore emulator host (it serves no real data). The credentials a
-/// program needs are `std-credential-admin`'s boot check.
-pub fn boot_env_problems(env: &BootEnv, production: bool) -> Vec<String> {
-    let mut problems = Vec::new();
-    if production && env.get("FIRESTORE_EMULATOR_HOST").is_some_and(|v| !v.is_empty()) {
-        problems.push("FIRESTORE_EMULATOR_HOST is set: the Firestore emulator is for local dev only".to_string());
-    }
-    problems
-}
-
-#[cfg(test)]
-mod boot_env_tests {
-    use super::boot_env_problems;
-    use std::collections::HashMap;
-
-    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
-    #[test]
-    fn production_names_the_emulator_and_local_dev_does_not() {
-        assert_eq!(
-            boot_env_problems(&env(&[("FIRESTORE_EMULATOR_HOST", "127.0.0.1:8080")]), true),
-            ["FIRESTORE_EMULATOR_HOST is set: the Firestore emulator is for local dev only"]
-        );
-        assert!(boot_env_problems(&env(&[("FIRESTORE_EMULATOR_HOST", "h:1")]), false).is_empty());
-        assert!(boot_env_problems(&env(&[]), true).is_empty());
-    }
 }
 
 #[cfg(test)]

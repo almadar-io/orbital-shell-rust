@@ -2845,7 +2845,7 @@ mod tests {
     use super::super::store::DriverAdapter;
     use orbital_core::Value;
 
-    const EMULATOR_ISSUER: &str = "firebase-auth-emulator@example.com";
+    const UNSIGNED_ISSUER: &str = "unsigned-issuer@example.com";
 
     /// A program with a `[runtime]` `[identity]` entity and a trait whose `SIGN_IN` runs `jws/verify` over an unsigned
     /// emulator token (EXEC-IDENTITY-5) into `identity/sign-in`.
@@ -2860,7 +2860,7 @@ mod tests {
                     "name": "TestSigner", "linkedEntity": "TestPrincipal",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "SIGN_IN", "effects": [
-                            ["let", [["v", ["jws/verify", "@payload.token", [], { "issuer": EMULATOR_ISSUER, "audience": "test", "allowUnsigned": true }]]],
+                            ["let", [["v", ["jws/verify", "@payload.token", [], { "issuer": UNSIGNED_ISSUER, "audience": "test", "allowUnsigned": true }]]],
                                 ["identity/sign-in", "@v"]]] }] }
                 }]
             }]
@@ -2874,7 +2874,7 @@ mod tests {
             runtime.register_schema(signing_program()).unwrap();
         }
         let header = orbital_core::codec::base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
-        let claims = serde_json::json!({ "iss": EMULATOR_ISSUER, "aud": "test", "sub": subject, "exp": 4_000_000_000u64 });
+        let claims = serde_json::json!({ "iss": UNSIGNED_ISSUER, "aud": "test", "sub": subject, "exp": 4_000_000_000u64 });
         let token = format!("{header}.{}.", orbital_core::codec::base64url_encode(claims.to_string().as_bytes()));
         let payload: Value = serde_json::from_value(serde_json::json!({ "token": token })).unwrap();
         let _session = runtime.kernel.enter_session(client);
@@ -6381,9 +6381,9 @@ mod tests {
         let keys = dir.join("keys.txt");
         let fs_grant = serde_json::json!([{ "glob": format!("{}/**", dir.to_str().unwrap()), "modes": ["read"] }]);
         let header = orbital_core::codec::base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
-        let claims = serde_json::json!({ "iss": "firebase-auth-emulator@example.com", "aud": "test", "sub": "u1", "exp": 4_000_000_000u64 });
+        let claims = serde_json::json!({ "iss": "unsigned-issuer@example.com", "aud": "test", "sub": "u1", "exp": 4_000_000_000u64 });
         let token = format!("{header}.{}.", orbital_core::codec::base64url_encode(claims.to_string().as_bytes()));
-        let sign_in = serde_json::json!(["let", [["v", ["jws/verify", "@entity.token", [], { "issuer": "firebase-auth-emulator@example.com", "audience": "test", "allowUnsigned": true }]]], ["identity/sign-in", "@v"]]);
+        let sign_in = serde_json::json!(["let", [["v", ["jws/verify", "@entity.token", [], { "issuer": "unsigned-issuer@example.com", "audience": "test", "allowUnsigned": true }]]], ["identity/sign-in", "@v"]]);
         let presented = match verify {
             "keyed" => serde_json::json!([["set", "@entity.token", "@payload.token"], ["os/getenv", "ORB_GUEST_ENV_PROBE", { "key": "verify", "emit": { "success": "VERIFIED", "failure": "VERIFIED" } }]]),
             "late" | "store-late" | "deferred-store-late" => serde_json::json!([["set", "@entity.token", "@payload.token"], ["os/read-file", keys.to_str().unwrap(), { "key": "verify", "emit": { "success": "VERIFIED", "failure": "VERIFIED" } }]]),
