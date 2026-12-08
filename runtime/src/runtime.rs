@@ -1475,9 +1475,7 @@ impl Host {
 
     pub fn register_schema(&self, schema: orbital_core::OrbitalSchema) -> Result<(), HostError> {
         self.declare_capabilities(&schema);
-        if let Some(locale) = schema.locales.as_ref().and_then(|locales| locales.first()) {
-            self.handles.kv.name(&schema.name, locale);
-        }
+        self.handles.kv.name_program(&schema);
         self.kernel
             .register_schema(schema)
             .map_err(host_error)?;

@@ -162,7 +162,7 @@ std::thread_local! {
     /// on web, where CSS arrives via `<link>` in the preview HTML instead.
     pub static CSS_TEXT: RefCell<Vec<String>> = RefCell::new(Vec::new());
     /// Active design-system theme (`@almadar/ui` `[data-theme="…"]` blocks in
-    /// the generated preset stylesheet). `None` uses the web shell's wireframe-light default.
+    /// the generated preset stylesheet). `None` paints the theme the kernel resolves.
     /// Read by the root `App`
     /// component into the `data-theme` attribute.
     pub static THEME: RefCell<Option<String>> = RefCell::new(None);
@@ -611,12 +611,10 @@ fn effective_theme(core: &ClientCore, host_theme: Option<&str>) -> (String, Them
         );
     }
     if let Some(theme) = core.resolved_theme() {
-        if core.schema.theme.is_some() {
-            return (theme.key, theme.mode);
-        }
-        return (format!("wireframe-{}", theme.mode.as_str()), theme.mode);
+        return (theme.key, theme.mode);
     }
-    ("wireframe-light".to_string(), ThemeMode::Light)
+    let mode = ThemeMode::default();
+    (orbital_core::runtime::theme::resolve_theme_default_key(ThemePresets::installed(), mode), mode)
 }
 
 #[component]

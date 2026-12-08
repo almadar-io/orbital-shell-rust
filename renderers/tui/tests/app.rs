@@ -812,3 +812,15 @@ fn guest_view_paints_its_children_and_machine_panel_lists_its_hops() {
     .unwrap();
     assert!(panel.contains("Door: closed -> open on OPEN"), "{panel}");
 }
+
+// G-CROSS-1061: the terminal's pattern table says it paints exactly the installed patterns its registry draws.
+#[test]
+fn the_terminal_pattern_table_paints_exactly_what_its_registry_draws() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/patterns.json")).unwrap();
+    let table: orbital_core::client_hosts::PatternTable = serde_json::from_str(&text).unwrap();
+    let painted: Vec<&str> = table.paints.iter().filter(|(_, paints)| **paints).map(|(name, _)| name.as_str()).collect();
+    let installed = orbital_core::client_hosts::installed_patterns();
+    let registry = PatternRegistry::new();
+    let drawn: Vec<&str> = registry.coverage().into_iter().filter(|name| installed.iter().any(|p| p == name)).collect();
+    assert_eq!(painted, drawn);
+}

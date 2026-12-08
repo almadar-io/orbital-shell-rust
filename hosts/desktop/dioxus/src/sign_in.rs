@@ -350,36 +350,32 @@ pub mod desktop {
             Self { account: format!("{program}#identity"), locale }
         }
 
-        fn read_identity(&self) -> Option<FrameIdentity> {
-            let text = match entry(&self.account).and_then(|e| match e.get_password() {
+        /// The kept identity, or why the keychain could not give it; no entry is nothing kept.
+        fn read_identity(&self) -> Result<Option<FrameIdentity>, String> {
+            let text = entry(&self.account).and_then(|e| match e.get_password() {
                 Ok(text) => Ok(Some(text)),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(e) => Err(format!("keychain: {e}")),
-            }) {
-                Ok(Some(text)) => text,
-                Ok(None) => return None,
-                Err(error) => {
-                    tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not read; starting with no identity");
-                    return None;
-                }
-            };
-            match serde_json::from_str(&text) {
-                Ok(identity) => Some(identity),
-                Err(error) => {
-                    tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not parsed; starting with no identity");
-                    None
-                }
-            }
+            })?;
+            text.map(|text| serde_json::from_str(&text).map_err(|e| format!("keychain {}: {e}", self.account))).transpose()
         }
     }
 
     impl PortKeeper for KeychainKept {
         fn kept(&self) -> ClientIn {
-            let locale = match self.locale.kept() {
-                ClientIn::Kept { locale, .. } => locale,
-                _ => None,
+            let (locale, locale_unread) = match self.locale.kept() {
+                ClientIn::Kept { locale, unread, .. } => (locale, unread),
+                _ => (None, None),
             };
-            ClientIn::Kept { identity: self.read_identity(), locale, trails: None }
+            let (identity, identity_unread) = match self.read_identity() {
+                Ok(identity) => (identity, None),
+                Err(reason) => (None, Some(reason)),
+            };
+            let unread = match (identity_unread, locale_unread) {
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (a, b) => a.or(b),
+            };
+            ClientIn::Kept { identity, locale, trails: None, unread }
         }
 
         fn keep_identity(&self, identity: Option<FrameIdentity>) {
