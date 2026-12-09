@@ -1,5 +1,5 @@
 use super::{PatternRenderer, TuiApp};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -41,11 +41,13 @@ pub fn run_with_renderers(
 fn setup_terminal() -> io::Result<()> {
     enable_raw_mode()?;
     io::stdout().execute(EnterAlternateScreen)?;
+    io::stdout().execute(EnableMouseCapture)?;
     Ok(())
 }
 
 fn restore_terminal() -> io::Result<()> {
     disable_raw_mode()?;
+    io::stdout().execute(DisableMouseCapture)?;
     io::stdout().execute(LeaveAlternateScreen)?;
     Ok(())
 }
@@ -61,10 +63,10 @@ fn run_app(
         app.settle_round();
 
         if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.handle_key_event(key) {
-                    break;
-                }
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press && app.handle_key_event(key) => break,
+                Event::Mouse(mouse) => app.handle_mouse_event(mouse),
+                _ => {}
             }
         }
     }

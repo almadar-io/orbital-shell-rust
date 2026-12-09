@@ -278,6 +278,7 @@ fn answer_host_ask(
     };
     let outcome = match answer {
         Ok(ok) => HostAskOutcome::Ok { ok },
+        Err(error) if error.kind == "unprovided" => HostAskOutcome::Unprovided { unprovided: ask.op.clone() },
         Err(error) => HostAskOutcome::Refused { error: error.error, kind: error.kind.to_string() },
     };
     let Some((event, payload)) = host_ask_route(&completion, &outcome) else { return };
@@ -376,7 +377,26 @@ fn parse_relayed_ask(args: &[Value]) -> Result<(String, Vec<Value>), HostAskFail
 /// ask; `None` when the op needs the platform or is not this host's.
 #[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
 fn answer_on_the_spot(op: &str, args: &[Value]) -> Option<Result<Value, HostAskFailure>> {
+    if op == "host/ask" {
+        return contract_answer(args);
+    }
     (op == "browser/read-file").then(|| read_file(args))
+}
+
+/// The generic `host/ask` (EXEC-DIST-13b) answered by contract name with this host's raw I/O: `OpenExternalUrl` opens the
+/// system browser. A contract this host has no I/O for is `None`, which the caller settles as `unprovided`.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn contract_answer(args: &[Value]) -> Option<Result<Value, HostAskFailure>> {
+    #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+    if args.first().and_then(Value::as_str) == Some("OpenExternalUrl") {
+        let url = args.get(1).and_then(Value::as_object).and_then(|fields| fields.get("url")).and_then(Value::as_str)?;
+        return Some(match webbrowser::open(url) {
+            Ok(()) => Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "opened": true }))),
+            Err(e) => Err(HostAskFailure { kind: "unavailable", error: e.to_string() }),
+        });
+    }
+    let _ = args;
+    None
 }
 
 /// What `program/host-ask` answers: `{ answer }`, the inner ask's outcome written as text (`{ ok }`, `{ error, kind }`,
@@ -688,7 +708,7 @@ pub fn App() -> Element {
                 continue;
             }
             let error = HostAskFailure {
-                kind: "unavailable",
+                kind: if ask.op == "host/ask" { "unprovided" } else { "unavailable" },
                 error: format!("native host has no action for host-ask `{}`", ask.op),
             };
             answer_host_ask(ask, Err(error), version);
@@ -863,10 +883,10 @@ pub fn App() -> Element {
                                 {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone()))))}
                                 if slot_name == "main" {
                                     if let Some(refusal) = core.circuit_fault_content() {
-                                        {paint_slot_content(registry, &refusal, &view.for_source(refusal.source_trait.clone(), source_sink.call(refusal.source_trait.clone())))}
+                                        {paint_refusal(&refusal)}
                                     }
                                     if let Some(fault) = core.mount_fault_content() {
-                                        {paint_slot_content(registry, &fault, &view.for_source(fault.source_trait.clone(), source_sink.call(fault.source_trait.clone())))}
+                                        {paint_refusal(&fault)}
                                     }
                                 }
                             }
@@ -903,6 +923,22 @@ fn paint_slot_content(
     match &content.props {
         Value::String(_) => view.render_node(registry, &content.props),
         props => registry.render_spec(props, content.entity.as_ref(), view),
+    }
+}
+
+/// A refused circuit or mount as the host's own notice: the kernel's title and message, never a pattern component.
+fn paint_refusal(content: &SlotContent) -> Element {
+    let text = |key: &str| {
+        content.props.as_object().and_then(|fields| fields.get(key)).and_then(Value::as_str).unwrap_or("").to_string()
+    };
+    let (title, message, test_id) = (text("title"), text("message"), text("data-testid"));
+    rsx! {
+        div { class: "p-4 text-destructive", role: "alert", "data-testid": "{test_id}",
+            if !title.is_empty() {
+                div { class: "font-semibold", "{title}" }
+            }
+            div { "{message}" }
+        }
     }
 }
 

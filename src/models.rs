@@ -94,6 +94,9 @@ impl TargetTypeRenderer for RsTypes<'_> {
     fn integer(&self) -> String {
         "i64".to_string()
     }
+    fn sized(&self, width: orbital_core::num_width::NumWidth) -> String {
+        width.name().to_string()
+    }
     fn boolean(&self) -> String {
         "bool".to_string()
     }
@@ -686,6 +689,21 @@ mod tests {
         assert!(content.contains("pub struct ChunkCHUNKPayload {\n    pub size: f64,\n    pub text: String,\n}"), "{content}");
         assert!(content.contains("pub struct ChunkCHUNKEDPayload {\n    pub count: i64,\n}"), "{content}");
         assert!(content.contains("use super::entities::*;"));
+    }
+
+    #[test]
+    fn a_fixed_width_field_is_the_matching_rust_type_and_control_int_stays_i64() {
+        use orbital_core::num_width::NumWidth;
+        let mut m = OirModule::new("app", "1.0.0");
+        let mut e = OirEntity::new("Pixel");
+        e.fields.push(OirField::new("red", OirType::Sized { width: NumWidth::U8 }));
+        e.fields.push(OirField::new("level", OirType::Sized { width: NumWidth::F32 }));
+        e.fields.push(OirField::new("count", OirType::Integer));
+        m.entities.push(e);
+        let content = entities_file(&m).content;
+        assert!(content.contains("pub red: u8,"), "{content}");
+        assert!(content.contains("pub level: f32,"), "{content}");
+        assert!(content.contains("pub count: i64,"), "{content}");
     }
 
     fn knob(ty: OirType) -> OirConfigFieldType {

@@ -119,6 +119,50 @@ fn control_without_a_key_taking_buffer_the_host_shortcuts_stand() {
     assert_eq!(plain.core().current_state, "idle", "no component takes the key");
 }
 
+fn pointer_app(prop: &str) -> TuiApp {
+    let mut block = serde_json::json!({ "type": "code-block", "code": "alpha", "language": "text", "editorId": "ed1", "cursor": { "row": 0, "col": 0 } });
+    block[prop] = serde_json::json!("POINT");
+    let mut notes = orbital("Notes", &block);
+    notes["traits"][0]["stateMachine"]["states"] = serde_json::json!([{ "name": "idle", "isInitial": true }, { "name": "pointed" }]);
+    notes["traits"][0]["stateMachine"]["events"] = serde_json::json!([{ "key": "POINT", "name": "POINT", "payloadSchema": [{ "name": "editorId", "type": "string" }, { "name": "row", "type": "number" }, { "name": "col", "type": "number" }] }]);
+    notes["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": "idle", "to": "pointed", "event": "POINT" }));
+    app(vec![notes])
+}
+
+fn mouse(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> crossterm::event::MouseEvent {
+    crossterm::event::MouseEvent { kind, column, row, modifiers: crossterm::event::KeyModifiers::NONE }
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_press_and_a_move_over_the_painted_buffer_reach_its_declared_pointer_events() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut pressed = pointer_app("onPointerDown");
+    pressed.render_to_text(100, 20).unwrap();
+    pressed.handle_mouse_event(mouse(MouseEventKind::Moved, 50, 2));
+    pressed.settle_round();
+    assert_eq!(pressed.core().current_state, "idle", "control: a move is not a press");
+    pressed.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 50, 2));
+    pressed.settle_round();
+    assert_eq!(pressed.core().current_state, "pointed", "the press reached onPointerDown");
+
+    let mut hovered = pointer_app("onHover");
+    hovered.render_to_text(100, 20).unwrap();
+    hovered.handle_mouse_event(mouse(MouseEventKind::Moved, 50, 2));
+    hovered.settle_round();
+    assert_eq!(hovered.core().current_state, "pointed", "the move reached onHover");
+}
+
+#[test]
+fn control_a_press_outside_the_painted_buffer_reaches_nothing() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = pointer_app("onPointerDown");
+    app.render_to_text(100, 20).unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 2));
+    app.settle_round();
+    assert_eq!(app.core().current_state, "idle", "the sidebar is not the buffer");
+}
+
 #[test]
 fn control_a_pattern_without_a_terminal_renderer_draws_the_declared_unsupported_answer() {
     let mut app = app(vec![orbital(

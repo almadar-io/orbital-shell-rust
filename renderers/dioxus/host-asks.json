@@ -11,6 +11,7 @@
     "auth/sign-in": true,
     "auth/sign-out": true,
     "browser/beacon": false,
+    "browser/camera-capture": false,
     "browser/clipboard-read": false,
     "browser/clipboard-write": false,
     "browser/embed": false,
@@ -20,6 +21,7 @@
     "browser/prompt": false,
     "browser/push-subscribe": false,
     "browser/read-file": true,
+    "browser/scan-code": false,
     "browser/tab-act": false,
     "browser/tab-apply": false,
     "browser/tab-apply-many": false,
@@ -35,5 +37,10 @@
     "os/video-decode": false,
     "os/video-feed": false,
     "program/host-ask": true
+  },
+  "contracts": {
+    "ClipboardWrite": false,
+    "GpuAdapterInfo": false,
+    "OpenExternalUrl": true
   }
 }

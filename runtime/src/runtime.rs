@@ -420,7 +420,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::effects::MountSeed], payload: Value) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
         host.kernel
-            .post_route_mount(&host.kernel.program_turn(), route_mount(route, crumb, seeds, None, payload), None, None, host.guest_post(false))
+            .post_route_mount(&host.kernel.program_turn(), route_mount(route, crumb, seeds, None, payload, None), None, None, host.guest_post(false))
             .wait()
             .map_err(|e| e.to_string())
     }
@@ -702,11 +702,19 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         Ok(())
     }
 
-    fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
+    fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, viewer: Option<&orbital_core::runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
         let target = row.map(|row| (trait_name, row));
-        let (owned_trait, owned_row, owned_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
-        host.finish_guest(Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch(&owned_trait, owned_row.as_deref(), &owned_event, payload, None, None)), &self.posted(), target, (trait_name, event))
+        let (owned_trait, owned_row, owned_event, owned_viewer) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), viewer.cloned());
+        host.finish_guest(
+            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| {
+                let _as_viewer = owned_viewer.as_ref().map(|viewer| turn.enter_host_viewer(viewer));
+                turn.start_dispatch(&owned_trait, owned_row.as_deref(), &owned_event, payload, None, None)
+            }),
+            &self.posted(),
+            target,
+            (trait_name, event),
+        )
             .map_err(|e| e.to_string())
     }
 
@@ -921,8 +929,9 @@ fn dispatch_host_error(error: DispatchError) -> HostError {
     }
 }
 
-fn route_mount(route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::effects::MountSeed], entity_id: Option<&str>, payload: Value) -> orbital_core::runtime::kernel::viewer_dispatch::RouteMount {
+fn route_mount(route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::effects::MountSeed], entity_id: Option<&str>, payload: Value, locale: Option<&str>) -> orbital_core::runtime::kernel::viewer_dispatch::RouteMount {
     orbital_core::runtime::kernel::viewer_dispatch::RouteMount {
+        locale: locale.map(str::to_string),
         route: route.map(str::to_string),
         crumb: crumb.map(str::to_string),
         seeds: seeds.to_vec(),
@@ -2286,7 +2295,7 @@ impl Host {
         entity_id: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        let mount = route_mount(route, crumb, seeds, Some(entity_id), payload);
+        let mount = route_mount(route, crumb, seeds, Some(entity_id), payload, posted.locale.as_deref());
         let to = orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer;
         self.kernel.post_route_mount(&posted.turn(&self.kernel), mount, posted.origin.clone(), posted.mount.clone(), to).wait().map_err(dispatch_host_error)
     }
@@ -2712,7 +2721,7 @@ mod tests {
         }))
         .unwrap();
         guest.register(schema).unwrap();
-        guest.dispatch("Spawn", None, "GO", Value::Null).unwrap();
+        guest.dispatch("Spawn", None, "GO", Value::Null, None).unwrap();
         let entity = serde_json::to_value(&guest.kernel().program_turn().snapshot_trait("Spawn", None).entity).unwrap();
         let pid = entity["pid"].as_f64().unwrap_or_else(|| panic!("the guest spawned no child: {entity}")) as i32;
         (guest, pid)
@@ -2783,11 +2792,11 @@ mod tests {
             { "name": "Back",
               "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
               "traits": [
-                  { "name": "Sender", "owner": "program", "linkedEntity": "Job",
+                  { "name": "Sender", "linkedEntity": "Job",
                     "emits": [{ "event": "TOUCH", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] } },
-                  { "name": "Line", "owner": "program", "linkedEntity": "Job",
+                  { "name": "Line", "linkedEntity": "Job",
                     "listens": [{ "event": "TOUCH", "triggers": "TOUCH", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "touched" }, { "name": "again" }], "transitions": [
                         { "from": "idle", "to": "touched", "event": "TOUCH" },
@@ -2811,7 +2820,7 @@ mod tests {
         let (guest, trait_name, row, event, payload) = (Arc::clone(guest), trait_name.to_string(), row.map(str::to_string), event.to_string(), key_payload(key));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(guest.dispatch(&trait_name, row.as_deref(), &event, payload));
+            let _ = tx.send(guest.dispatch(&trait_name, row.as_deref(), &event, payload, None));
         });
         rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the guest's dispatch ended").expect("the guest's dispatch succeeded")
     }
@@ -4122,7 +4131,7 @@ mod tests {
         let orbital = &mut program["orbitals"][0];
         let traits = orbital["traits"].as_array_mut().unwrap();
         traits[1] = serde_json::json!({
-            "name": "Who", "owner": "program", "linkedEntity": "WhoRun",
+            "name": "Who", "linkedEntity": "WhoRun",
             "emits": [{ "event": "WHO_ANSWERED" }, { "event": "ASK" }],
             "listens": [{ "event": "BACK", "triggers": "REPLY", "source": { "kind": "trait", "trait": "Tools" } }],
             "stateMachine": {
@@ -4134,7 +4143,7 @@ mod tests {
             }
         });
         traits.push(serde_json::json!({
-            "name": "Tools", "owner": "program", "linkedEntity": "WhoRun",
+            "name": "Tools", "linkedEntity": "WhoRun",
             "emits": [{ "event": "BACK" }],
             "listens": [{ "event": "ASK", "triggers": "TOOL", "source": { "kind": "trait", "trait": "Who" } }],
             "stateMachine": {
@@ -4924,7 +4933,7 @@ mod tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Front" }] }] },
               { "name": "Personas",
                 "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
-                "traits": [{ "name": "P", "owner": "program", "linkedEntity": "Run",
+                "traits": [{ "name": "P", "linkedEntity": "Run",
                     "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                         "events": [{ "key": "ACT", "name": "Act", "input": true }],
                         "transitions": [{ "from": "ready", "to": "ready", "event": "ACT", "effects": [["set", "@entity.n", 1]] }] } }],
@@ -5229,7 +5238,7 @@ mod tests {
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Signer", "owner": "program", "linkedEntity": "Person", "stateMachine": {
+                "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "out" }, { "name": "refused" }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", "tab-9", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
@@ -5873,7 +5882,7 @@ mod tests {
     #[test]
     fn a_completion_run_by_a_lolo_leg_leaves_what_its_native_run_leaves() {
         let native = completion_answers(false);
-        assert_eq!(native.0["n"], serde_json::json!(1.0), "control: the native completion ran STORE");
+        assert_eq!(native.0["n"], serde_json::json!(1), "control: the native completion ran STORE");
         assert_eq!(completion_answers(true), native);
     }
 
@@ -5895,7 +5904,7 @@ mod tests {
             assert!(guest.finish_plain(&id).is_err(), "a finished plain leg is closed");
             outcomes
         } else {
-            guest.dispatch("Back", None, "STORE", Value::Null).unwrap()
+            guest.dispatch("Back", None, "STORE", Value::Null, None).unwrap()
         };
         let moved = outcomes.iter().map(|(t, r)| (t.clone(), r.previous_state.clone(), r.new_state.clone(), r.executed)).collect();
         (moved, serde_json::to_value(&host.kernel.program_turn().snapshot_trait("Back", None).entity).unwrap())
@@ -5904,7 +5913,7 @@ mod tests {
     #[test]
     fn a_plain_dispatch_run_by_a_lolo_leg_moves_and_writes_what_the_native_one_does() {
         let native = plain_answers(false);
-        assert_eq!(native.1["n"], serde_json::json!(1.0), "control: the native STORE ran");
+        assert_eq!(native.1["n"], serde_json::json!(1), "control: the native STORE ran");
         assert_eq!(plain_answers(true), native);
     }
 
@@ -5914,10 +5923,10 @@ mod tests {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
-        guest.dispatch("Back", Some("row-7"), "STORE", Value::Null).unwrap();
+        guest.dispatch("Back", Some("row-7"), "STORE", Value::Null, None).unwrap();
         let row = |id: Option<&str>| serde_json::to_value(&host.kernel.program_turn().snapshot_trait("Back", id).entity).unwrap();
-        assert_eq!(row(Some("row-7"))["n"], serde_json::json!(1.0), "STORE ran on row-7");
-        assert_ne!(row(None)["n"], serde_json::json!(1.0), "control: the default row was not stepped");
+        assert_eq!(row(Some("row-7"))["n"], serde_json::json!(1), "STORE ran on row-7");
+        assert_ne!(row(None)["n"], serde_json::json!(1), "control: the default row was not stepped");
         let begun = orbital_core::json_value::value_to_json(&guest.begin_plain(&["Back".to_string()], "STORE", Value::Null, Some("row-7")).unwrap());
         assert_eq!(begun["run"]["entityId"], "row-7", "{begun}");
         let plain = orbital_core::json_value::value_to_json(&guest.begin_plain(&["Back".to_string()], "STORE", Value::Null, None).unwrap());
@@ -5960,7 +5969,7 @@ mod tests {
             guest.in_leg(&id, Box::new(|| guest.step("Keeper", row.as_deref(), "READ", Value::Null, None, Some(&id), None).map(|_| Value::Null))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
-            guest.dispatch("Keeper", None, "INIT", Value::Null).unwrap();
+            guest.dispatch("Keeper", None, "INIT", Value::Null, None).unwrap();
             host.request_answer(&payload, &options).unwrap()
         };
         let answer = orbital_core::json_value::value_to_json(&answer);
@@ -6079,7 +6088,7 @@ mod tests {
             "orbitals": [{
                 "name": "Keep",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "number", "default": 0 }] },
-                "traits": [{ "name": "Keeper", "owner": "program", "linkedEntity": "Cell",
+                "traits": [{ "name": "Keeper", "linkedEntity": "Cell",
                     "listens": [{ "event": "$MOUNT", "triggers": "READ" }],
                     "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
@@ -6088,7 +6097,7 @@ mod tests {
                         { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.words", 3]] },
                         { "from": "idle", "to": "idle", "event": "READ", "effects": [["when", ["=", "@entity.words", 0], ["emit", "ASKED", {}]]] },
                         { "from": "idle", "to": "idle", "event": "ASKED" }] } },
-                    { "name": "Viewer", "owner": "program", "linkedEntity": "Cell", "stateMachine": {
+                    { "name": "Viewer", "linkedEntity": "Cell", "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "INIT", "name": "Init" }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }],
@@ -6201,7 +6210,7 @@ mod tests {
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "number", "default": 0 }, { "name": "reads", "type": "number", "default": 0 }] },
                 "auxiliaryEntities": [{ "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
                 "traits": [
-                    { "name": "Keeper", "owner": "program", "linkedEntity": "Cell",
+                    { "name": "Keeper", "linkedEntity": "Cell",
                       "listens": [{ "event": "PAGE", "triggers": "READ", "source": { "kind": "trait", "trait": "Viewer" } }],
                       "stateMachine": machine(
                         serde_json::json!([{ "name": "idle", "isInitial": true }, { "name": "asked" }]),
@@ -6210,7 +6219,7 @@ mod tests {
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.words", 3]] },
                             { "from": "idle", "to": "asked", "event": "READ", "guard": ["=", "@entity.words", 0], "effects": [["set", "@entity.reads", 1]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [["set", "@entity.reads", 1]] }])) },
-                    { "name": "Viewer", "owner": "program", "linkedEntity": "View",
+                    { "name": "Viewer", "linkedEntity": "View",
                       "stateMachine": machine(
                         serde_json::json!([{ "name": "idle", "isInitial": true }]),
                         serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "PAGE", "name": "Page" }]),
@@ -6242,7 +6251,7 @@ mod tests {
                 .unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
-            guest.dispatch("Keeper", None, "INIT", Value::Null).unwrap();
+            guest.dispatch("Keeper", None, "INIT", Value::Null, None).unwrap();
             host.request_answer(&payload, &options).unwrap()
         };
         let answer = orbital_core::json_value::value_to_json(&answer);
@@ -6267,7 +6276,7 @@ mod tests {
                 "name": "Keep",
                 "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "number", "default": 0 }] },
                 "traits": [
-                    { "name": "Asker", "owner": "program", "linkedEntity": "Cell",
+                    { "name": "Asker", "linkedEntity": "Cell",
                       "listens": [{ "event": "$MOUNT", "triggers": "READ" }, { "event": "ANSWER", "triggers": "WORDS", "source": { "kind": "trait", "trait": "Answerer" } }],
                       "stateMachine": machine(
                         serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "READ", "name": "Read" }, { "key": "WORDS", "name": "Words" }, { "key": "ASK", "name": "Ask" }, { "key": "ASKED", "name": "Asked" }]),
@@ -6276,14 +6285,14 @@ mod tests {
                             { "from": "idle", "to": "idle", "event": "WORDS", "effects": [["set", "@entity.words", 3]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [["when", ["=", "@entity.words", 0], ["emit", "ASKED", {}]]] },
                             { "from": "idle", "to": "idle", "event": "ASKED" }])) },
-                    { "name": "Answerer", "owner": "program", "linkedEntity": "Cell",
+                    { "name": "Answerer", "linkedEntity": "Cell",
                       "listens": [{ "event": "ASK", "triggers": "ANSWER_ASK", "source": { "kind": "trait", "trait": "Asker" } }],
                       "stateMachine": machine(
                         serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "ANSWER_ASK", "name": "Answer ask" }, { "key": "ANSWER", "name": "Answer" }]),
                         serde_json::json!([
                             { "from": "idle", "to": "idle", "event": "INIT" },
                             { "from": "idle", "to": "idle", "event": "ANSWER_ASK", "effects": [["emit", "ANSWER", {}]] }])) },
-                    { "name": "Viewer", "owner": "program", "linkedEntity": "Cell", "stateMachine": machine(serde_json::json!([{ "key": "INIT", "name": "Init" }]), serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])) }],
+                    { "name": "Viewer", "linkedEntity": "Cell", "stateMachine": machine(serde_json::json!([{ "key": "INIT", "name": "Init" }]), serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }])) }],
                 "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Answerer" }] }, { "name": "Home", "path": "/", "traits": [{ "ref": "Viewer" }] }]
             }]
         })
@@ -7307,7 +7316,7 @@ mod tests {
                 "name": "Signing",
                 "entity": { "name": "SignBox", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "token", "type": "string" }] },
                 "traits": [{
-                    "name": "Signer", "owner": "program", "linkedEntity": "SignBox",
+                    "name": "Signer", "linkedEntity": "SignBox",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "PRESENTED", "name": "Presented", "payloadSchema": [{ "name": "token", "type": "string", "required": true }] }, { "key": "VERIFIED", "name": "Verified" }],
@@ -8123,7 +8132,7 @@ mod tests {
         }, {
             "name": "LineOrbital",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
-            "traits": [{ "name": "Line", "owner": "program", "linkedEntity": "Job",
+            "traits": [{ "name": "Line", "linkedEntity": "Job",
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "ShellOrbital", "trait": "Clock" } }],
                 "emits": [{ "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "WORK", "name": "Work", "payloadSchema": [{ "name": "key", "type": "string" }] }],
@@ -8413,7 +8422,7 @@ mod tests {
                 "name": "Jobs",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{
-                    "name": "Bg", "owner": "program", "linkedEntity": "Job",
+                    "name": "Bg", "linkedEntity": "Job",
                     "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "orbital", "orbital": "Main", "trait": "Panel" } }],
                     "emits": [{ "event": "UPLOADED", "scope": "external" }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -8795,7 +8804,7 @@ mod tests {
                 "name": "Seed",
                 "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{
-                    "name": "Seeder", "owner": "program", "linkedEntity": "Run",
+                    "name": "Seeder", "linkedEntity": "Run",
                     "stateMachine": machine(
                         serde_json::json!([{ "name": "idle", "isInitial": true }]),
                         serde_json::json!([{ "key": "GO", "name": "Go", "input": true }, { "key": "NEXT", "name": "Next" }, { "key": "WROTE", "name": "Wrote" }, { "key": "REFUSED", "name": "Refused" }]),

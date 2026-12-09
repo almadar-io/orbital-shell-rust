@@ -139,6 +139,8 @@ pub struct TuiApp {
     core: ClientCore,
     request_history: Vec<RequestLog>,
     pattern_registry: PatternRegistry,
+    /// The buffer-mode code-blocks of the last painted frame: where each sits, its props and its trait.
+    painted_buffers: Vec<(Rect, Value, Option<String>)>,
 }
 
 impl TuiApp {
@@ -153,6 +155,7 @@ impl TuiApp {
             core,
             request_history: Vec::new(),
             pattern_registry,
+            painted_buffers: Vec::new(),
         };
         app.mount();
         app
@@ -226,7 +229,11 @@ impl TuiApp {
                 self.core.status_message = Some((message, true));
                 continue;
             };
-            let refused = HostAskOutcome::Refused { error: message.clone(), kind: "unavailable".to_string() };
+            let refused = if ask.op == "host/ask" {
+                HostAskOutcome::Unprovided { unprovided: ask.op.clone() }
+            } else {
+                HostAskOutcome::Refused { error: message.clone(), kind: "unavailable".to_string() }
+            };
             let Some((event, payload)) = host_ask_route(&completion, &refused) else {
                 continue;
             };
@@ -281,6 +288,25 @@ impl TuiApp {
                 false
             }
             None => self.handle_key(key.code),
+        }
+    }
+
+    /// A mouse event: a left press or a pointer move over a painted buffer-mode code-block queues its declared
+    /// `onPointerDown` or `onHover` event with the text cell under the pointer.
+    pub fn handle_mouse_event(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let prop = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => "onPointerDown",
+            MouseEventKind::Moved => "onHover",
+            _ => return,
+        };
+        let taken = self.painted_buffers.iter().find_map(|(area, props, source_trait)| {
+            let (event, payload) =
+                components::core::molecules::code_block::pointer_event(props, *area, prop, mouse.column, mouse.row)?;
+            Some((event, source_trait.clone(), payload))
+        });
+        if let Some(queued) = taken {
+            self.core.pending_events.push(queued);
         }
     }
 
@@ -421,10 +447,14 @@ impl TuiApp {
                 .render(target.frame, target.area, child, None, ctx);
         };
 
+        self.painted_buffers.clear();
         for (content, area) in main_contents.iter().zip(areas) {
             let renderer = self.pattern_registry.get_renderer(&content.pattern);
             let painted =
                 resolve_row_set_markers(&content.props, &|reference| core.resolve_rows(reference));
+            if content.pattern == "code-block" && components::core::molecules::code_block::is_buffer_mode(&painted) {
+                self.painted_buffers.push((area, painted.clone(), content.source_trait.clone()));
+            }
             let mut ctx = RenderContext {
                 trait_name: core.current_trait_name.as_str(),
                 orbital_name: orbital_name.as_str(),

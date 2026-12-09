@@ -36,6 +36,14 @@ fn system_reduced_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+#[cfg(target_os = "windows")]
+fn system_reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut animations: i32 = 1;
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut animations as *mut i32).cast(), 0) };
+    read != 0 && animations == 0
+}
+
 #[cfg(target_os = "linux")]
 fn system_reduced_motion() -> bool {
     std::process::Command::new("gsettings")
@@ -129,7 +137,7 @@ pub fn start_server(
 pub fn open_window(css_texts: Vec<String>, title: &str) {
     tracing::info!(target: shell::NS, css_sheets = css_texts.len(), "native window");
     CSS_TEXT.with(|c| *c.borrow_mut() = css_texts);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     set_reduced_motion(system_reduced_motion());
 
     let attrs = dioxus_native::WindowAttributes::default().with_title(title.to_string());
@@ -141,7 +149,7 @@ pub fn open_window(css_texts: Vec<String>, title: &str) {
     // dioxus_application.rs) runs the kernel's tick clock through ClientCore on the vsync
     // cadence so `set`-effect loops advance without waiting on a user event.
     dioxus_native::set_frame_hook(Some(Box::new(|| {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         set_reduced_motion(system_reduced_motion());
         if MOTION_CHANGED.swap(false, Ordering::Relaxed) {
             crate::app::poke_rerender();
