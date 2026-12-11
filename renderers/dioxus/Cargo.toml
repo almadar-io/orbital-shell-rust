@@ -58,7 +58,7 @@ native = [
     "dep:png",
 ]
 native-a11y = ["native", "dioxus-native/accessibility", "native-http"]
-native-http = ["orbital-core/client-http", "dep:futures-channel"]
+native-http = ["orbital-core/client-http", "dep:futures-channel", "dep:rfd"]
 # The desktop host's loopback sign-in glue (hosts/desktop/dioxus/src/sign_in.rs): browser, keychain, HTTPS.
 native-sign-in = ["native-http", "dep:webbrowser", "dep:keyring", "dep:ureq"]
 native-audio = ["native", "dep:rodio", "dep:ureq", "dep:dioxus-asset-resolver", "dep:futures-channel"]
@@ -138,6 +138,10 @@ orbital-canvas = { git = "https://github.com/almadar-io/orbital-canvas", branch 
 png = { version = "0.17", optional = true }
 # The runtime the offscreen capture enters, as the window's launcher does (`offscreen::capture_with`).
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"], optional = true }
+
+# The desktop host's `browser/open-file-picker` dialog (same rfd version and features as the vendored blitz-shell).
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
 
 # wasm32 bridge — only built for the browser target even though the `native`
 # feature enables them (desktop builds skip this table).

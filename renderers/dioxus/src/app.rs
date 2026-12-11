@@ -355,6 +355,163 @@ fn read_file(args: &[Value]) -> Result<Value, HostAskFailure> {
     ))
 }
 
+/// The file types `browser/open-file-picker` knows by extension: the picked file's `type` and what an `accept` token
+/// names. A file whose extension is not here has the browser's default type.
+const FILE_TYPES: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("svg", "image/svg+xml"),
+    ("wav", "audio/wav"),
+    ("mp3", "audio/mpeg"),
+    ("ogg", "audio/ogg"),
+    ("flac", "audio/flac"),
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+    ("pdf", "application/pdf"),
+    ("json", "application/json"),
+    ("zip", "application/zip"),
+    ("txt", "text/plain"),
+    ("csv", "text/csv"),
+    ("md", "text/markdown"),
+    ("html", "text/html"),
+];
+
+/// What `browser/open-file-picker` asked for: more than one file, and the extensions its `accept` names.
+#[derive(Debug)]
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+struct PickerRequest {
+    multiple: bool,
+    extensions: Vec<&'static str>,
+}
+
+/// One picked file as the dialog answered it.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+struct PickedBytes {
+    name: String,
+    size: u64,
+    last_modified: u64,
+    bytes: Vec<u8>,
+}
+
+/// The options of `browser/open-file-picker`, checked as the web host checks them: at most one object of `multiple`
+/// (true or false) and `accept` (one text of types). An `accept` token is an extension (`.png`), an exact type or a
+/// `type/*` family; a token naming nothing this host knows adds no extension.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn parse_picker_request(args: &[serde_json::Value]) -> Result<PickerRequest, String> {
+    if args.len() > 1 {
+        return Err("browser/open-file-picker takes at most one options object".to_string());
+    }
+    let options = match args.first() {
+        None | Some(serde_json::Value::Null) => return Ok(PickerRequest { multiple: false, extensions: Vec::new() }),
+        Some(serde_json::Value::Object(options)) => options,
+        Some(_) => return Err("browser/open-file-picker: options is an object { multiple?, accept? }".to_string()),
+    };
+    let multiple = match options.get("multiple") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(multiple)) => *multiple,
+        Some(_) => return Err("browser/open-file-picker: multiple is true or false".to_string()),
+    };
+    let accept = match options.get("accept") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(accept)) => accept.as_str(),
+        Some(_) => return Err("browser/open-file-picker: accept is one text of types, such as \"image/*\"".to_string()),
+    };
+    let mut extensions: Vec<&'static str> = Vec::new();
+    for token in accept.split(',').map(str::trim).filter(|token| !token.is_empty()) {
+        for (extension, kind) in FILE_TYPES {
+            let named = match token.strip_prefix('.') {
+                Some(wanted) => wanted.eq_ignore_ascii_case(extension),
+                None => match token.strip_suffix("/*") {
+                    Some(family) => kind.split('/').next() == Some(family),
+                    None => token.eq_ignore_ascii_case(kind),
+                },
+            };
+            if named && !extensions.contains(extension) {
+                extensions.push(extension);
+            }
+        }
+    }
+    Ok(PickerRequest { multiple, extensions })
+}
+
+/// The standard base64 of `bytes`, padded.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn base64_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        for position in 0..4 {
+            if position <= chunk.len() {
+                out.push(char::from(DIGITS[((group >> (18 - 6 * position)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `browser/open-file-picker`'s answer, as the web host answers it: `{ result: { files } }`, each file with its name,
+/// size, type (by extension), last-modified milliseconds and its bytes as a base64 data URL.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn picked_files_answer(files: &[PickedBytes]) -> Value {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|file| {
+            let extension = file.name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+            let kind = FILE_TYPES
+                .iter()
+                .find(|(known, _)| Some(*known) == extension.as_deref())
+                .map_or("application/octet-stream", |(_, kind)| kind);
+            serde_json::json!({
+                "name": file.name,
+                "size": file.size,
+                "type": kind,
+                "lastModified": file.last_modified,
+                "content": format!("data:{kind};base64,{}", base64_encode(&file.bytes)),
+            })
+        })
+        .collect();
+    orbital_core::client::helpers::from_json(serde_json::json!({ "result": { "files": files } }))
+}
+
+/// `browser/open-file-picker` on the desktop host: the OS file dialog; closing it answers `cancelled`, as the web does.
+#[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+fn desktop_file_picker_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+    let args: Vec<serde_json::Value> = ask.args.iter().map(orbital_core::client::helpers::to_json).collect();
+    let request = match parse_picker_request(&args) {
+        Ok(request) => request,
+        Err(error) => return answer_host_ask(ask, Err(invalid(&error)), version),
+    };
+    spawn(async move {
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if !request.extensions.is_empty() {
+            dialog = dialog.add_filter("accepted files", &request.extensions);
+        }
+        let handles = if request.multiple { dialog.pick_files().await } else { dialog.pick_file().await.map(|handle| vec![handle]) };
+        let Some(handles) = handles.filter(|handles| !handles.is_empty()) else {
+            let error = HostAskFailure { kind: "cancelled", error: "the file picker was closed".to_string() };
+            return answer_host_ask(ask, Err(error), version);
+        };
+        let mut picked = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let name = handle.file_name();
+            let bytes = handle.read().await;
+            let last_modified = std::fs::metadata(handle.path())
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0));
+            picked.push(PickedBytes { size: bytes.len() as u64, name, last_modified, bytes });
+        }
+        answer_host_ask(ask, Ok(picked_files_answer(&picked)), version);
+    });
+}
+
 /// The inner ask of a `program/host-ask` relay: a guest's client ask, written as text by the guest's kernel.
 #[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
 fn parse_relayed_ask(args: &[Value]) -> Result<(String, Vec<Value>), HostAskFailure> {
@@ -700,6 +857,11 @@ pub fn App() -> Element {
                     let result = result.map_err(|failure| HostAskFailure { kind: failure.kind, error: failure.error });
                     answer_host_ask(ask, result, version);
                 });
+                continue;
+            }
+            #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+            if ask.op == "browser/open-file-picker" {
+                desktop_file_picker_ask(ask, version);
                 continue;
             }
             #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
@@ -1104,6 +1266,54 @@ mod tests {
         let mut not_base64 = picked();
         not_base64["content"] = json!("data:audio/wav;base64,AQ*DBA==");
         assert_eq!(outcome(read_file(&[from_json(not_base64)])).1, Some("unavailable"));
+    }
+
+    fn picker_options(args: &[serde_json::Value]) -> Result<(bool, Vec<&'static str>), String> {
+        super::parse_picker_request(args).map(|request| (request.multiple, request.extensions))
+    }
+
+    #[test]
+    fn browser_open_file_picker_reads_multiple_and_accept_as_the_web_host_does() {
+        assert_eq!(picker_options(&[]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!(null)]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({})]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({ "multiple": true, "accept": ".wav,.png" })]), Ok((true, vec!["wav", "png"])));
+        assert_eq!(picker_options(&[json!({ "multiple": null, "accept": null })]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({ "accept": "audio/wav, image/png" })]), Ok((false, vec!["wav", "png"])));
+        assert_eq!(picker_options(&[json!({ "accept": "image/*" })]).map(|(_, kinds)| kinds.contains(&"png") && kinds.contains(&"jpg")), Ok(true));
+    }
+
+    #[test]
+    fn control_browser_open_file_picker_refuses_a_malformed_request_as_the_web_host_does() {
+        for args in [vec![json!({}), json!({})], vec![json!("image/*")], vec![json!({ "multiple": "yes" })], vec![json!({ "accept": 3 })]] {
+            assert!(picker_options(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_open_file_picker_answers_the_files_with_base64_data_url_content() {
+        let file = super::PickedBytes { name: "kick.wav".into(), size: 4, last_modified: 1700000000000, bytes: vec![1, 2, 3, 4] };
+        let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
+        assert_eq!(
+            ok,
+            Some(json!({ "result": { "files": [{ "name": "kick.wav", "size": 4, "type": "audio/wav", "lastModified": 1700000000000u64, "content": "data:audio/wav;base64,AQIDBA==" }] } }))
+        );
+    }
+
+    #[test]
+    fn a_file_of_an_unknown_extension_has_the_browsers_default_type() {
+        let file = super::PickedBytes { name: "blob.xyz".into(), size: 1, last_modified: 0, bytes: vec![255] };
+        let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
+        let content = ok.and_then(|answer| answer["result"]["files"][0]["content"].as_str().map(str::to_string));
+        assert_eq!(content.as_deref(), Some("data:application/octet-stream;base64,/w=="));
+    }
+
+    #[test]
+    fn base64_encoding_pads_every_remainder() {
+        assert_eq!(super::base64_encode(b""), "");
+        assert_eq!(super::base64_encode(b"f"), "Zg==");
+        assert_eq!(super::base64_encode(b"fo"), "Zm8=");
+        assert_eq!(super::base64_encode(b"foo"), "Zm9v");
     }
 
     #[test]

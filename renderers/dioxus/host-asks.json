@@ -16,7 +16,7 @@
     "browser/clipboard-write": false,
     "browser/embed": false,
     "browser/geolocation-current": false,
-    "browser/open-file-picker": false,
+    "browser/open-file-picker": true,
     "browser/page-facts": false,
     "browser/prompt": false,
     "browser/push-subscribe": false,
