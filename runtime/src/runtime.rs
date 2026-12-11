@@ -4689,6 +4689,23 @@ mod tests {
     }
 
     #[test]
+    fn a_wire_answer_lists_its_hops_without_their_effects_by_default() {
+        let runtime = desk();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let hop = answer["transitions"].as_array().and_then(|hops| hops.iter().find(|hop| hop["trait"] == "Notes")).cloned().unwrap_or_else(|| panic!("no Notes hop: {answer}"));
+        assert_eq!(hop["effects"], serde_json::json!([]), "{hop}");
+    }
+
+    #[test]
+    fn control_a_wire_answer_carries_hop_effects_when_the_kernel_asks_for_them() {
+        let runtime = desk();
+        runtime.kernel.set_hop_effects(true);
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let hop = answer["transitions"].as_array().and_then(|hops| hops.iter().find(|hop| hop["trait"] == "Notes")).cloned().unwrap_or_else(|| panic!("no Notes hop: {answer}"));
+        assert!(hop["effects"].as_array().is_some_and(|effects| !effects.is_empty()), "{hop}");
+    }
+
+    #[test]
     fn control_a_wire_answer_whose_guard_refused_lists_no_hop() {
         let runtime = desk();
         let refused = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u2" } })).unwrap();
@@ -8889,6 +8906,110 @@ mod tests {
     #[test]
     fn control_a_boot_step_no_viewer_asked_for_defers_its_dispatch_as_no_one() {
         assert!(kinds_written_for(None, None).is_empty());
+    }
+
+    /// A viewer's `Front` reaches boot `Seeder`, which defers `program/dispatch` to boot `Tool`; `Tool` hands a keyed read to boot
+    /// `Runner` and waits for its `FINISHED`: the shape of a chat starting a tool loop that runs a command through another trait.
+    fn tool_waiting_on_a_runner(dir: &std::path::Path) -> orbital_core::OrbitalSchema {
+        let path = dir.join("out.txt");
+        std::fs::write(&path, "ok").unwrap();
+        let machine = |states: serde_json::Value, events: serde_json::Value, transitions: serde_json::Value| serde_json::json!({ "states": states, "events": events, "transitions": transitions });
+        serde_json::from_value(serde_json::json!({
+            "name": "Desk",
+            "osGrants": { "fs": [{ "glob": format!("{}/**", dir.display()), "modes": ["read"] }] },
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Card", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Front", "linkedEntity": "Card",
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "idle", "isInitial": true }]),
+                        serde_json::json!([{ "key": "GO", "name": "Go", "input": true }, { "key": "KICK", "name": "Kick" }]),
+                        serde_json::json!([{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "KICK", {}]] }]))
+                }, {
+                    "name": "Seeder", "linkedEntity": "Card",
+                    "listens": [{ "event": "KICK", "triggers": "KICK", "source": { "kind": "trait", "trait": "Front" } }],
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "idle", "isInitial": true }]),
+                        serde_json::json!([{ "key": "KICK", "name": "Kick" }, { "key": "ASKED", "name": "Asked" }, { "key": "REFUSED", "name": "Refused" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "idle", "event": "KICK", "effects": [
+                                ["program/dispatch", "Desk.Tool.RUN", {}, { "key": "t1", "emit": { "success": "ASKED", "failure": "REFUSED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ASKED", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] }]))
+                }, {
+                    "name": "Tool", "linkedEntity": "Card",
+                    "listens": [{ "event": "FINISHED", "triggers": "FINISHED", "source": { "kind": "trait", "trait": "Runner" } }],
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "ready", "isInitial": true }, { "name": "running" }, { "name": "done" }]),
+                        serde_json::json!([{ "key": "RUN", "name": "Run", "input": true }, { "key": "START", "name": "Start" }, { "key": "FINISHED", "name": "Finished" }]),
+                        serde_json::json!([
+                            { "from": "ready", "to": "running", "event": "RUN", "effects": [["emit", "START", {}]] },
+                            { "from": "running", "to": "done", "event": "FINISHED", "effects": [] }]))
+                }, {
+                    "name": "Runner", "linkedEntity": "Card",
+                    "listens": [{ "event": "START", "triggers": "READ", "source": { "kind": "trait", "trait": "Tool" } }],
+                    "stateMachine": machine(
+                        serde_json::json!([{ "name": "idle", "isInitial": true }, { "name": "reading" }]),
+                        serde_json::json!([{ "key": "READ", "name": "Read" }, { "key": "READ_DONE", "name": "Read done" }, { "key": "READ_FAILED", "name": "Read failed" }, { "key": "FINISHED", "name": "Finished" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "reading", "event": "READ", "effects": [["os/read-file", path.to_str().unwrap(), { "key": "r1", "emit": { "success": "READ_DONE", "failure": "READ_FAILED" } }]] },
+                            { "from": "reading", "to": "idle", "event": "READ_DONE", "effects": [["emit", "FINISHED", {}]] },
+                            { "from": "reading", "to": "idle", "event": "READ_FAILED", "effects": [["emit", "FINISHED", {}]] }]))
+                }],
+                "pages": [{ "name": "Desk", "path": "/desk", "traits": [{ "ref": "Front" }] },
+                    { "name": "Start", "path": "", "protocol": "boot", "traits": [{ "ref": "Seeder" }, { "ref": "Tool" }, { "ref": "Runner" }] }]
+            }]
+        }))
+        .expect("the program parses")
+    }
+
+    /// `Tool`'s held state in the program session, and in `client`'s session, once the run settles or 5 s pass, with every
+    /// trait's state in both for the failure message.
+    fn tool_states_asked_by(client: Option<&str>, subject: Option<&str>) -> (String, Option<String>, String) {
+        let dir = scratch_dir();
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(tool_waiting_on_a_runner(&dir)).unwrap();
+        if let (Some(client), Some(subject)) = (client, subject) {
+            sign_in(&runtime, client, subject);
+        }
+        let mut request = serde_json::json!({ "orbital": "Desk", "targetTrait": "Front", "event": "GO" });
+        if let Some(client) = client {
+            request["clientId"] = serde_json::json!(client);
+        }
+        dispatch_request(&runtime, request).unwrap();
+        let tool = vec!["Tool".to_string()];
+        let program_state = || runtime.held_states(&tool, orbital_core::RUNTIME_SINGLETON)["Tool"].clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while program_state() != "done" && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let all: Vec<String> = ["Front", "Seeder", "Tool", "Runner"].iter().map(|t| t.to_string()).collect();
+        let program_all = runtime.held_states(&all, orbital_core::RUNTIME_SINGLETON);
+        let (viewer_state, viewer_all) = match client {
+            Some(client) => {
+                let _session = runtime.kernel.enter_session(client);
+                (Some(runtime.held_states(&tool, orbital_core::RUNTIME_SINGLETON)["Tool"].clone()), Some(runtime.held_states(&all, orbital_core::RUNTIME_SINGLETON)))
+            }
+            None => (None, None),
+        };
+        (program_state(), viewer_state, format!("program {program_all:?}, viewer {viewer_all:?}"))
+    }
+
+    /// EXEC-DIST-9: the dispatch a boot step defers for a signed-in viewer steps the program-wide `Tool`, so the `FINISHED`
+    /// another boot trait sends back reaches the instance that is waiting for it.
+    #[test]
+    fn a_boot_steps_deferred_dispatch_asked_by_a_viewer_steps_the_program_wide_instance() {
+        let (program, viewer, states) = tool_states_asked_by(Some("s-alice"), Some("alice"));
+        assert_eq!(program, "done", "the program-wide Tool heard its runner's FINISHED: {states}");
+        assert_eq!(viewer.as_deref(), Some("ready"), "the viewer's session made no copy of the boot Tool: {states}");
+    }
+
+    #[test]
+    fn control_a_boot_steps_deferred_dispatch_no_viewer_asked_for_steps_the_program_wide_instance() {
+        let (program, _, states) = tool_states_asked_by(None, None);
+        assert_eq!(program, "done", "{states}");
     }
 
     fn tool_that_reads_later(dir: &std::path::Path) -> orbital_core::OrbitalSchema {
