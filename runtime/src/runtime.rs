@@ -313,7 +313,7 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
         let mut pushed = response.clone();
         runtime.kernel.stamp_emitted_sources(&mut pushed);
         runtime.kernel.seal_outcomes(&mut pushed, &outcomes, None, false);
-        stamp_hops(&mut pushed, &outcomes);
+        stamp_hops(&mut pushed, &outcomes, runtime.kernel.hop_effects());
         let ran = HostRan { orbital: None, trait_name, event, payload, entity_id: orbital_core::RUNTIME_SINGLETON };
         push_host_dispatch(&runtime.live_tx, Some(&runtime.kernel), &ran, pushed, asker.as_deref());
         serde_json::to_value(&response)
@@ -965,8 +965,8 @@ struct HostRan<'a> {
 
 /// The steps the host ran, on a response a tab folds: a tab adopts a client-run trait's state only from a step the host
 /// ran from the state it holds (EXEC-DIST-4).
-fn stamp_hops(response: &mut orbital_core::EventResponse, outcomes: &[(String, ProcessEventResult)]) {
-    let hops = orbital_core::effects::response::TransitionHop::of_outcomes(outcomes);
+fn stamp_hops(response: &mut orbital_core::EventResponse, outcomes: &[(String, ProcessEventResult)], with_effects: bool) {
+    let hops = orbital_core::effects::response::TransitionHop::of_outcomes_with(outcomes, with_effects);
     response.transitions = (!hops.is_empty()).then_some(hops);
 }
 
@@ -1478,7 +1478,7 @@ impl Host {
                                 tx.send(item);
                             }
                         }
-                        stamp_hops(&mut response, &outcomes);
+                        stamp_hops(&mut response, &outcomes, kernel.as_ref().is_some_and(|k| k.hop_effects()));
                         let ran = HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: &site.entity_id };
                         push_host_dispatch(&tx, kernel.as_deref(), &ran, response, client_id);
                     }
@@ -1944,7 +1944,7 @@ impl Host {
     /// A leg's response as its options ask for it: transitions and emit sources stamped, stream items, the browser's
     /// client view (`wire`), and framed bytes (`framed`).
     fn respond_leg(&self, outcomes: &[(String, ProcessEventResult)], mut response: orbital_core::EventResponse, flags: LegFlags) -> Result<Value, LegFailure> {
-        stamp_hops(&mut response, outcomes);
+        stamp_hops(&mut response, outcomes, self.kernel.hop_effects());
         self.kernel.stamp_emitted_sources(&mut response);
         let items = if flags.stream {
             let mut items = stream_items(outcomes, &response);
@@ -4267,6 +4267,23 @@ mod tests {
         let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         let hops = answer["transitions"].as_array().unwrap_or_else(|| panic!("no transitions: {answer}"));
         assert!(hops.iter().any(|hop| hop["trait"] == "Notes" && hop["event"] == "ADD_NOTE"), "{answer}");
+    }
+
+    #[test]
+    fn a_wire_answer_lists_its_hops_without_their_effects_by_default() {
+        let runtime = desk();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let hop = answer["transitions"].as_array().and_then(|hops| hops.iter().find(|hop| hop["trait"] == "Notes")).cloned().unwrap_or_else(|| panic!("no Notes hop: {answer}"));
+        assert_eq!(hop["effects"], serde_json::json!([]), "{hop}");
+    }
+
+    #[test]
+    fn control_a_wire_answer_carries_hop_effects_when_the_kernel_asks_for_them() {
+        let runtime = desk();
+        runtime.kernel.set_hop_effects(true);
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let hop = answer["transitions"].as_array().and_then(|hops| hops.iter().find(|hop| hop["trait"] == "Notes")).cloned().unwrap_or_else(|| panic!("no Notes hop: {answer}"));
+        assert!(hop["effects"].as_array().is_some_and(|effects| !effects.is_empty()), "{hop}");
     }
 
     #[test]
