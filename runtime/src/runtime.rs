@@ -5948,6 +5948,48 @@ mod tests {
         }
     }
 
+    /// A program port that reads a deployed split program at `apps/split/app.orb` naming the lazy page `lazy/Late.orb`,
+    /// and that page's file beside it, recording each read.
+    struct ReadsSplitBeside(Arc<Mutex<Vec<String>>>);
+
+    impl orbital_core::effects::executor::SubstrateHandler for ReadsSplitBeside {
+        fn run(&self, op: &str, _args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
+            Err(orbital_core::runtime::agent_ports::guest_failure(orbital_core::runtime::os::OsErrorKind::NotFound, format!("{op}: not asked")))
+        }
+
+        fn resolved_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), orbital_core::effects::executor::SubstrateFailure> {
+            self.0.lock().push(format!("program/read {path}"));
+            let mut program = split_program_with_lazy_child();
+            let child = program["lazyPrograms"]["lazy/Late.orb"].clone();
+            program.as_object_mut().unwrap().remove("lazyPrograms");
+            match path {
+                "apps/split/app.orb" => Ok((serde_json::from_value(program).unwrap(), std::collections::HashMap::new())),
+                "apps/split/lazy/Late.orb" => Ok((serde_json::from_value(child).unwrap(), std::collections::HashMap::new())),
+                _ => Err(orbital_core::runtime::agent_ports::guest_failure(orbital_core::runtime::os::OsErrorKind::NotFound, format!("program/read: no program at {path}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn g_cross_732_a_guest_opened_by_path_reads_a_lazy_page_beside_its_program_when_first_needed() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let port = SubstratePort(Arc::new(ReadsSplitBeside(Arc::clone(&asked))));
+        let (_, answers, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })], Some(port));
+        assert!(failures.is_empty(), "{failures:?}");
+        let traits = answers[0]["program"]["orbitals"][0]["traits"].as_array().cloned().unwrap_or_default();
+        assert!(traits.iter().any(|t| t["name"] == "LateFace"), "the viewer gets the lazy page read beside the program: {:?}", answers[0]);
+        assert_eq!(*asked.lock(), vec!["program/read apps/split/app.orb".to_string(), "program/read apps/split/lazy/Late.orb".to_string()], "the page is read once, after the open");
+    }
+
+    #[test]
+    fn control_a_guest_opened_by_path_reads_no_lazy_page_before_one_is_needed() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let port = SubstratePort(Arc::new(ReadsSplitBeside(Arc::clone(&asked))));
+        let (_, _, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true }), vec![], Some(port));
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(*asked.lock(), vec!["program/read apps/split/app.orb".to_string()]);
+    }
+
     fn reading_split() -> (SubstratePort, Arc<Mutex<Vec<String>>>) {
         let asked = Arc::new(Mutex::new(Vec::new()));
         (SubstratePort(Arc::new(ReadsSplit(Arc::clone(&asked)))), asked)
