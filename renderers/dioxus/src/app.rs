@@ -249,6 +249,15 @@ pub(crate) struct HostAskFailure {
     pub error: String,
 }
 
+/// Tells the mounted client kernel a host ask finished (`ClientIn::HostAsked`); what it means is the kernel's call (EXEC-IDENTITY-4).
+pub fn report_host_asked(op: &str, succeeded: bool) {
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.core.post(ClientIn::HostAsked { op: op.to_string(), succeeded });
+        }
+    });
+}
+
 /// Settle one of the kernel's asks with this host's answer: base's one route (`host_ask_route`) picks the event and
 /// payload, and the return runs as an ordinary client dispatch.
 #[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
@@ -262,11 +271,7 @@ fn answer_host_ask(
         tracing::error!(op = %ask.op, source_trait = %ask.source_trait, kind = error.kind, message = %error.error, "native host ask failed");
     }
     let succeeded = answer.is_ok();
-    APP.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            state.core.post(ClientIn::HostAsked { op: ask.op.clone(), succeeded });
-        }
-    });
+    report_host_asked(&ask.op, succeeded);
     let Some(completion) = ask.completion else {
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {

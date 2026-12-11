@@ -225,6 +225,7 @@ impl TuiApp {
                 ask.op
             );
             error!(op = %ask.op, source_trait = %ask.source_trait, "{message}");
+            self.core.post(ClientIn::HostAsked { op: ask.op.clone(), succeeded: false });
             let Some(completion) = ask.completion else {
                 self.core.status_message = Some((message, true));
                 continue;
