@@ -141,6 +141,24 @@ pub struct TuiApp {
     pattern_registry: PatternRegistry,
     /// The buffer-mode code-blocks of the last painted frame: where each sits, its props and its trait.
     painted_buffers: Vec<(Rect, Value, Option<String>)>,
+    /// The rows of the main viewport each trait's content drew in the last frame, as `(trait, first row, past-the-last row)`.
+    painted_rows: Vec<(String, u16, u16)>,
+    /// The first drawn row the terminal shows: the main viewport's scroll offset.
+    scroll_offset: u16,
+    /// The presence last reported to the core, so only a change posts.
+    reported_presence: HashMap<String, bool>,
+}
+
+/// Whether any of each trait's drawn rows falls inside the `height` terminal rows that start at `offset`.
+pub fn presence_of_rows(painted: &[(String, u16, u16)], offset: u16, height: u16) -> HashMap<String, bool> {
+    let shown_end = u32::from(offset) + u32::from(height);
+    let mut presence: HashMap<String, bool> = HashMap::new();
+    for (trait_name, start, end) in painted {
+        let inside = u32::from(*start) < shown_end && u32::from(*end) > u32::from(offset) && end > start;
+        let entry = presence.entry(trait_name.clone()).or_insert(false);
+        *entry = *entry || inside;
+    }
+    presence
 }
 
 impl TuiApp {
@@ -156,6 +174,9 @@ impl TuiApp {
             request_history: Vec::new(),
             pattern_registry,
             painted_buffers: Vec::new(),
+            painted_rows: Vec::new(),
+            scroll_offset: 0,
+            reported_presence: HashMap::new(),
         };
         app.mount();
         app
@@ -340,6 +361,21 @@ impl TuiApp {
         });
     }
 
+    /// Scroll the main viewport so it starts at drawn row `offset`; the next frame reports the traits that moved on or off screen.
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.scroll_offset = offset;
+    }
+
+    fn report_presence(&mut self, viewport_height: u16) {
+        let presence = presence_of_rows(&self.painted_rows, self.scroll_offset, viewport_height);
+        if presence == self.reported_presence || !self.core.is_online() {
+            return;
+        }
+        self.core.report_presence(&presence);
+        self.core.run_blocking();
+        self.reported_presence = presence;
+    }
+
     /// Draw one frame.
     pub fn draw(&mut self, frame: &mut Frame) {
         let main_layout = Layout::default()
@@ -354,6 +390,7 @@ impl TuiApp {
 
         self.render_sidebar(frame, main_layout[0]);
         self.render_main_content(frame, content_layout[0]);
+        self.report_presence(content_layout[0].height);
         self.render_status_bar(frame, content_layout[1]);
     }
 
@@ -411,6 +448,7 @@ impl TuiApp {
         let mut main_contents = self.core.slot_contents("main");
         main_contents.extend(self.core.circuit_fault_content());
         main_contents.extend(self.core.mount_fault_content());
+        self.painted_rows.clear();
         if main_contents.is_empty() {
             let empty = Paragraph::new("No content to display")
                 .alignment(Alignment::Center)
@@ -451,6 +489,9 @@ impl TuiApp {
         self.painted_buffers.clear();
         for (content, area) in main_contents.iter().zip(areas) {
             let renderer = self.pattern_registry.get_renderer(&content.pattern);
+            if let Some(source) = &content.source_trait {
+                self.painted_rows.push((source.clone(), area.y, area.y + area.height));
+            }
             let painted =
                 resolve_row_set_markers(&content.props, &|reference| core.resolve_rows(reference));
             if content.pattern == "code-block" && components::core::molecules::code_block::is_buffer_mode(&painted) {
@@ -920,5 +961,20 @@ impl PatternRenderer for UnsupportedPatternRenderer {
             )))),
             area,
         );
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::presence_of_rows;
+
+    #[test]
+    fn a_trait_is_on_screen_only_while_a_drawn_row_is_inside_the_visible_rows() {
+        let painted = vec![("Top".to_string(), 0, 5), ("Bottom".to_string(), 5, 10), ("Split".to_string(), 3, 8)];
+        let at_top = presence_of_rows(&painted, 0, 5);
+        assert_eq!((at_top["Top"], at_top["Bottom"], at_top["Split"]), (true, false, true));
+        let scrolled = presence_of_rows(&painted, 5, 5);
+        assert_eq!((scrolled["Top"], scrolled["Bottom"], scrolled["Split"]), (false, true, true));
+        assert!(!presence_of_rows(&[("Empty".to_string(), 2, 2)], 0, 5)["Empty"], "a trait that drew no rows shows nothing");
     }
 }

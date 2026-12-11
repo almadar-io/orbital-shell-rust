@@ -111,6 +111,52 @@ pub fn use_visibility() -> (usize, Signal<Snapshot>) {
     (id, snapshot)
 }
 
+/// The box standing for an observed element that paints several: the first one near the viewport, else the first.
+fn representative(boxes: impl Iterator<Item = [f32; 4]>, viewport: [f32; 2]) -> Option<[f32; 4]> {
+    let mut first = None;
+    for rect in boxes {
+        let snapshot = Snapshot { rect: Some(rect), viewport };
+        if intersection(snapshot, NEAR_VIEWPORT).visible {
+            return Some(rect);
+        }
+        first.get_or_insert(rect);
+    }
+    first
+}
+
+/// What a wrapper's last layout says of its trait's output: `None` before the first measurement or while it paints no
+/// box (absent), else whether any box is near the viewport.
+pub fn presence_of(snapshot: Snapshot) -> Option<bool> {
+    if snapshot.viewport == [0.0, 0.0] || snapshot.rect.is_none() {
+        return None;
+    }
+    Some(intersection(snapshot, NEAR_VIEWPORT).visible)
+}
+
+/// The boxes each trait paints, by wrapper id.
+pub type PresenceBoxes = HashMap<String, HashMap<usize, bool>>;
+
+/// Record wrapper `id` of `source` as `visible` (`None`: it paints nothing now) and answer what `ClientCore::report_presence`
+/// takes: each painting trait, and whether any of its boxes is visible.
+pub fn note_presence(boxes: &mut PresenceBoxes, source: &str, id: usize, visible: Option<bool>) -> HashMap<String, bool> {
+    let own = boxes.entry(source.to_string()).or_default();
+    match visible {
+        Some(visible) => {
+            own.insert(id, visible);
+        }
+        None => {
+            own.remove(&id);
+        }
+    }
+    if own.is_empty() {
+        boxes.remove(source);
+    }
+    boxes.iter().map(|(name, own)| (name.clone(), own.values().any(|visible| *visible))).collect()
+}
+
+/// The web's presence margin (`traitPresence.ts`): output within 200px of the viewport counts as on screen.
+pub const NEAR_VIEWPORT: [f32; 4] = [200.0; 4];
+
 pub fn sync_layout(window: &dioxus_native::Window, positions: &[(usize, [f32; 4])]) {
     let size = window.inner_size();
     let viewport = [size.width as f32, size.height as f32];
@@ -122,10 +168,10 @@ pub fn sync_layout(window: &dioxus_native::Window, positions: &[(usize, [f32; 4]
             .collect::<Vec<_>>()
     });
     for (id, mut signal) in observers {
-        let rect = positions
-            .iter()
-            .find(|(node_id, _)| *node_id == id)
-            .map(|(_, bounds)| *bounds);
+        let rect = representative(
+            positions.iter().filter(|(node_id, _)| *node_id == id).map(|(_, bounds)| *bounds),
+            viewport,
+        );
         let next = Snapshot { rect, viewport };
         if *signal.peek() != next {
             signal.set(next);
@@ -157,6 +203,33 @@ mod tests {
             )
             .visible
         );
+    }
+
+    #[test]
+    fn a_wrapper_is_unmeasured_or_absent_until_it_paints_a_box() {
+        let measured = |rect| Snapshot { rect, viewport: [100.0, 100.0] };
+        assert_eq!(presence_of(Snapshot::default()), None);
+        assert_eq!(presence_of(measured(None)), None);
+        assert_eq!(presence_of(measured(Some([0.0, 0.0, 10.0, 10.0]))), Some(true));
+        assert_eq!(presence_of(measured(Some([0.0, 900.0, 10.0, 10.0]))), Some(false));
+    }
+
+    #[test]
+    fn a_trait_is_visible_while_any_of_its_wrappers_is_and_gone_when_none_paints() {
+        let mut boxes = PresenceBoxes::new();
+        assert_eq!(note_presence(&mut boxes, "T", 1, Some(false)), HashMap::from([("T".to_string(), false)]));
+        assert_eq!(note_presence(&mut boxes, "T", 2, Some(true)), HashMap::from([("T".to_string(), true)]));
+        note_presence(&mut boxes, "T", 2, None);
+        assert_eq!(note_presence(&mut boxes, "T", 1, None), HashMap::new());
+    }
+
+    #[test]
+    fn a_wrapper_painting_several_boxes_is_represented_by_the_one_near_the_viewport() {
+        let far = [0.0, 5000.0, 100.0, 100.0];
+        let near = [0.0, 50.0, 100.0, 100.0];
+        assert_eq!(representative([far, near].into_iter(), [100.0, 100.0]), Some(near));
+        assert_eq!(representative([far].into_iter(), [100.0, 100.0]), Some(far));
+        assert_eq!(representative(std::iter::empty(), [100.0, 100.0]), None);
     }
 
     #[test]

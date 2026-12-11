@@ -37,6 +37,9 @@ pub trait PersistenceAdapter: PersistenceHandler + Send + Sync {
         false
     }
 
+    /// The bytes of rows this adapter keeps in process memory (EXEC-COST-2); a store whose rows live elsewhere counts none.
+    fn held(&self, _held: &mut orbital_core::held::HeldBytes) {}
+
     /// Bind `entity_type` to its declared `[persistent: tbl]` collection; a store that keys its rows by the
     /// entity name alone ignores it.
     fn bind_collection(&self, _entity_type: &str, _collection: &str) {}
@@ -132,6 +135,15 @@ impl PersistenceHandler for DriverAdapter {
             .collect())
     }
 
+    fn sample(&self, entity_type: &str, limit: usize) -> Result<Vec<Value>, String> {
+        Ok(self
+            .source
+            .list_limited(entity_type, limit)?
+            .iter()
+            .map(|row| (**row).clone())
+            .collect())
+    }
+
     fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
         self.source.write_where(op)
     }
@@ -144,6 +156,10 @@ impl PersistenceHandler for DriverAdapter {
 impl PersistenceAdapter for DriverAdapter {
     fn durable(&self) -> bool {
         self.durable
+    }
+
+    fn held(&self, held: &mut orbital_core::held::HeldBytes) {
+        self.source.held(held);
     }
 
     fn bind_collection(&self, entity_type: &str, collection: &str) {
@@ -258,5 +274,16 @@ mod tests {
             1,
             "control: another table is untouched"
         );
+    }
+
+    #[test]
+    fn a_bounded_raw_read_returns_at_most_the_limit_and_the_whole_table_below_it() {
+        let store = DriverAdapter::memory();
+        for id in ["u0", "u1", "u2"] {
+            store.create("User", &row(&[("id", id), ("status", "active")])).unwrap();
+        }
+        assert_eq!(store.sample("User", 2).unwrap().len(), 2);
+        assert_eq!(store.sample("User", 10).unwrap().len(), 3, "control: a limit above the table reads it whole");
+        assert!(store.sample("Ghost", 2).unwrap().is_empty(), "control: a table with no rows reads none");
     }
 }

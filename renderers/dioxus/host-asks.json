@@ -12,8 +12,8 @@
     "auth/sign-out": true,
     "browser/beacon": false,
     "browser/camera-capture": false,
-    "browser/clipboard-read": false,
-    "browser/clipboard-write": false,
+    "browser/clipboard-read": true,
+    "browser/clipboard-write": true,
     "browser/embed": false,
     "browser/geolocation-current": false,
     "browser/open-file-picker": true,
@@ -40,7 +40,7 @@
     "program/host-ask": true
   },
   "contracts": {
-    "ClipboardWrite": false,
+    "ClipboardWrite": true,
     "GpuAdapterInfo": false,
     "OpenExternalUrl": true
   }

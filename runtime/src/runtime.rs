@@ -4,6 +4,9 @@
 #[path = "trace.rs"]
 mod trace;
 use trace::TraceJournal;
+
+/// A step whose event payload holds this many bytes (a file read into the program) gives the allocator's freed pages back.
+const MEMORY_SETTLE_PAYLOAD_BYTES: u64 = 1 << 20;
 pub use orbital_core::runtime::dispatch_trace::{TraceEffect, TraceEmit, TraceTransition};
 
 use orbital_core::effects::{DeliveryRecord, DispatchLog};
@@ -215,6 +218,10 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
 }
 
 impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
+    fn held_bytes(&self) -> u64 {
+        self.host.as_ref().map_or(0, |host| host.held_bytes())
+    }
+
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
         self.run_for(&Posted::default(), op, args)
     }
@@ -472,6 +479,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         for parked in host.sink.take_parked() {
             parked_runs.insert(format!("run-{}", host.leg_count.fetch_add(1, Ordering::SeqCst)), parked);
         }
+        parked_runs.retain(|_, parked| !parked.requester.session().is_some_and(|session| host.kernel.session_ended(session)));
+        drop_ended_legs_of(host);
         let mut offered: Vec<(&String, &orbital_core::runtime::os_host::completion::ParkedCompletion)> = parked_runs.iter().collect();
         offered.sort_by_key(|(run, _)| order(run));
         let completions = offered.into_iter().map(|(run, parked)| {
@@ -765,7 +774,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         dispatches
     }
 
-    fn due(&self, due: Vec<(String, String)>) {
+    fn due(&self, due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)>) {
         for (trait_name, tick) in self.host.hold_for_lolo(due) {
             self.host.kernel.send_due_tick(&trait_name, &tick);
         }
@@ -988,12 +997,33 @@ fn resync_frame() -> Value {
     Value::object(ValueMap::from_iter([("type".into(), Value::string("resync"))]))
 }
 
-/// Publish `item` to the kernel's client live windows and the live broadcast, and wake the streams waiting on it (their
-/// sources answer `Waiting`).
-fn live_send(kernel: &RuntimeKernel, tx: &broadcast::Sender<LiveBroadcastItem>, item: LiveBroadcastItem) {
-    kernel.live_publish(&item);
-    let _ = tx.send(item);
-    orbital_core::runtime::os_host::stream_pump::wake_streams();
+/// The live broadcast: items go out in the order the kernel's `live_release` hands them.
+#[derive(Clone)]
+struct LiveSink {
+    tx: broadcast::Sender<LiveBroadcastItem>,
+}
+
+impl LiveSink {
+    fn new() -> Self {
+        Self { tx: broadcast::channel(LIVE_BROADCAST_CAPACITY).0 }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<LiveBroadcastItem> {
+        self.tx.subscribe()
+    }
+
+    fn send_all(&self, items: Vec<LiveBroadcastItem>) {
+        for item in items {
+            let _ = self.tx.send(item);
+        }
+        orbital_core::runtime::os_host::stream_pump::wake_streams();
+    }
+}
+
+/// Hand `item` to the kernel, which publishes to the client live windows and answers the items now released in frame-version
+/// order; send exactly those on the live broadcast, and wake the streams waiting on it (their sources answer `Waiting`).
+fn live_send(kernel: &RuntimeKernel, sink: &LiveSink, item: LiveBroadcastItem) {
+    sink.send_all(kernel.live_release(item));
 }
 
 fn host_of(
@@ -1092,6 +1122,12 @@ impl EntitySource for PersistenceEntitySource {
             .map(|rows| rows.into_iter().map(Arc::new).collect())
     }
 
+    fn list_limited(&self, entity_type: &str, limit: usize) -> Result<Vec<Arc<Value>>, String> {
+        self.adapter
+            .sample(entity_type, limit)
+            .map(|rows| rows.into_iter().map(Arc::new).collect())
+    }
+
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
         self.adapter.delete(entity_type, id)
     }
@@ -1104,6 +1140,10 @@ impl EntitySource for PersistenceEntitySource {
         for entity_type in self.adapter.entity_types() {
             let _ = self.adapter.delete_all(&entity_type);
         }
+    }
+
+    fn held(&self, held: &mut orbital_core::held::HeldBytes) {
+        self.adapter.held(held);
     }
 
     fn count(&self) -> usize {
@@ -1138,7 +1178,7 @@ pub struct Host {
     /// The `/api/events` live-broadcast channel (`routes::live_events`). One sender
     /// shared by every subscriber connection; dropped receivers are pruned by `tokio`
     /// on the next send.
-    live_tx: broadcast::Sender<LiveBroadcastItem>,
+    live_tx: LiveSink,
     substrate: Arc<SelfSubstrate>,
     /// Why the encrypted credential store a master key asks for could not be opened (the environment answers instead).
     credential_store_failure: Option<String>,
@@ -1171,6 +1211,8 @@ struct OpenLeg {
     lineage: Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>,
     /// The held completions settle handed the leg, by run handle, until the leg ends.
     adopted: std::collections::HashMap<String, orbital_core::runtime::os_host::completion::ParkedCompletion>,
+    /// The session whose request or completion the leg serves; the leg is closed when it ends.
+    owner: Option<String>,
 }
 
 impl OpenLeg {
@@ -1179,7 +1221,27 @@ impl OpenLeg {
             LegOf::Completion(parked) => parked.requester.lineage.clone(),
             _ => None,
         };
-        Self { begun, outcomes: Vec::new(), lineage: lineage.unwrap_or_default(), adopted: std::collections::HashMap::new() }
+        let owner = match &begun {
+            LegOf::Request(begun) => begun.session().map(str::to_string),
+            LegOf::Completion(parked) => parked.requester.session().map(str::to_string),
+            LegOf::Plain { .. } | LegOf::Tick { .. } => None,
+        };
+        Self { begun, outcomes: Vec::new(), lineage: lineage.unwrap_or_default(), adopted: std::collections::HashMap::new(), owner }
+    }
+}
+
+/// Close the legs whose owning session has ended: its client is gone, so no driver will finish them.
+fn drop_ended_legs_of(host: &Host) {
+    let ended: Vec<OpenLeg> = {
+        let mut legs = host.legs.lock();
+        let gone: Vec<String> = legs.iter().filter(|(_, leg)| leg.owner.as_deref().is_some_and(|session| host.kernel.session_ended(session))).map(|(id, _)| id.clone()).collect();
+        gone.iter().filter_map(|id| legs.remove(id)).collect()
+    };
+    for open in ended {
+        if let LegOf::Completion(parked) = &open.begun {
+            let failed = DispatchError::Kernel(KernelError::Internal("the .lolo kernel's leg ended with its session".to_string()));
+            host.sink.finish_parked(parked, Err(failed));
+        }
     }
 }
 
@@ -1274,7 +1336,8 @@ impl Host {
         kernel.set_memory_settler(Arc::new(|| {
             orbital_core::runtime::memory_release::release_freed_memory();
         }));
-        let (live_tx, _) = broadcast::channel(LIVE_BROADCAST_CAPACITY);
+        kernel.set_memory_settle_threshold(MEMORY_SETTLE_PAYLOAD_BYTES);
+        let live_tx = LiveSink::new();
         let rows = persistence.durable().then(|| {
             Arc::new(orbital_core::runtime::credential_store::StoreCredentialRows(persistence.clone()))
                 as Arc<dyn orbital_core::runtime::credential_store::CredentialRows>
@@ -1548,7 +1611,7 @@ impl Host {
                 Some(Ok(outcomes)) => {
                     let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(&tick));
                     self.broadcast_persisted(&response, None);
-                    ran.push(((trait_name, tick), outcomes));
+                    ran.push(((trait_name.to_string(), tick.to_string()), outcomes));
                 }
                 Some(Err(error)) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
                 None => {}
@@ -1559,16 +1622,17 @@ impl Host {
 
     /// The ticks the kernel's clock has due at `now_ms` ([`RuntimeKernel::due_ticks_at`]); none while a `.lolo` kernel runs
     /// this host's ticks, which holds each that runs instead.
-    fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(String, String)> {
+    fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)> {
         self.hold_for_lolo(self.kernel.due_ticks_at(now_ms, || calendar))
     }
 
     /// `due` unchanged, or nothing while a `.lolo` kernel runs this host's ticks: each is held once instead.
-    fn hold_for_lolo(&self, due: Vec<(String, String)>) -> Vec<(String, String)> {
+    fn hold_for_lolo(&self, due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)>) -> Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)> {
         if let Some(lolo) = self.lolo_ticks.lock().as_mut() {
             for (trait_name, tick) in due {
-                if lolo.held.insert((trait_name.clone(), tick.clone())) {
-                    lolo.fresh.push((trait_name, tick));
+                let key = (trait_name.to_string(), tick.to_string());
+                if lolo.held.insert(key.clone()) {
+                    lolo.fresh.push(key);
                 }
             }
             orbital_core::runtime::os_host::stream_pump::wake_streams();
@@ -1806,6 +1870,9 @@ impl Host {
         } else {
             None
         };
+        if let Some(delta) = response.frames.as_ref() {
+            self.live_tx.send_all(self.kernel.live_direct_answered(delta));
+        }
         let response = if flags.wire { self.kernel.client_view(response) } else { response };
         if flags.framed {
             let (head, body) = self.kernel.framed_answer(&response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
@@ -2621,7 +2688,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
         let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
         // The guest's kernel keeps its own clock, which wakes at the quiet session's expiry (EXEC-DIST-9).
-        guest.kernel().keep_guest_clock(Arc::new(|_due: Vec<(String, String)>| {}));
+        guest.kernel().keep_guest_clock(Arc::new(|_due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)>| {}));
         drop(guest.kernel().program_turn().admit_request(Some("tab-a"), true, false).expect("a mount sets a fresh session up"));
         std::thread::sleep(std::time::Duration::from_millis(60));
         guest
@@ -2978,7 +3045,8 @@ mod tests {
         assert_eq!(poll_item(&mut own).map(|i| i["event"].clone()), Some(serde_json::json!("OPENER_ITEM")), "control: with no guest the opener's stream carries it");
     }
     use super::super::store::DriverAdapter;
-    use orbital_core::Value;
+    use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+    use orbital_core::{PersistenceHandler as _, Value};
 
     const UNSIGNED_ISSUER: &str = "unsigned-issuer@example.com";
 
@@ -4238,6 +4306,61 @@ mod tests {
         let (state, answer) = go_who_in(who_hook_boot_program(None), None);
         assert_eq!(state, "done", "{answer}");
         assert_eq!(answer["body"], "anonymous", "control: a delivery naming no session is anonymous: {answer}");
+    }
+
+    fn store_sample_program() -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({
+            "name": "Sample", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Notes",
+                "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["!=", "@user.id", ""],
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
+                "traits": [{ "name": "NoteList", "linkedEntity": "Note",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+            }, {
+                "name": "Probe",
+                "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Sampler", "linkedEntity": "Run",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "SAMPLE", "name": "Sample" }, { "key": "SAMPLED", "name": "Sampled" }, { "key": "REFUSED", "name": "Refused" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [["store/sample", { "entity": "Note", "fields": ["due"], "limit": 2 }, { "emit": { "success": "SAMPLED", "failure": "REFUSED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "SAMPLED", "effects": [["set", "@entity.got", "@payload.value"]] },
+                            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload.error"]] }]
+                    }
+                }]
+            }]
+        }))
+        .expect("the program parses")
+    }
+
+    fn sample_as(asker: Option<&str>) -> serde_json::Value {
+        let persistence = Arc::new(DriverAdapter::memory());
+        for (id, due) in [("n1", serde_json::json!("2026-12-01")), ("n2", serde_json::json!(7)), ("n3", serde_json::json!("later"))] {
+            let row: Value = serde_json::from_value(serde_json::json!({ "id": id, "due": due })).unwrap();
+            persistence.create("Note", &row).unwrap();
+        }
+        let runtime = Host::new(persistence).shared();
+        runtime.register_schema(store_sample_program()).unwrap();
+        runtime.dispatch(asker, "Sampler", "default", "SAMPLE", Value::object(ValueMap::default())).unwrap();
+        let turn = match asker {
+            Some(asker) => runtime.kernel.host_turn(Some(asker)),
+            None => runtime.kernel.program_turn(),
+        };
+        serde_json::to_value(&turn.snapshot_trait("Sampler", Some("default")).entity).unwrap()
+    }
+
+    #[test]
+    fn a_program_step_samples_the_native_store_raw_and_bounded_and_a_client_is_refused() {
+        let state = sample_as(None);
+        let cells = state["got"]["cells"].as_array().cloned().unwrap_or_default();
+        assert_eq!(cells.len(), 2, "the limit bounds the rows read: {state}");
+        assert!(cells.iter().all(|cell| cell["entity"] == "Note" && cell["field"] == "due"), "{state}");
+        let state = sample_as(Some("tab-1"));
+        assert!(state["refused"].as_str().is_some_and(|e| e.contains("not-program-session")), "{state}");
+        assert!(state.get("got").is_none_or(serde_json::Value::is_null), "control: a refused client reads no cell: {state}");
     }
 
     fn go_hook(hook: &str) -> (String, serde_json::Value) {
@@ -5549,6 +5672,70 @@ mod tests {
         (serde_json::to_value(&snapshot.entity).unwrap(), snapshot.state, items)
     }
 
+    fn held_completion_for(session: &str) -> orbital_core::runtime::os_host::completion::ParkedCompletion {
+        orbital_core::runtime::os_host::completion::ParkedCompletion {
+            site: orbital_core::runtime::resumable::CallSite {
+                orbital: None,
+                trait_name: "Back".to_string(),
+                follow_on: false,
+                entity_id: orbital_core::RUNTIME_SINGLETON.to_string(),
+                emit: orbital_core::runtime::resumable::CallRoutes::default(),
+            },
+            key: format!("k-{session}"),
+            event: "DONE".to_string(),
+            payload: Value::Null,
+            failed: false,
+            requester: Arc::new(orbital_core::runtime::os_host::completion::Requester::for_client(session)),
+            ticket: None,
+        }
+    }
+
+    // A held completion or open leg of a session that ended is dropped, so a client that never returns leaves nothing behind.
+    #[test]
+    fn a_held_completion_of_an_ended_session_is_dropped_and_a_live_ones_stays() {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
+        host.parked_runs.lock().insert("run-1".to_string(), held_completion_for("ana"));
+        host.parked_runs.lock().insert("run-2".to_string(), held_completion_for("ben"));
+        host.kernel.free_session("ana");
+        let offered = guest.take_parked_runs();
+        assert_eq!(offered.len(), 1, "only the live session's completion is offered: {offered:?}");
+        assert_eq!(host.parked_runs.lock().len(), 1);
+        assert!(host.parked_runs.lock().contains_key("run-2"), "control: the live session keeps its completion");
+    }
+
+    #[test]
+    fn a_leg_of_an_ended_session_is_closed_and_a_live_ones_stays() {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
+        host.legs.lock().insert("leg-1".to_string(), OpenLeg::new(LegOf::Completion(held_completion_for("ana"))));
+        host.legs.lock().insert("leg-2".to_string(), OpenLeg::new(LegOf::Completion(held_completion_for("ben"))));
+        host.legs.lock().insert("leg-3".to_string(), OpenLeg::new(LegOf::Plain { targets: Vec::new(), event: "GO".to_string() }));
+        host.kernel.free_session("ana");
+        guest.take_parked_runs();
+        let open: std::collections::BTreeSet<String> = host.legs.lock().keys().cloned().collect();
+        assert_eq!(open, ["leg-2".to_string(), "leg-3".to_string()].into_iter().collect(), "the ended session's leg is gone; a live session's and a program-session leg stay");
+    }
+
+    // EXEC-COST-2: the rows a native host keeps in its in-memory adapter are counted, and the entity source passes them on.
+    #[test]
+    fn the_memory_adapters_rows_are_counted_in_held_bytes() {
+        let adapter = Arc::new(DriverAdapter::memory());
+        let source = PersistenceEntitySource::new(adapter.clone());
+        let count = |source: &PersistenceEntitySource| {
+            let mut held = orbital_core::held::HeldBytes::default();
+            EntitySource::held(source, &mut held);
+            held.bytes()
+        };
+        let empty = count(&source);
+        adapter.create("Note", &serde_json::from_value(serde_json::json!({ "id": "n1", "text": "a note long enough to be counted" })).unwrap()).unwrap();
+        let with_note = count(&source);
+        assert!(with_note > empty, "a stored row is held: {empty} -> {with_note}");
+        let mut direct = orbital_core::held::HeldBytes::default();
+        PersistenceAdapter::held(&*adapter, &mut direct);
+        assert_eq!(direct.bytes(), with_note, "the entity source reports what the adapter holds");
+    }
+
     /// A background tick of `Pulse` that stores one Beat per row it covers, `n` read from that row. `keyed` makes Pulse
     /// keyed (a listen with a `key`), so its state is held per row.
     fn row_ticking_program(entity: serde_json::Value, keyed: bool) -> serde_json::Value {
@@ -5643,7 +5830,7 @@ mod tests {
         host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         guest.drive_by_lolo().unwrap();
-        let due = vec![("Pulse".to_string(), "beat".to_string())];
+        let due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)> = vec![("Pulse".into(), "beat".into())];
         guest.due(due.clone());
         guest.due(due);
         assert!(!host.kernel.owner_work_in_flight(), "nothing was sent to the guest kernel");
@@ -8564,6 +8751,31 @@ mod tests {
         let mut live = runtime.subscribe_live();
         runtime.broadcast_persisted(&response, Some("tab-1"));
         assert!(live.try_recv().is_err());
+    }
+
+    // G-ORBITAL-SHELL-RUST-052: the host sends the items the kernel releases, in the order it releases them; the kernel owns the frame-version order of a session's windows (exec_dist::live_session_order).
+    #[test]
+    fn pushes_are_sent_in_the_order_the_kernel_releases_them() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let mut live = runtime.subscribe_live();
+        let push = |from: u64, to: u64| {
+            let response: orbital_core::EventResponse = serde_json::from_value(serde_json::json!({
+                "success": true,
+                "frames": { "session": "tab-1", "epoch": { "boot": 1, "life": 1 }, "from": from, "to": to, "ops": [] }
+            }))
+            .unwrap();
+            LiveBroadcastItem::dispatched("Desk".to_string(), "Stage", "DONE", &Value::Null, "", response, "tab-1")
+        };
+        live_send(&runtime.kernel, &runtime.live_tx, push(0, 1));
+        live_send(&runtime.kernel, &runtime.live_tx, push(2, 3));
+        live_send(&runtime.kernel, &runtime.live_tx, push(1, 2));
+        let arrived: Vec<(u64, u64)> = std::iter::from_fn(|| live.try_recv().ok())
+            .map(|item| {
+                let delta = item.dispatch.unwrap().response.frames.unwrap();
+                (delta.from, delta.to)
+            })
+            .collect();
+        assert_eq!(arrived, vec![(0, 1), (1, 2), (2, 3)]);
     }
 
     fn items_of(live: &mut broadcast::Receiver<LiveBroadcastItem>, event: &str) -> Vec<LiveBroadcastItem> {

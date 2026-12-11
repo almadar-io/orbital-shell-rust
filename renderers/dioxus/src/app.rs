@@ -249,6 +249,33 @@ pub(crate) struct HostAskFailure {
     pub error: String,
 }
 
+/// What a host answers an ask with: the value its raw I/O produced, or the refusal and why (EXEC-DIST-13).
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+pub(crate) type HostAnswer = Result<Value, HostAskFailure>;
+
+/// An ask waiting on this host's answer. A relayed one is a guest's ask arriving inside `program/host-ask`: it carries
+/// the inner op and args, and its answer settles the outer ask as the relay's `{ answer }`.
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+pub(crate) struct Reply {
+    ask: orbital_core::client::client_core::PendingHostAsk,
+    relayed_from: Option<String>,
+}
+
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+impl std::ops::Deref for Reply {
+    type Target = orbital_core::client::client_core::PendingHostAsk;
+    fn deref(&self) -> &Self::Target {
+        &self.ask
+    }
+}
+
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+impl From<orbital_core::client::client_core::PendingHostAsk> for Reply {
+    fn from(ask: orbital_core::client::client_core::PendingHostAsk) -> Self {
+        Self { ask, relayed_from: None }
+    }
+}
+
 /// Tells the mounted client kernel a host ask finished (`ClientIn::HostAsked`); what it means is the kernel's call (EXEC-IDENTITY-4).
 pub fn report_host_asked(op: &str, succeeded: bool) {
     APP.with(|cell| {
@@ -261,12 +288,21 @@ pub fn report_host_asked(op: &str, succeeded: bool) {
 /// Settle one of the kernel's asks with this host's answer: base's one route (`host_ask_route`) picks the event and
 /// payload, and the return runs as an ordinary client dispatch.
 #[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
-fn answer_host_ask(
-    ask: orbital_core::client::client_core::PendingHostAsk,
-    answer: Result<Value, HostAskFailure>,
-    version: Signal<u32>,
-) {
+fn answer_host_ask(ask: impl Into<Reply>, answer: HostAnswer, version: Signal<u32>) {
     use orbital_core::client::client_core::{host_ask_route, HostAskOutcome};
+    let Reply { mut ask, relayed_from } = ask.into();
+    let answer = match relayed_from {
+        Some(outer_op) => {
+            let inner = match answer {
+                Err(failure) if failure.kind == "unprovided" => None,
+                other => Some(other),
+            };
+            let wrapped = relay_answer(&ask.op, inner);
+            ask.op = outer_op;
+            Ok(wrapped)
+        }
+        None => answer,
+    };
     if let Err(error) = &answer {
         tracing::error!(op = %ask.op, source_trait = %ask.source_trait, kind = error.kind, message = %error.error, "native host ask failed");
     }
@@ -481,7 +517,7 @@ fn picked_files_answer(files: &[PickedBytes]) -> Value {
 
 /// `browser/open-file-picker` on the desktop host: the OS file dialog; closing it answers `cancelled`, as the web does.
 #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
-fn desktop_file_picker_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+fn desktop_file_picker_ask(ask: Reply, version: Signal<u32>) {
     let args: Vec<serde_json::Value> = ask.args.iter().map(orbital_core::client::helpers::to_json).collect();
     let request = match parse_picker_request(&args) {
         Ok(request) => request,
@@ -557,8 +593,113 @@ fn contract_answer(args: &[Value]) -> Option<Result<Value, HostAskFailure>> {
             Err(e) => Err(HostAskFailure { kind: "unavailable", error: e.to_string() }),
         });
     }
+    #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+    if args.first().and_then(Value::as_str) == Some("ClipboardWrite") {
+        let text = args.get(1).and_then(Value::as_object).and_then(|fields| fields.get("text")).and_then(Value::as_str)?;
+        return Some(clipboard_write(text).map(|()| orbital_core::client::helpers::from_json(serde_json::json!({ "written": true }))));
+    }
     let _ = args;
     None
+}
+
+/// The text `browser/clipboard-write` carries: its one argument.
+#[cfg_attr(not(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))), allow(dead_code))]
+fn clipboard_write_text(args: &[Value]) -> Result<&str, HostAskFailure> {
+    match args {
+        [text] => text.as_str().ok_or_else(|| invalid("browser/clipboard-write takes the text to write")),
+        _ => Err(invalid("browser/clipboard-write takes the text to write")),
+    }
+}
+
+#[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+fn clipboard_failure(error: arboard::Error) -> HostAskFailure {
+    HostAskFailure { kind: "unavailable", error: error.to_string() }
+}
+
+#[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+fn clipboard_write(text: &str) -> Result<(), HostAskFailure> {
+    arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_string())).map_err(clipboard_failure)
+}
+
+/// `browser/clipboard-read` answers `{ text }` from the system clipboard; `browser/clipboard-write` writes its text
+/// there and answers `{ text }`.
+#[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+fn clipboard_answer(op: &str, args: &[Value]) -> Result<Value, HostAskFailure> {
+    let text = if op == "browser/clipboard-write" {
+        let text = clipboard_write_text(args)?.to_string();
+        clipboard_write(&text)?;
+        text
+    } else {
+        arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()).map_err(clipboard_failure)?
+    };
+    Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "text": text })))
+}
+
+/// Where this host answers an ask, by op name: the one table the host-ask loop reads.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostAskRoute {
+    Relay,
+    OnTheSpot,
+    #[cfg(feature = "native-audio")]
+    Audio,
+    #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+    FilePicker,
+    #[cfg(any(
+        all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))),
+        all(any(target_os = "android", target_os = "ios"), feature = "native-http")
+    ))]
+    Identity,
+    /// A browser or device capability this host has no I/O for: refused as `unavailable`, with this reason.
+    Refused(&'static str),
+    #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+    Clipboard,
+    Unanswered,
+}
+
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn route_of(op: &str) -> HostAskRoute {
+    match op {
+        "program/host-ask" => HostAskRoute::Relay,
+        "host/ask" | "browser/read-file" => HostAskRoute::OnTheSpot,
+        #[cfg(feature = "native-audio")]
+        _ if op.starts_with("audio/") => HostAskRoute::Audio,
+        #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+        "browser/open-file-picker" => HostAskRoute::FilePicker,
+        #[cfg(any(
+            all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))),
+            all(any(target_os = "android", target_os = "ios"), feature = "native-http")
+        ))]
+        "auth/sign-in" | "auth/sign-out" => HostAskRoute::Identity,
+        #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+        "browser/clipboard-read" | "browser/clipboard-write" => HostAskRoute::Clipboard,
+        #[cfg(not(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))))]
+        "browser/clipboard-read" | "browser/clipboard-write" => {
+            HostAskRoute::Refused("this desktop build links no clipboard: add `arboard` under a `native-clipboard` feature")
+        }
+        _ if op.starts_with("browser/tab-") => HostAskRoute::Refused("browser tabs belong to a browser host: the desktop host has none"),
+        "browser/geolocation-current" => HostAskRoute::Refused("the desktop host has no location source"),
+        "browser/camera-capture" => HostAskRoute::Refused("the desktop host has no camera capture"),
+        "browser/push-subscribe" => HostAskRoute::Refused("the desktop host has no push service"),
+        "browser/scan-code" => HostAskRoute::Refused("the desktop host has no code scanner"),
+        "browser/beacon" => HostAskRoute::Refused("the desktop host has no page unload beacon"),
+        "browser/embed" => HostAskRoute::Refused("the desktop host has no embedded browser frame"),
+        "browser/page-facts" => HostAskRoute::Refused("the desktop host has no browser page to read facts from"),
+        "browser/prompt" => HostAskRoute::Refused("the desktop host has no browser prompt dialog"),
+        "auth/consent" => HostAskRoute::Refused("the desktop host has no consent surface: consent is a browser page"),
+        "os/audio-in" => HostAskRoute::Refused("the desktop host has no audio input capture"),
+        "os/video-decode" => HostAskRoute::Refused("the desktop host has no video decoder"),
+        "os/video-feed" => HostAskRoute::Refused("the desktop host has no video feed"),
+        _ => HostAskRoute::Unanswered,
+    }
+}
+
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn unanswered(op: &str) -> HostAskFailure {
+    HostAskFailure {
+        kind: if op == "host/ask" { "unprovided" } else { "unavailable" },
+        error: format!("native host has no action for host-ask `{op}`"),
+    }
 }
 
 /// What `program/host-ask` answers: `{ answer }`, the inner ask's outcome written as text (`{ ok }`, `{ error, kind }`,
@@ -573,36 +714,69 @@ fn relay_answer(op: &str, inner: Option<Result<Value, HostAskFailure>>) -> Value
     orbital_core::client::helpers::from_json(serde_json::json!({ "answer": outcome.to_string() }))
 }
 
-/// `program/host-ask`: the inner ask goes through this host's own answer path, unchanged.
+/// `program/host-ask`: the inner ask goes through this host's own answer path, unchanged; its answer settles the outer
+/// ask as `{ answer }`. An op this host has no route for is `unprovided`.
 #[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
-fn relay_host_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+fn relay_host_ask(ask: Reply, version: Signal<u32>) {
     let (op, args) = match parse_relayed_ask(&ask.args) {
         Ok(inner) => inner,
         Err(error) => return answer_host_ask(ask, Err(error), version),
     };
-    #[cfg(feature = "native-audio")]
-    if op.starts_with("audio/") {
-        let answer = crate::audio::host_ask(ask.source_trait.clone(), op.clone(), args);
-        spawn(async move {
-            let result = answer.await.unwrap_or_else(|_| {
-                Err(crate::audio::AudioFailure {
-                    kind: "unavailable",
-                    error: "native audio worker stopped before answering".into(),
-                })
-            });
-            let result = result.map_err(|failure| HostAskFailure { kind: failure.kind, error: failure.error });
-            answer_host_ask(ask, Ok(relay_answer(&op, Some(result))), version);
-        });
-        return;
+    if route_of(&op) == HostAskRoute::Unanswered {
+        return answer_host_ask(ask, Ok(relay_answer(&op, None)), version);
     }
-    let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
-    answer_host_ask(ask, Ok(answered), version);
+    let Reply { ask, .. } = ask;
+    let outer_op = ask.op.clone();
+    let inner = orbital_core::client::client_core::PendingHostAsk { source_trait: ask.source_trait, op, args, completion: ask.completion };
+    dispatch_host_ask(Reply { ask: inner, relayed_from: Some(outer_op) }, version);
+}
+
+/// Answer one ask by its route: the one table [`route_of`] names, whether a trait asked directly or a viewer relays.
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+fn dispatch_host_ask(ask: Reply, version: Signal<u32>) {
+    match route_of(&ask.op) {
+        HostAskRoute::Relay => relay_host_ask(ask, version),
+        HostAskRoute::OnTheSpot => {
+            let result = answer_on_the_spot(&ask.op, &ask.args).unwrap_or_else(|| Err(unanswered(&ask.op)));
+            answer_host_ask(ask, result, version);
+        }
+        #[cfg(feature = "native-audio")]
+        HostAskRoute::Audio => {
+            let answer = crate::audio::host_ask(ask.source_trait.clone(), ask.op.clone(), ask.args.clone());
+            spawn(async move {
+                let result = answer.await.unwrap_or_else(|_| {
+                    Err(crate::audio::AudioFailure {
+                        kind: "unavailable",
+                        error: "native audio worker stopped before answering".into(),
+                    })
+                });
+                let result = result.map_err(|failure| HostAskFailure { kind: failure.kind, error: failure.error });
+                answer_host_ask(ask, result, version);
+            });
+        }
+        #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+        HostAskRoute::FilePicker => desktop_file_picker_ask(ask, version),
+        #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+        HostAskRoute::Identity => desktop_identity_ask(ask, version),
+        #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
+        HostAskRoute::Identity => mobile_identity_ask(ask, version),
+        #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+        HostAskRoute::Clipboard => {
+            let result = clipboard_answer(&ask.op, &ask.args);
+            answer_host_ask(ask, result, version);
+        }
+        HostAskRoute::Refused(reason) => answer_host_ask(ask, Err(HostAskFailure { kind: "unavailable", error: reason.to_string() }), version),
+        HostAskRoute::Unanswered => {
+            let error = unanswered(&ask.op);
+            answer_host_ask(ask, Err(error), version);
+        }
+    }
 }
 
 /// `auth/sign-in { method: google }` and `auth/sign-out` on the desktop host: the browser hand-off and the keychain
 /// (`sign_in::desktop`); the token goes to the transport's bearer slot and never to the program.
 #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
-fn desktop_identity_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+fn desktop_identity_ask(ask: Reply, version: Signal<u32>) {
     use crate::sign_in::desktop;
     let Some(site) = desktop::site().map(str::to_string) else {
         let error = HostAskFailure { kind: "unavailable", error: "this desktop app was started with no --sign-in-site".into() };
@@ -718,13 +892,13 @@ fn desktop_restore_sign_in() {
 #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
 std::thread_local! {
     /// The `auth/sign-in` or `auth/sign-out` ask waiting on the platform side's answer.
-    static MOBILE_IDENTITY_ASK: RefCell<Option<orbital_core::client::client_core::PendingHostAsk>> = const { RefCell::new(None) };
+    static MOBILE_IDENTITY_ASK: RefCell<Option<Reply>> = const { RefCell::new(None) };
 }
 
 /// `auth/sign-in { method: google }` and `auth/sign-out` on Android and iOS: the template's `OrbitalSignIn` answers through
 /// [`mobile_identity_events`]; a second ask while one waits is refused.
 #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
-fn mobile_identity_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+fn mobile_identity_ask(ask: Reply, version: Signal<u32>) {
     if MOBILE_IDENTITY_ASK.with(|cell| cell.borrow().is_some()) {
         let error = HostAskFailure { kind: "unavailable", error: "a sign-in is already in progress".into() };
         return answer_host_ask(ask, Err(error), version);
@@ -832,53 +1006,7 @@ pub fn App() -> Element {
                 .unwrap_or_default()
         });
         for ask in asks {
-            if ask.op == "program/host-ask" {
-                relay_host_ask(ask, version);
-                continue;
-            }
-            if let Some(result) = answer_on_the_spot(&ask.op, &ask.args) {
-                answer_host_ask(ask, result, version);
-                continue;
-            }
-            #[cfg(feature = "native-audio")]
-            if ask.op.starts_with("audio/") {
-                let answer = crate::audio::host_ask(
-                    ask.source_trait.clone(),
-                    ask.op.clone(),
-                    ask.args.clone(),
-                );
-                spawn(async move {
-                    let result = answer.await.unwrap_or_else(|_| {
-                        Err(crate::audio::AudioFailure {
-                            kind: "unavailable",
-                            error: "native audio worker stopped before answering".into(),
-                        })
-                    });
-                    let result = result.map_err(|failure| HostAskFailure { kind: failure.kind, error: failure.error });
-                    answer_host_ask(ask, result, version);
-                });
-                continue;
-            }
-            #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
-            if ask.op == "browser/open-file-picker" {
-                desktop_file_picker_ask(ask, version);
-                continue;
-            }
-            #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
-            if ask.op == "auth/sign-in" || ask.op == "auth/sign-out" {
-                desktop_identity_ask(ask, version);
-                continue;
-            }
-            #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
-            if ask.op == "auth/sign-in" || ask.op == "auth/sign-out" {
-                mobile_identity_ask(ask, version);
-                continue;
-            }
-            let error = HostAskFailure {
-                kind: if ask.op == "host/ask" { "unprovided" } else { "unavailable" },
-                error: format!("native host has no action for host-ask `{}`", ask.op),
-            };
-            answer_host_ask(ask, Err(error), version);
+            dispatch_host_ask(ask.into(), version);
         }
     });
 
@@ -1047,7 +1175,7 @@ pub fn App() -> Element {
                     div { class: "flex min-h-full flex-1 flex-col lg:flex-row",
                         for slot_name in layout_slots.iter() {
                             div { key: "{slot_name}", class: "{slot_wrapper_class(slot_name)}", "data-slot": "{slot_name}",
-                                {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone()))))}
+                                {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| in_trait_scope(sc.source_trait.as_deref(), paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone())))))}
                                 if slot_name == "main" {
                                     if let Some(refusal) = core.circuit_fault_content() {
                                         {paint_refusal(&refusal)}
@@ -1061,7 +1189,7 @@ pub fn App() -> Element {
                     }
                     for slot_name in overlay_slots.iter() {
                         div { key: "{slot_name}", class: "{slot_wrapper_class(slot_name)}", "data-slot": "{slot_name}",
-                            {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone()))))}
+                            {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| in_trait_scope(sc.source_trait.as_deref(), paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone())))))}
                         }
                     }
                 }
@@ -1091,6 +1219,53 @@ fn paint_slot_content(
         Value::String(_) => view.render_node(registry, &content.props),
         props => registry.render_spec(props, content.entity.as_ref(), view),
     }
+}
+
+/// `content` inside its source trait's presence wrapper: the host reports the trait on or off screen from where the
+/// wrapper's boxes lay out (the web's `TraitScopeProvider`).
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+fn in_trait_scope(source: Option<&str>, content: Element) -> Element {
+    match source {
+        Some(source) => rsx! { PresenceScope { source: source.to_string(), {content} } },
+        None => content,
+    }
+}
+
+#[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+fn in_trait_scope(_source: Option<&str>, content: Element) -> Element {
+    content
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+std::thread_local! {
+    static PRESENCE: RefCell<crate::visibility::PresenceBoxes> = RefCell::new(crate::visibility::PresenceBoxes::new());
+}
+
+/// Record one wrapper's visibility and post every trait whose on-screen state changed (`ClientCore::report_presence`).
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+fn report_presence(source: &str, id: usize, visible: Option<bool>) {
+    let rendered = PRESENCE.with(|cell| crate::visibility::note_presence(&mut cell.borrow_mut(), source, id, visible));
+    APP.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(state) = borrow.as_mut() {
+                state.core.report_presence(&rendered);
+            }
+        }
+    });
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[component]
+fn PresenceScope(source: String, children: Element) -> Element {
+    let (id, snapshot) = crate::visibility::use_visibility();
+    let watched = source.clone();
+    use_effect(move || {
+        let visible = crate::visibility::presence_of(*snapshot.read());
+        report_presence(&watched, id, visible);
+    });
+    let dropped = source.clone();
+    use_drop(move || report_presence(&dropped, id, None));
+    rsx! { div { class: "contents", "data-orbital-visibility": "{id}", {children} } }
 }
 
 /// A refused circuit or mount as the host's own notice: the kernel's title and message, never a pattern component.
@@ -1173,7 +1348,7 @@ pub fn probe_shared_substrate() {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_on_the_spot, in_layout_row, keyed_slot_entries, parse_relayed_ask, read_file, relay_answer, slot_paint_rank,
+        answer_on_the_spot, route_of, HostAskRoute, in_layout_row, keyed_slot_entries, parse_relayed_ask, read_file, relay_answer, slot_paint_rank,
         slot_wrapper_class,
     };
     use orbital_core::client::helpers::{from_json, to_json};
@@ -1414,5 +1589,62 @@ mod tests {
         );
         assert!(in_layout_row("sidebar") && in_layout_row("main") && in_layout_row("content"));
         assert!(!in_layout_row("modal") && !in_layout_row("floating"));
+    }
+
+    #[test]
+    fn a_non_audio_ask_is_routed_to_an_answer_and_an_unknown_one_is_refused() {
+        assert_eq!(route_of("browser/read-file"), HostAskRoute::OnTheSpot);
+        assert_eq!(route_of("host/ask"), HostAskRoute::OnTheSpot);
+        assert_eq!(route_of("program/host-ask"), HostAskRoute::Relay);
+        assert!(matches!(route_of("browser/tab-open"), HostAskRoute::Refused(_)));
+        assert!(matches!(route_of("browser/tab-watch"), HostAskRoute::Refused(_)));
+        for op in ["browser/clipboard-read", "browser/clipboard-write"] {
+            if cfg!(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))) {
+                assert_eq!(format!("{:?}", route_of(op)), "Clipboard", "{op} is answered from the system clipboard");
+            } else {
+                assert!(matches!(route_of(op), HostAskRoute::Refused(reason) if !reason.is_empty()), "{op} is refused with a reason");
+            }
+        }
+        for op in ["browser/geolocation-current", "browser/camera-capture", "browser/push-subscribe", "browser/scan-code"] {
+            assert!(matches!(route_of(op), HostAskRoute::Refused(reason) if !reason.is_empty()), "{op} is refused with a reason");
+        }
+        for op in ["browser/beacon", "browser/embed", "browser/page-facts", "browser/prompt", "auth/consent", "os/audio-in", "os/video-decode", "os/video-feed"] {
+            assert!(matches!(route_of(op), HostAskRoute::Refused(reason) if !reason.is_empty()), "{op} is refused with a reason");
+        }
+        assert_eq!(route_of("browser/no-such-ask"), HostAskRoute::Unanswered);
+        let args = [from_json(json!({ "name": "a.txt", "size": 1, "type": "text/plain", "content": "data:text/plain;base64,QQ==" }))];
+        assert!(answer_on_the_spot("browser/read-file", &args).is_some_and(|answer| answer.is_ok()));
+    }
+
+    #[test]
+    fn a_host_ask_contract_is_answered_by_name_and_an_unanswered_one_is_unprovided() {
+        let unknown = [from_json(json!("NoSuchContract")), from_json(json!({}))];
+        assert!(answer_on_the_spot("host/ask", &unknown).is_none(), "a contract this host has no I/O for is not answered");
+        let unprovided = to_json(&relay_answer("host/ask", None));
+        assert_eq!(unprovided["answer"], json!(json!({ "unprovided": "host/ask" }).to_string()));
+        let answered = to_json(&relay_answer("host/ask", Some(Ok(from_json(json!({ "opened": true }))))));
+        assert_eq!(answered["answer"], json!(json!({ "ok": { "opened": true } }).to_string()));
+        assert_eq!(unanswered("host/ask").kind, "unprovided");
+    }
+
+    #[test]
+    fn clipboard_write_takes_exactly_one_text_argument() {
+        assert_eq!(clipboard_write_text(&[from_json(json!("hello"))]).unwrap(), "hello");
+        assert_eq!(clipboard_write_text(&[]).unwrap_err().kind, "invalid");
+        assert_eq!(clipboard_write_text(&[from_json(json!(3))]).unwrap_err().kind, "invalid");
+        assert_eq!(clipboard_write_text(&[from_json(json!("a")), from_json(json!("b"))]).unwrap_err().kind, "invalid");
+    }
+
+    #[cfg(all(feature = "native-audio", feature = "native-http", feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+    #[test]
+    fn every_op_the_desktop_table_answers_has_a_route() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../host-asks.json")).unwrap();
+        for (op, answered) in table["answers"].as_object().unwrap() {
+            if answered == &json!(true) {
+                assert_ne!(route_of(op), HostAskRoute::Unanswered, "{op} is listed as answered but has no route");
+            } else {
+                assert_ne!(route_of(op), HostAskRoute::Unanswered, "{op} is listed as unanswered but is not refused with a reason");
+            }
+        }
     }
 }

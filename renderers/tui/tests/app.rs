@@ -229,6 +229,41 @@ fn terminal_host_refuses_an_unavailable_ask_through_its_declared_failure_route()
         .contains("audio unavailable"));
 }
 
+#[test]
+fn terminal_host_refuses_an_unanswered_host_ask_contract_through_its_failure_route() {
+    use orbital_core::client::client_core::PendingHostAsk;
+    use orbital_core::HostAskCompletion;
+
+    let mut note = orbital(
+        "Notes",
+        &serde_json::json!({ "type": "typography", "content": "ready" }),
+    );
+    note["traits"][0]["stateMachine"]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "from": "idle", "to": "idle", "event": "UNAVAILABLE",
+            "effects": [["render-ui", "main", { "type": "typography", "content": "contract unanswered" }]]
+        }));
+    let mut app = app(vec![note]);
+    app.core_mut().pending_host_asks.push(PendingHostAsk {
+        source_trait: "NotesView".into(),
+        op: "host/ask".into(),
+        args: vec![orbital_core::Value::string("ClipboardWrite")],
+        completion: Some(HostAskCompletion {
+            trait_name: "NotesView".into(),
+            failure: Some("UNAVAILABLE".into()),
+            ..Default::default()
+        }),
+    });
+    app.send_event("INIT", orbital_core::Value::Null);
+    assert!(app.core().pending_host_asks.is_empty());
+    assert!(app
+        .render_to_text(80, 12)
+        .unwrap()
+        .contains("contract unanswered"));
+}
+
 mod rows_by_reference {
     use super::*;
     use orbital_core::client::bridge::KernelBridge;
