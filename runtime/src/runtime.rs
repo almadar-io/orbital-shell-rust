@@ -323,30 +323,12 @@ fn with_reply(
     wanted: Option<&orbital_core::runtime::reply_wait::GuestReply>,
     waiting: Option<&orbital_core::runtime::reply_wait::ReplyWait>,
 ) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
-    let failure = |message: String| orbital_core::effects::executor::SubstrateFailure { message, errors: Vec::new() };
-    {
-        if let (Some(wanted), Some(waiting)) = (wanted, waiting) {
-            let (event, payload) = waiting.wait(std::time::Duration::from_millis(wanted.timeout_ms)).map_err(|down| match down {
-                orbital_core::runtime::reply_wait::Down::Timeout => {
-                    let names = if wanted.events.is_empty() { "answer".to_string() } else { wanted.events.join(" or ") };
-                    failure(format!(
-                    "program/dispatch: no {names} for {} {} within {} ms",
-                    wanted.field,
-                    wanted.value.as_str().map(str::to_string).unwrap_or_else(|| format!("{:?}", wanted.value)),
-                    wanted.timeout_ms
-                    ))
-                }
-                other => failure(format!("program/dispatch: {other}")),
-            })?;
-            if let Value::Object(fields) = &mut answer {
-                let mut reply = ValueMap::default();
-                reply.insert("event".into(), Value::string(event));
-                reply.insert("payload".into(), payload);
-                fields.insert("reply".into(), Value::object(reply));
-            }
-        }
-        Ok(answer)
+    use orbital_core::runtime::reply_wait::{attach_reply, wait_reply};
+    if let (Some(wanted), Some(waiting)) = (wanted, waiting) {
+        let replied = wait_reply(wanted, waiting).map_err(|message| orbital_core::effects::executor::SubstrateFailure { message, errors: Vec::new() })?;
+        attach_reply(&mut answer, replied);
     }
+    Ok(answer)
 }
 
 /// Hosts every guest this host's kernel opens as a host of its own over in-memory rows (EXEC-CONC-7), so a guest's self

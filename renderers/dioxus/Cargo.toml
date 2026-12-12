@@ -56,6 +56,8 @@ native = [
     # renderer uses std threads + ureq, no wasm32 build.
     "dep:orbital-canvas",
     "dep:png",
+    # The platform opener for external navigation (desktop, Android, iOS).
+    "dep:webbrowser",
 ]
 native-a11y = ["native", "dioxus-native/accessibility", "native-http"]
 native-http = ["orbital-core/client-http", "dep:futures-channel", "dep:rfd"]

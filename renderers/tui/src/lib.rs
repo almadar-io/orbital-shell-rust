@@ -226,6 +226,7 @@ impl TuiApp {
         self.core.status_message = None;
         drive(&mut self.core);
         self.refuse_host_asks();
+        self.refuse_external_opens();
         let error = self
             .core
             .status_message
@@ -244,6 +245,15 @@ impl TuiApp {
         });
         if self.request_history.len() > 50 {
             self.request_history.remove(0);
+        }
+    }
+
+    /// A terminal has no opener: an `external` navigate is refused on the status line, with the address to copy.
+    fn refuse_external_opens(&mut self) {
+        for address in std::mem::take(&mut self.core.pending_external_opens) {
+            let message = format!("the terminal host cannot open {address}");
+            error!(address = %address, "external navigate refused: the terminal host has no opener");
+            self.core.status_message = Some((message, true));
         }
     }
 

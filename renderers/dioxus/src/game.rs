@@ -614,15 +614,14 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
         move || {
             let host = host.clone();
             async move {
-                if sink.is_none() {
-                    return;
-                }
+                let clock = Instant::now();
                 loop {
                     crate::timer::Delay::new(std::time::Duration::from_millis(16)).await;
-                    let emits = host
-                        .lock()
-                        .expect("scene host poisoned")
-                        .take_scene_events();
+                    let emits = {
+                        let mut host = host.lock().expect("scene host poisoned");
+                        host.poll_hold(clock.elapsed().as_secs_f64() * 1000.0);
+                        host.take_scene_events()
+                    };
                     deliver(sink, emits);
                 }
             }

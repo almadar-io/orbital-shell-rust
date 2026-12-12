@@ -361,6 +361,18 @@ fn terminal_host_refuses_an_unanswered_host_ask_contract_through_its_failure_rou
         .contains("contract unanswered"));
 }
 
+#[test]
+fn terminal_host_refuses_an_external_navigate_visibly() {
+    let mut app = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({ "type": "typography", "content": "ready" }),
+    )]);
+    app.core_mut().pending_external_opens.push("https://docs.test/a".to_string());
+    app.send_event("INIT", orbital_core::Value::Null);
+    assert!(app.core().pending_external_opens.is_empty());
+    assert!(app.render_to_text(120, 12).unwrap().contains("https://docs.test/a"));
+}
+
 mod rows_by_reference {
     use super::*;
     use orbital_core::client::bridge::KernelBridge;

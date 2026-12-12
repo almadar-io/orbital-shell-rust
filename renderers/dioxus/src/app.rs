@@ -428,13 +428,15 @@ struct PickerRequest {
 struct PickedBytes {
     name: String,
     size: u64,
-    last_modified: u64,
+    /// Absent when the file's metadata could not be read.
+    last_modified: Option<u64>,
     bytes: Vec<u8>,
 }
 
 /// The options of `browser/open-file-picker`, checked as the web host checks them: at most one object of `multiple`
 /// (true or false) and `accept` (one text of types). An `accept` token is an extension (`.png`), an exact type or a
-/// `type/*` family; a token naming nothing this host knows adds no extension.
+/// `type/*` family; a token naming nothing this host knows adds no extension,
+/// and an `accept` that names only such tokens is refused rather than widened to every file. `*/*` is every file.
 #[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
 fn parse_picker_request(args: &[serde_json::Value]) -> Result<PickerRequest, String> {
     if args.len() > 1 {
@@ -470,6 +472,12 @@ fn parse_picker_request(args: &[serde_json::Value]) -> Result<PickerRequest, Str
             }
         }
     }
+    let tokens: Vec<&str> = accept.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
+    if tokens.contains(&"*/*") {
+        extensions.clear();
+    } else if extensions.is_empty() && !tokens.is_empty() {
+        return Err(format!("browser/open-file-picker: this host knows no file type that `{accept}` names"));
+    }
     Ok(PickerRequest { multiple, extensions })
 }
 
@@ -503,13 +511,16 @@ fn picked_files_answer(files: &[PickedBytes]) -> Value {
                 .iter()
                 .find(|(known, _)| Some(*known) == extension.as_deref())
                 .map_or("application/octet-stream", |(_, kind)| kind);
-            serde_json::json!({
+            let mut picked = serde_json::json!({
                 "name": file.name,
                 "size": file.size,
                 "type": kind,
-                "lastModified": file.last_modified,
                 "content": format!("data:{kind};base64,{}", base64_encode(&file.bytes)),
-            })
+            });
+            if let Some(last_modified) = file.last_modified {
+                picked["lastModified"] = serde_json::json!(last_modified);
+            }
+            picked
         })
         .collect();
     orbital_core::client::helpers::from_json(serde_json::json!({ "result": { "files": files } }))
@@ -541,7 +552,7 @@ fn desktop_file_picker_ask(ask: Reply, version: Signal<u32>) {
                 .and_then(|meta| meta.modified())
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0));
+                .and_then(|since| u64::try_from(since.as_millis()).ok());
             picked.push(PickedBytes { size: bytes.len() as u64, name, last_modified, bytes });
         }
         answer_host_ask(ask, Ok(picked_files_answer(&picked)), version);
@@ -581,22 +592,41 @@ fn answer_on_the_spot(op: &str, args: &[Value]) -> Option<Result<Value, HostAskF
     (op == "browser/read-file").then(|| read_file(args))
 }
 
+/// The platform opener: the system browser on a desktop, `ACTION_VIEW` on Android, `openURL` on iOS.
+#[cfg(all(any(feature = "native", feature = "native-sign-in"), not(target_arch = "wasm32")))]
+fn open_external(address: &str) -> Result<(), String> {
+    webbrowser::open(address).map_err(|error| error.to_string())
+}
+
+#[cfg(not(all(any(feature = "native", feature = "native-sign-in"), not(target_arch = "wasm32"))))]
+fn open_external(_address: &str) -> Result<(), String> {
+    Err("this build has no platform opener".to_string())
+}
+
+/// The text field a contract's payload must carry; a payload without it is `invalid`.
+#[cfg_attr(not(any(feature = "native", feature = "native-sign-in", feature = "native-clipboard")), allow(dead_code))]
+fn contract_text<'a>(args: &'a [Value], field: &str) -> Result<&'a str, HostAskFailure> {
+    args.get(1)
+        .and_then(Value::as_object)
+        .and_then(|fields| fields.get(field))
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(&format!("host/ask: the payload carries no `{field}` text")))
+}
+
 /// The generic `host/ask` (EXEC-DIST-13b) answered by contract name with this host's raw I/O: `OpenExternalUrl` opens the
 /// system browser. A contract this host has no I/O for is `None`, which the caller settles as `unprovided`.
 #[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
 fn contract_answer(args: &[Value]) -> Option<Result<Value, HostAskFailure>> {
-    #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+    #[cfg(all(any(feature = "native", feature = "native-sign-in"), not(target_arch = "wasm32")))]
     if args.first().and_then(Value::as_str) == Some("OpenExternalUrl") {
-        let url = args.get(1).and_then(Value::as_object).and_then(|fields| fields.get("url")).and_then(Value::as_str)?;
-        return Some(match webbrowser::open(url) {
+        return Some(contract_text(args, "url").and_then(|url| match open_external(url) {
             Ok(()) => Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "opened": true }))),
-            Err(e) => Err(HostAskFailure { kind: "unavailable", error: e.to_string() }),
-        });
+            Err(error) => Err(HostAskFailure { kind: "unavailable", error }),
+        }));
     }
     #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
     if args.first().and_then(Value::as_str) == Some("ClipboardWrite") {
-        let text = args.get(1).and_then(Value::as_object).and_then(|fields| fields.get("text")).and_then(Value::as_str)?;
-        return Some(clipboard_write(text).map(|()| orbital_core::client::helpers::from_json(serde_json::json!({ "written": true }))));
+        return Some(contract_text(args, "text").and_then(clipboard_write).map(|()| orbital_core::client::helpers::from_json(serde_json::json!({ "written": true }))));
     }
     let _ = args;
     None
@@ -997,7 +1027,6 @@ pub fn App() -> Element {
         .with(|cell| *cell.borrow_mut() = Some(use_callback(move |()| remote_frame(version))));
     let _tick = *version.read();
     // an `external` navigate: the address opens in the system browser and the app page stays
-    #[cfg(all(feature = "native-sign-in", not(target_arch = "wasm32")))]
     use_effect(move || {
         let _tick = *version.read();
         let opens = APP.with(|cell| {
@@ -1007,8 +1036,8 @@ pub fn App() -> Element {
                 .unwrap_or_default()
         });
         for address in opens {
-            if let Err(error) = webbrowser::open(&address) {
-                tracing::warn!(target: "almadar::client", address = %address, %error, "external navigate: the system browser did not open");
+            if let Err(error) = open_external(&address) {
+                tracing::error!(target: "almadar::client", address = %address, %error, "external navigate refused: the address did not open");
             }
         }
     });
@@ -1482,8 +1511,33 @@ mod tests {
     }
 
     #[test]
+    fn control_browser_open_file_picker_refuses_an_accept_of_only_unknown_types() {
+        for accept in [".docx", "model/*", "application/x-thing"] {
+            assert!(picker_options(&[json!({ "accept": accept })]).is_err(), "{accept}");
+        }
+        assert_eq!(picker_options(&[json!({ "accept": ".docx,.png" })]), Ok((false, vec!["png"])));
+        assert_eq!(picker_options(&[json!({ "accept": "*/*" })]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({ "accept": "" })]), Ok((false, vec![])));
+    }
+
+    #[test]
+    fn a_picked_file_without_metadata_states_no_last_modified() {
+        let file = super::PickedBytes { name: "a.txt".into(), size: 1, last_modified: None, bytes: vec![1] };
+        let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
+        assert!(ok.is_some_and(|answer| answer["result"]["files"][0].get("lastModified").is_none()));
+    }
+
+    #[test]
+    fn a_contract_payload_without_its_text_is_invalid() {
+        for payload in [json!({}), json!({ "url": 3 })] {
+            let args = [Value::string("OpenExternalUrl"), from_json(payload)];
+            assert_eq!(super::contract_text(&args, "url").map_err(|failure| failure.kind), Err("invalid"));
+        }
+    }
+
+    #[test]
     fn browser_open_file_picker_answers_the_files_with_base64_data_url_content() {
-        let file = super::PickedBytes { name: "kick.wav".into(), size: 4, last_modified: 1700000000000, bytes: vec![1, 2, 3, 4] };
+        let file = super::PickedBytes { name: "kick.wav".into(), size: 4, last_modified: Some(1700000000000), bytes: vec![1, 2, 3, 4] };
         let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
         assert_eq!(
             ok,
@@ -1493,7 +1547,7 @@ mod tests {
 
     #[test]
     fn a_file_of_an_unknown_extension_has_the_browsers_default_type() {
-        let file = super::PickedBytes { name: "blob.xyz".into(), size: 1, last_modified: 0, bytes: vec![255] };
+        let file = super::PickedBytes { name: "blob.xyz".into(), size: 1, last_modified: None, bytes: vec![255] };
         let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
         let content = ok.and_then(|answer| answer["result"]["files"][0]["content"].as_str().map(str::to_string));
         assert_eq!(content.as_deref(), Some("data:application/octet-stream;base64,/w=="));
