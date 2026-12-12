@@ -4279,6 +4279,141 @@ mod tests {
         assert_eq!(await_relay(false), (200, "completion".to_string()));
     }
 
+    fn deferred_answer_program() -> orbital_core::OrbitalSchema {
+        deferred_answer_program_with(serde_json::json!({ "reply": { "match": "key", "timeoutMs": 5000 } }))
+    }
+
+    fn deferred_answer_program_with(options: serde_json::Value) -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({
+            "name": "Relay",
+            "inbound": ["ask"],
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Relay",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Agent", "linkedEntity": "Run",
+                    "emits": [{ "event": "ASK_ANSWERED" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "ASK", "inbound": { "name": "ask", "answers": "ASK_ANSWERED" } }, { "key": "ACTED" }, { "key": "ACT_FAILED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.START", { "key": "k1" }, options, { "key": "act-1", "emit": { "success": "ACTED", "failure": "ACT_FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ACTED", "effects": [["emit", "ASK_ANSWERED", { "status": 200, "body": "@payload.result.reply.event" }]] },
+                            { "from": "idle", "to": "idle", "event": "ACT_FAILED", "effects": [["emit", "ASK_ANSWERED", { "status": 500, "body": "@payload.error" }]] }]
+                    }
+                }, {
+                    "name": "Worker", "linkedEntity": "Run",
+                    "emits": [{ "event": "ANSWERED" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "START", "input": true, "payloadSchema": [{ "name": "key", "type": "string" }] }, { "key": "PINGED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "START", "effects": [["program/dispatch", "Relay.Helper.PING", {}, { "key": "ping-1", "emit": { "success": "PINGED", "failure": "PINGED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "PINGED", "effects": [["emit", "ANSWERED", { "key": "k1" }]] }]
+                    }
+                }, {
+                    "name": "Helper", "linkedEntity": "Run",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "PING", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [] }]
+                    }
+                }]
+            }]
+        }))
+        .expect("the deferred-answer program parses")
+    }
+
+    #[test]
+    fn a_waiting_keyed_call_is_answered_by_an_answer_its_input_emits_after_its_own_deferred_call_completes() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(deferred_answer_program()).unwrap();
+        let answer = runtime.deliver_inbound_awaiting("ask", [], "{}", Some(std::time::Duration::from_secs(10)));
+        assert_eq!((answer.status, answer.body.as_str()), (200, "ANSWERED"));
+    }
+
+    #[test]
+    fn an_agent_event_request_waits_for_the_answer_its_input_emits_after_its_own_deferred_call() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let options = serde_json::json!({ "orbital": "Relay", "targetTrait": "Worker", "event": "START", "clientId": "agent-test", "input": true, "reply": { "match": "key", "timeoutMs": 5000 } });
+        runtime.register_schema(deferred_answer_program_with(options)).unwrap();
+        let answer = runtime.deliver_inbound_awaiting("ask", [], "{}", Some(std::time::Duration::from_secs(10)));
+        assert_eq!((answer.status, answer.body.as_str()), (200, "ANSWERED"));
+    }
+
+    fn keyed_answer_program() -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({
+            "name": "Relay",
+            "inbound": ["ask"],
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Relay",
+                "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Agent", "linkedEntity": "Run",
+                    "emits": [{ "event": "ASK_ANSWERED" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "ASK", "inbound": { "name": "ask", "answers": "ASK_ANSWERED" } }, { "key": "ACTED" }, { "key": "ACT_FAILED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.START", { "key": "k1" },
+                                { "orbital": "Relay", "targetTrait": "Worker", "event": "START", "clientId": "agent-test", "input": true, "reply": { "match": "key", "timeoutMs": 5000 } },
+                                { "key": "act-1", "emit": { "success": "ACTED", "failure": "ACT_FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ACTED", "effects": [["emit", "ASK_ANSWERED", { "status": 200, "body": "@payload.result.reply.event" }]] },
+                            { "from": "idle", "to": "idle", "event": "ACT_FAILED", "effects": [["emit", "ASK_ANSWERED", { "status": 500, "body": "@payload.error" }]] }]
+                    }
+                }, {
+                    "name": "Worker", "linkedEntity": "Job",
+                    "emits": [{ "event": "HELP" }, { "event": "ANSWERED" }],
+                    "listens": [
+                        { "event": "START", "triggers": "START", "source": { "kind": "trait", "trait": "Agent" }, "key": "@payload.key" },
+                        { "event": "HELPED", "triggers": "HELPED", "source": { "kind": "trait", "trait": "Helper" }, "key": "@payload.job" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                        "events": [{ "key": "START", "input": true, "payloadSchema": [{ "name": "key", "type": "string" }] }, { "key": "HELPED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "waiting", "event": "START", "effects": [["set", "@entity.callKey", "@payload.key"], ["emit", "HELP", { "job": "@payload.key" }]] },
+                            { "from": "waiting", "to": "idle", "event": "INIT", "effects": [] },
+                            { "from": "waiting", "to": "idle", "event": "HELPED", "effects": [["emit", "ANSWERED", { "key": "@entity.callKey" }]] }]
+                    }
+                }, {
+                    "name": "Helper", "linkedEntity": "Run",
+                    "emits": [{ "event": "HELPED" }],
+                    "listens": [{ "event": "HELP", "triggers": "HELP", "source": { "kind": "trait", "trait": "Worker" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "HELP" }, { "key": "PINGED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "HELP", "effects": [["program/dispatch", "Relay.Pinger.PING", { "job": "@payload.job" }, { "key": "ping-1", "emit": { "success": "PINGED", "failure": "PINGED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "PINGED", "effects": [["emit", "HELPED", { "job": "k1" }]] }]
+                    }
+                }, {
+                    "name": "Pinger", "linkedEntity": "Run",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "PING", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [] }]
+                    }
+                }],
+                "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }, { "ref": "Helper" }, { "ref": "Pinger" }] }]
+            }, {
+                "name": "Jobs",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "callKey", "type": "string" }] },
+                "traits": []
+            }]
+        }))
+        .expect("the keyed-answer program parses")
+    }
+
+    #[test]
+    fn an_agent_request_to_a_keyed_program_wide_input_is_answered_after_a_reply_its_row_hears_through_a_listen() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(keyed_answer_program()).unwrap();
+        let answer = runtime.deliver_inbound_awaiting("ask", [], "{}", Some(std::time::Duration::from_secs(10)));
+        assert_eq!((answer.status, answer.body.as_str()), (200, "ANSWERED"));
+    }
+
     fn hosted_relay(answer_in_cascade: bool) -> serde_json::Value {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(relay_program(answer_in_cascade)).unwrap();

@@ -707,6 +707,10 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
                     }
                 }
             },
+            ondoubleclick: {
+                let host = host.clone();
+                move |evt: MouseEvent| pointer(&host, sink, "double-tap", &evt)
+            },
             ontouchstart: {
                 let host = host.clone();
                 let held = held.clone();
@@ -793,8 +797,15 @@ fn pointer(
         Some(dioxus::html::input_data::MouseButton::Secondary) => 2,
         _ => 0,
     };
+    let mods = evt.modifiers();
     let emits = {
         let mut host = host.lock().expect("scene host poisoned");
+        host.set_modifiers(
+            mods.shift(),
+            mods.alt(),
+            mods.ctrl(),
+            mods.meta(),
+        );
         host.input(kind, at.x as f32, at.y as f32, button, None);
         host.take_scene_events()
     };
