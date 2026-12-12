@@ -291,11 +291,26 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
         if let [Value::Object(ask)] = args {
             return runtime.inbound_answer(ask).map_err(failure);
         }
-        if let [_, payload, Value::Object(options)] = args {
-            return runtime.request_answer(payload, options).map_err(|(message, code, status)| SubstrateFailure {
+        // A keyed call into a declared input that waits for its later answer (EXEC-AGENT-1 `options.reply`), registered
+        // before the dispatch runs so an answer its own cascade emits is not missed.
+        let wanted = match args {
+            [_, payload, Value::Object(options)] if options.contains_key("reply") => match options.get("reply") {
+                Some(Value::Object(reply)) => Some(orbital_core::runtime::reply_wait::dispatch_reply(reply, payload).map_err(failure)?),
+                _ => return Err(failure("program/dispatch: options.reply is a record { match, timeoutMs, events? }".to_string())),
+            },
+            _ => None,
+        };
+        let waiting = wanted.as_ref().map(|wanted| runtime.kernel.await_reply(wanted));
+        let request: Option<ValueMap> = match args {
+            [_, _, Value::Object(options)] => Some(options.iter().filter(|(key, _)| key.as_str() != "reply").map(|(k, v)| (k.clone(), v.clone())).collect()),
+            _ => None,
+        };
+        if let (Some(options), [_, payload, _]) = (request.filter(|options| !options.is_empty()), args) {
+            let answer = runtime.request_answer(payload, &options).map_err(|(message, code, status)| SubstrateFailure {
                 errors: vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)],
                 message,
-            });
+            })?;
+            return with_reply(answer, wanted.as_ref(), waiting.as_ref());
         }
         let (Some(Value::String(address)), Some(payload)) = (args.first(), args.get(1)) else {
             return Err(failure("program/dispatch: the host is asked for a qualified address and a payload".to_string()));
@@ -317,9 +332,39 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
         stamp_hops(&mut pushed, &outcomes, runtime.kernel.hop_effects());
         let ran = HostRan { orbital: None, trait_name, event, payload, entity_id: &row };
         push_host_dispatch(&runtime.live_tx, Some(&runtime.kernel), &ran, pushed, asker.as_deref());
-        serde_json::to_value(&response)
+        let answer: Value = serde_json::to_value(&response)
             .and_then(serde_json::from_value)
-            .map_err(|e| failure(format!("program/dispatch: the response does not serialize: {e}")))
+            .map_err(|e| failure(format!("program/dispatch: the response does not serialize: {e}")))?;
+        with_reply(answer, wanted.as_ref(), waiting.as_ref())
+    }
+}
+
+/// A dispatch's answer with the reply its keyed call waited for (`options.reply`), or its failure when none came in time.
+fn with_reply(
+    mut answer: Value,
+    wanted: Option<&orbital_core::runtime::reply_wait::GuestReply>,
+    waiting: Option<&orbital_core::runtime::reply_wait::ReplyWait>,
+) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
+    let failure = |message: String| orbital_core::effects::executor::SubstrateFailure { message, errors: Vec::new() };
+    {
+        if let (Some(wanted), Some(waiting)) = (wanted, waiting) {
+            let (event, payload) = waiting.wait(std::time::Duration::from_millis(wanted.timeout_ms)).ok_or_else(|| {
+                let names = if wanted.events.is_empty() { "answer".to_string() } else { wanted.events.join(" or ") };
+                failure(format!(
+                    "program/dispatch: no {names} for {} {} within {} ms",
+                    wanted.field,
+                    wanted.value.as_str().map(str::to_string).unwrap_or_else(|| format!("{:?}", wanted.value)),
+                    wanted.timeout_ms
+                ))
+            })?;
+            if let Value::Object(fields) = &mut answer {
+                let mut reply = ValueMap::default();
+                reply.insert("event".into(), Value::string(event));
+                reply.insert("payload".into(), payload);
+                fields.insert("reply".into(), Value::object(reply));
+            }
+        }
+        Ok(answer)
     }
 }
 
@@ -2504,6 +2549,86 @@ mod tests {
         fn read_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), orbital_core::effects::executor::SubstrateFailure> {
             self.inner.read_program(path)
         }
+    }
+
+    fn replying_host() -> Arc<Host> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let program: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [
+                { "name": "WorkOrbital", "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [{ "name": "Work", "linkedEntity": "Job", "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }],
+                      "events": [
+                          { "key": "START", "name": "Start", "input": true, "payloadSchema": [{ "name": "key", "type": "string" }] },
+                          { "key": "FINISH", "name": "Finish", "input": true, "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "START", "effects": [["emit", "FORWARD", { "key": "@payload.key" }]] },
+                          { "from": "idle", "to": "idle", "event": "FINISH", "effects": [["emit", "ANSWERED", { "key": "@payload.key", "done": true }]] }] } }] },
+                { "name": "HelperOrbital", "entity": { "name": "Help", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [{ "name": "Helper", "linkedEntity": "Help", "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }],
+                      "events": [{ "key": "FORWARD", "name": "Forward", "input": true, "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "FORWARD", "effects": [] }] } }] }
+            ]
+        }))
+        .unwrap();
+        runtime.register_schema(program).unwrap();
+        runtime
+    }
+
+    fn args_of(items: &[serde_json::Value]) -> Vec<Value> {
+        items.iter().map(|a| serde_json::from_value(a.clone()).unwrap()).collect()
+    }
+
+    /// Starts a waiting call on a thread, then answers it with FINISH from this one; the waiting call's answer.
+    fn wait_then_finish(reply: serde_json::Value, finish: bool) -> Result<serde_json::Value, String> {
+        wait_then_finish_with(serde_json::json!({ "reply": reply }), finish)
+    }
+
+    fn wait_then_finish_with(options: serde_json::Value, finish: bool) -> Result<serde_json::Value, String> {
+        let runtime = replying_host();
+        let waiting = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let args = args_of(&[serde_json::json!("WorkOrbital.Work.START"), serde_json::json!({ "key": "k1" }), options]);
+                orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args)
+                    .map(|v| serde_json::to_value(&v).unwrap())
+                    .map_err(|f| f.message)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if finish {
+            let args = args_of(&[serde_json::json!("WorkOrbital.Work.FINISH"), serde_json::json!({ "key": "k1" })]);
+            orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
+        }
+        waiting.join().unwrap()
+    }
+
+    #[test]
+    fn a_keyed_call_into_a_declared_input_is_answered_by_its_later_answer_never_by_a_request_it_forwards() {
+        let answer = wait_then_finish(serde_json::json!({ "match": "key", "timeoutMs": 3000 }), true).unwrap();
+        assert_eq!(answer["reply"]["event"], "ANSWERED", "{answer}");
+        assert_eq!(answer["reply"]["payload"]["done"], true, "{answer}");
+    }
+
+    #[test]
+    fn an_event_request_into_an_input_is_answered_by_its_later_answer_too() {
+        let options = serde_json::json!({ "orbital": "WorkOrbital", "targetTrait": "Work", "event": "START", "input": true, "reply": { "match": "key", "timeoutMs": 3000 } });
+        let answer = wait_then_finish_with(options, true).unwrap();
+        assert_eq!(answer["reply"]["event"], "ANSWERED", "{answer}");
+    }
+
+    #[test]
+    fn control_a_reply_that_names_its_events_is_answered_by_the_named_one() {
+        let answer = wait_then_finish(serde_json::json!({ "match": "key", "timeoutMs": 3000, "events": ["FORWARD"] }), false).unwrap();
+        assert_eq!(answer["reply"]["event"], "FORWARD", "{answer}");
+    }
+
+    #[test]
+    fn edge_a_call_whose_answer_never_comes_fails_when_its_wait_ends() {
+        let failed = wait_then_finish(serde_json::json!({ "match": "key", "timeoutMs": 400 }), false).unwrap_err();
+        assert!(failed.contains("no answer for key k1 within 400 ms"), "{failed}");
     }
 
     fn keyed_slot_host() -> Arc<Host> {

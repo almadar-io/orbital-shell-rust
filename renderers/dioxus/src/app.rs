@@ -629,6 +629,22 @@ pub fn App() -> Element {
     FRAME_CALLBACK
         .with(|cell| *cell.borrow_mut() = Some(use_callback(move |()| remote_frame(version))));
     let _tick = *version.read();
+    // an `external` navigate: the address opens in the system browser and the app page stays
+    #[cfg(all(feature = "native-sign-in", not(target_arch = "wasm32")))]
+    use_effect(move || {
+        let _tick = *version.read();
+        let opens = APP.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .map(|state| std::mem::take(&mut state.core.pending_external_opens))
+                .unwrap_or_default()
+        });
+        for address in opens {
+            if let Err(error) = webbrowser::open(&address) {
+                tracing::warn!(target: "almadar::client", address = %address, %error, "external navigate: the system browser did not open");
+            }
+        }
+    });
     #[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
     use_effect(move || {
         let _tick = *version.read();
