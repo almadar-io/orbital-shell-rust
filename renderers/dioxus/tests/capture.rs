@@ -268,7 +268,7 @@ fn svg_ring_keeps_its_width_and_height_attributes_on_gpu() {
             "color": "#ff0000", "width": size, "height": size
         })
     };
-    let sheets = orbital_client_dioxus::styles::preset_stylesheets();
+    let sheets = orbital_client_dioxus::styles::stylesheets();
     mount_core(&program(ring(100))).unwrap();
     orbital_client_dioxus::app::CSS_TEXT.with(|c| *c.borrow_mut() = sheets.clone());
     let small = dir.join("small.png");

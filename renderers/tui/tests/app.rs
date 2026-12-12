@@ -119,6 +119,103 @@ fn control_without_a_key_taking_buffer_the_host_shortcuts_stand() {
     assert_eq!(plain.core().current_state, "idle", "no component takes the key");
 }
 
+/// Two traits on one page, each painting a buffer-mode code-block taking keys (`onKey: KEY_<id>`); `orders` are their `focusOrder`s.
+fn two_buffer_app(orders: [Option<u32>; 2]) -> TuiApp {
+    let traits: Vec<serde_json::Value> = ["A", "B"]
+        .iter()
+        .zip(orders)
+        .map(|(id, order)| {
+            let mut block = serde_json::json!({ "type": "code-block", "code": "alpha", "language": "text", "editorId": id, "cursor": { "row": 0, "col": 0 }, "onKey": format!("KEY_{id}") });
+            if let Some(n) = order {
+                block["focusOrder"] = serde_json::json!(n);
+            }
+            serde_json::json!({
+                "name": format!("Buf{id}"), "linkedEntity": "NotesRow",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": format!("KEY_{id}"), "name": format!("KEY_{id}"), "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", block]] }]
+                }
+            })
+        })
+        .collect();
+    let mut notes = orbital("Notes", &serde_json::json!({ "type": "typography", "content": "x" }));
+    notes["traits"] = serde_json::Value::Array(traits);
+    notes["pages"] = serde_json::json!([{ "name": "NotesHome", "path": "/notes", "traits": [{ "ref": "BufA" }, { "ref": "BufB" }] }]);
+    app(vec![notes])
+}
+
+fn queued_events(app: &TuiApp) -> Vec<String> {
+    app.core().pending_events.iter().map(|(event, _, _)| event.clone()).collect()
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn tab_moves_declared_focus_and_keys_reach_only_the_focused_component() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut app = two_buffer_app([Some(2), Some(1)]);
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_A"], "Tab walked order 1 (B) then order 2 (A); the key reached A only");
+
+    let mut back = two_buffer_app([Some(2), Some(1)]);
+    back.handle_key_event(press(KeyCode::BackTab, KeyModifiers::SHIFT));
+    back.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&back), ["KEY_A"], "Shift-Tab from no focus lands on the last declared order (A)");
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn keys_go_nowhere_when_several_take_keys_and_none_declares_focus() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut app = two_buffer_app([None, None]);
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(!app.handle_key_event(press(KeyCode::Char('q'), KeyModifiers::NONE)), "no focus declared: `q` neither quits nor types");
+    assert!(queued_events(&app).is_empty());
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_component_without_an_order_is_not_reachable_by_tab() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut app = two_buffer_app([None, Some(1)]);
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_B"], "only B declares an order, so Tab only ever lands on B");
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_left_press_inside_a_declared_block_focuses_it_and_the_next_key_reaches_only_it() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+    let mut app = two_buffer_app([Some(1), Some(2)]);
+    let text = app.render_to_text(100, 30).unwrap();
+    assert!(!text.is_empty());
+    let areas = app.painted_buffer_areas();
+    assert_eq!(areas.len(), 2);
+    let second = areas[1];
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), second.x, second.y));
+    app.core_mut().pending_events.clear();
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_B"]);
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_left_press_inside_a_block_with_no_order_leaves_focus_unchanged() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+    let mut app = two_buffer_app([None, Some(2)]);
+    app.render_to_text(100, 30).unwrap();
+    let areas = app.painted_buffer_areas();
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), areas[0].x, areas[0].y));
+    app.core_mut().pending_events.clear();
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_B"], "the press on the unordered block did not take focus from B");
+}
+
 fn pointer_app(prop: &str) -> TuiApp {
     let mut block = serde_json::json!({ "type": "code-block", "code": "alpha", "language": "text", "editorId": "ed1", "cursor": { "row": 0, "col": 0 } });
     block[prop] = serde_json::json!("POINT");

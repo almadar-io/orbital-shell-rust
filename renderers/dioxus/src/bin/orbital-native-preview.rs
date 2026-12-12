@@ -173,10 +173,10 @@ fn main() {
     }
     let css_texts: Vec<String> = if css_paths.is_empty() {
         if orbital_client_dioxus::app::THEME.with(|cell| cell.borrow().is_some()) {
-            orbital_client_dioxus::styles::preset_stylesheets()
-        } else {
-            orbital_client_dioxus::styles::stylesheets()
+            eprintln!("--theme paints the program's compiled themes sheet: pass it with --css <themes.css> (written beside the program by `orb compile`)");
+            std::process::exit(2);
         }
+        orbital_client_dioxus::styles::stylesheets()
     } else {
         css_paths
             .iter()

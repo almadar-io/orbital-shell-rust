@@ -74,11 +74,18 @@ fn the_terminal_cannot_paint_a_canvas_and_says_so() {
 #[test]
 fn screenshots_write_one_png_per_orbital_and_text_for_the_terminal() {
     let out = std::env::temp_dir().join(format!("orb-desktop-shots-{}", std::process::id()));
-    let png = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "t".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: None }).unwrap());
-    let txt = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "tui".into(), item: "t".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: None }).unwrap());
+    let png = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "t".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: None, themes_css: Some("/* test sheet */".into()) }).unwrap());
+    let txt = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "tui".into(), item: "t".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: None, themes_css: None }).unwrap());
     assert_eq!(png, vec![out.join("t.orbital0.png"), out.join("t.orbital1.png")]);
     assert!(std::fs::read_to_string(&txt[0]).unwrap().contains("Hello frames"));
     std::fs::remove_dir_all(&out).unwrap();
+}
+
+#[test]
+fn edge_a_dioxus_screenshot_without_the_compiled_themes_sheet_is_refused() {
+    let out = std::env::temp_dir().join(format!("orb-desktop-nosheet-{}", std::process::id()));
+    let err = request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "n".into(), schema: Box::new(program()), out_dir: out, route: None, server: None, viewport: None, themes_css: None }).unwrap_err();
+    assert!(err.message.contains("themesCss"), "{}", err.message);
 }
 
 fn png_size(path: &Path) -> (u32, u32) {
@@ -91,15 +98,15 @@ fn png_size(path: &Path) -> (u32, u32) {
 fn a_screenshot_without_a_route_is_captured_at_the_asked_viewport() {
     let out = std::env::temp_dir().join(format!("orb-desktop-viewport-{}", std::process::id()));
     let viewport = orbital_core::desktop_protocol::CaptureViewport { width: 320, height: 200, scale: 2.0 };
-    let asked = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "v".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: Some(viewport) }).unwrap());
+    let asked = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "v".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: Some(viewport), themes_css: Some("/* test sheet */".into()) }).unwrap());
     assert_eq!(png_size(&asked[0]), (320, 200));
-    let default = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "d".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: None }).unwrap());
+    let default = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "d".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: None, themes_css: Some("/* test sheet */".into()) }).unwrap());
     assert_eq!(png_size(&default[0]), (1280, 900), "control: no viewport is the program's default window");
     std::fs::remove_dir_all(&out).unwrap();
 }
 
 fn route_shot(route: &str, out: &Path) -> String {
-    let txt = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "tui".into(), item: "r".into(), schema: Box::new(program()), out_dir: out.to_path_buf(), route: Some(route.into()), server: None, viewport: None }).unwrap());
+    let txt = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "tui".into(), item: "r".into(), schema: Box::new(program()), out_dir: out.to_path_buf(), route: Some(route.into()), server: None, viewport: None, themes_css: None }).unwrap());
     assert_eq!(txt, vec![out.join("r.txt")]);
     std::fs::read_to_string(&txt[0]).unwrap()
 }
@@ -132,7 +139,7 @@ fn boot_only_program() -> OrbitalSchema {
 }
 
 fn served_shot(schema: OrbitalSchema, server: Option<&str>, out: &Path) -> Result<String, String> {
-    let shot = DesktopRequest::Screenshot { renderer: "tui".into(), item: "s".into(), schema: Box::new(schema), out_dir: out.to_path_buf(), route: Some("/".into()), server: server.map(str::to_string), viewport: None };
+    let shot = DesktopRequest::Screenshot { renderer: "tui".into(), item: "s".into(), schema: Box::new(schema), out_dir: out.to_path_buf(), route: Some("/".into()), server: server.map(str::to_string), viewport: None, themes_css: None };
     request(Path::new(BINARY), shot).map(|reply| std::fs::read_to_string(&files(reply)[0]).unwrap()).map_err(|e| e.message)
 }
 

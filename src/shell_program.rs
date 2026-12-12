@@ -50,6 +50,16 @@ impl ShellProgram for RustProgram {
             &request.write,
         )?;
         let mut files = written_files(&generated, orbital_core::shell::Shell::generated_dir(&crate::RustShell::new()));
+        let themes = orbital_core::runtime::theme::ThemeSheet::from_options(&request.options)
+            .map_err(|e| ShellFailure::new(CODE_BAD_REQUEST, e))?;
+        for (name, text) in [
+            (orbital_core::runtime::theme::THEME_SHEET_CSS_FILE, themes.css.clone()),
+            (orbital_core::runtime::theme::THEME_SHEET_FILES_FILE, themes.files_json()),
+        ] {
+            std::fs::write(output.join(name), text)
+                .map_err(|e| ShellFailure::new(CODE_GENERATE_FAILED, format!("write {name}: {e}")))?;
+            files.push(name.to_string());
+        }
         if let Some(program) = program {
             std::fs::write(output.join(PROGRAM_FILE), program).map_err(|e| {
                 ShellFailure::new(CODE_GENERATE_FAILED, format!("write {PROGRAM_FILE}: {e}"))
@@ -155,8 +165,28 @@ mod tests {
             options: options
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
+                .chain(std::iter::once((
+                    orbital_core::runtime::theme::THEME_SHEET_OPTION.to_string(),
+                    serde_json::json!({ "css": "/* themes */", "files": [], "blocks": [], "themes": [], "definitions": [] }),
+                )))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_generate_writes_the_compiled_themes_sheet_and_a_request_without_one_is_refused() {
+        let out = scratch("themes");
+        let served_for = served("Themed");
+        let request = served_request(ShellMode::Client, Some(served_for));
+        let files = RustProgram.generate(&request, &out).expect("generates").files;
+        assert!(files.iter().any(|f| f == orbital_core::runtime::theme::THEME_SHEET_CSS_FILE), "{files:?}");
+        assert_eq!(std::fs::read_to_string(out.join(orbital_core::runtime::theme::THEME_SHEET_CSS_FILE)).unwrap(), "/* themes */");
+        assert_eq!(std::fs::read_to_string(out.join(orbital_core::runtime::theme::THEME_SHEET_FILES_FILE)).unwrap(), "[]");
+        let mut bare = served_request(ShellMode::Client, Some(served("Bare")));
+        bare.options.remove(orbital_core::runtime::theme::THEME_SHEET_OPTION);
+        let refused = RustProgram.generate(&bare, &scratch("themes-bare")).err().map(|f| f.message).unwrap_or_default();
+        assert!(refused.contains("themeSheet"), "{refused}");
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

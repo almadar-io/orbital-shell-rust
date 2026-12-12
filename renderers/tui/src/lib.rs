@@ -141,6 +141,8 @@ pub struct TuiApp {
     pattern_registry: PatternRegistry,
     /// The buffer-mode code-blocks of the last painted frame: where each sits, its props and its trait.
     painted_buffers: Vec<(Rect, Value, Option<String>)>,
+    /// The `editorId` of the key-taking component holding focus; only a component declaring `focusOrder` can hold it.
+    focused_editor: Option<String>,
     /// The rows of the main viewport each trait's content drew in the last frame, as `(trait, first row, past-the-last row)`.
     painted_rows: Vec<(String, u16, u16)>,
     /// The first drawn row the terminal shows: the main viewport's scroll offset.
@@ -174,6 +176,7 @@ impl TuiApp {
             request_history: Vec::new(),
             pattern_registry,
             painted_buffers: Vec::new(),
+            focused_editor: None,
             painted_rows: Vec::new(),
             scroll_offset: 0,
             reported_presence: HashMap::new(),
@@ -190,6 +193,11 @@ impl TuiApp {
     /// The shared circuit, to drive headlessly.
     pub fn core_mut(&mut self) -> &mut ClientCore {
         &mut self.core
+    }
+
+    /// Where each buffer-mode code-block sat in the last painted frame.
+    pub fn painted_buffer_areas(&self) -> Vec<Rect> {
+        self.painted_buffers.iter().map(|(area, _, _)| *area).collect()
     }
 
     /// The renderer registry (its `supports`/`coverage` are this target's pattern list).
@@ -291,22 +299,67 @@ impl TuiApp {
         }
     }
 
-    /// A key press. A painted buffer that takes keys (a `code-block` in buffer mode declaring `onKey`) gets every key
-    /// but Ctrl+C, which always quits; with none painted the host's own shortcuts apply. Returns true to quit.
+    /// A key press. Keys go to the focused key-taking `code-block` (buffer mode declaring `onKey`); focus is declared by
+    /// `focusOrder`, Tab and Shift-Tab walk the declared order, and a lone key-taking block with no order takes every key.
+    /// Ctrl+C always quits; with no key-taking block painted the host's own shortcuts apply. Returns true to quit.
     pub fn handle_key_event(&mut self, key: crossterm::event::KeyEvent) -> bool {
         if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
-        let taken = self.core.slot_contents("main").into_iter().find_map(|content| {
-            if content.pattern != "code-block" {
-                return None;
+        let takers: Vec<(Value, Option<String>)> = self
+            .core
+            .slot_contents("main")
+            .into_iter()
+            .filter(|content| {
+                content.pattern == "code-block"
+                    && components::core::molecules::code_block::is_buffer_mode(&content.props)
+                    && get_string(&content.props, "onKey").is_some()
+            })
+            .map(|content| (content.props.clone(), content.source_trait.clone()))
+            .collect();
+        if takers.is_empty() {
+            return self.handle_key(key.code);
+        }
+        let order_of = |props: &Value| props.get("focusOrder").and_then(Value::as_number);
+        let mut ordered: Vec<(f64, String)> = takers
+            .iter()
+            .filter_map(|(props, _)| Some((order_of(props)?, get_string(props, "editorId")?)))
+            .collect();
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if ordered.is_empty() {
+            if takers.len() > 1 {
+                debug!("no focus is declared: {} key-taking components are painted and none declares focusOrder", takers.len());
+                return false;
             }
-            let (event, payload) = components::core::molecules::code_block::key_event(&content.props, &key)?;
-            Some((event, content.source_trait.clone(), payload))
-        });
-        match taken {
-            Some(queued) => {
-                self.core.pending_events.push(queued);
+            return self.queue_key(&takers[0].0, takers[0].1.clone(), &key);
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            let backwards = key.code == KeyCode::BackTab || key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT);
+            let at = self.focused_editor.as_ref().and_then(|id| ordered.iter().position(|(_, e)| e == id));
+            let next = match (at, backwards) {
+                (None, false) => 0,
+                (None, true) => ordered.len() - 1,
+                (Some(i), false) => (i + 1) % ordered.len(),
+                (Some(i), true) => (i + ordered.len() - 1) % ordered.len(),
+            };
+            self.focused_editor = Some(ordered[next].1.clone());
+            return false;
+        }
+        let focused = self
+            .focused_editor
+            .as_ref()
+            .and_then(|id| takers.iter().find(|(props, _)| order_of(props).is_some() && get_string(props, "editorId").as_deref() == Some(id.as_str())))
+            .cloned();
+        match focused {
+            Some((props, source)) => self.queue_key(&props, source, &key),
+            None => self.handle_key(key.code),
+        }
+    }
+
+    fn queue_key(&mut self, props: &Value, source: Option<String>, key: &crossterm::event::KeyEvent) -> bool {
+        match components::core::molecules::code_block::key_event(props, key) {
+            Some((event, payload)) => {
+                self.core.pending_events.push((event, source, payload));
                 false
             }
             None => self.handle_key(key.code),
@@ -322,6 +375,22 @@ impl TuiApp {
             MouseEventKind::Moved => "onHover",
             _ => return,
         };
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            let hit = self.painted_buffers.iter().find_map(|(area, props, _)| {
+                let inside = mouse.column >= area.x
+                    && mouse.column < area.x + area.width
+                    && mouse.row >= area.y
+                    && mouse.row < area.y + area.height;
+                if inside && props.get("focusOrder").and_then(Value::as_number).is_some() {
+                    get_string(props, "editorId")
+                } else {
+                    None
+                }
+            });
+            if hit.is_some() {
+                self.focused_editor = hit;
+            }
+        }
         let taken = self.painted_buffers.iter().find_map(|(area, props, source_trait)| {
             let (event, payload) =
                 components::core::molecules::code_block::pointer_event(props, *area, prop, mouse.column, mouse.row)?;

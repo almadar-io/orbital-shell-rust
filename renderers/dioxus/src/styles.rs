@@ -1,5 +1,5 @@
 //! The native renderer uses the same compiled utility stylesheet as the web client.
-//! Preset themes remain available to explicitly themed hosts.
+//! The themes sheet is the program's compiled `themes.css`; a host paints it and never builds themes itself.
 
 use orbital_core::Value;
 
@@ -10,26 +10,18 @@ pub fn stylesheets() -> Vec<String> {
     vec![WEB_CLIENT.to_string(), BASE.to_string()]
 }
 
-pub fn program_stylesheets(schema: &orbital_core::OrbitalSchema) -> Vec<String> {
-    let painted = orbital_core::runtime::theme::painted_themes(schema);
-    vec![
-        orbital_core::runtime::theme::program_themes_css(&painted),
-        WEB_CLIENT.to_string(),
-        BASE.to_string(),
-    ]
+/// The stylesheets a native host paints: the program's compiled themes sheet (`themes.css`, written by `orb compile` from
+/// `std-theme-boot`'s THEME_SHEET), then the shared web and base sheets.
+pub fn compiled_stylesheets(themes_css: String) -> Vec<String> {
+    vec![themes_css, WEB_CLIENT.to_string(), BASE.to_string()]
 }
 
-pub fn preset_stylesheets() -> Vec<String> {
-    let presets = orbital_core::runtime::theme::ThemePresets::installed()
-        .definitions()
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    vec![
-        orbital_core::runtime::theme::program_themes_css(&presets),
-        WEB_CLIENT.to_string(),
-        BASE.to_string(),
-    ]
+/// [`compiled_stylesheets`] over the sheet written beside `program` (the program file the host opens).
+pub fn compiled_stylesheets_beside(program: &std::path::Path) -> Result<Vec<String>, String> {
+    let sheet = program.with_file_name(orbital_core::runtime::theme::THEME_SHEET_CSS_FILE);
+    std::fs::read_to_string(&sheet)
+        .map(compiled_stylesheets)
+        .map_err(|e| format!("{}: the program's compiled themes sheet is missing ({e}); compile the program again", sheet.display()))
 }
 
 pub(crate) fn style_with_props(base: &str, props: &Value) -> String {
@@ -102,54 +94,14 @@ fn css_property_name(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{preset_stylesheets, program_stylesheets, style_with_props};
+    use super::{compiled_stylesheets, style_with_props, stylesheets};
     use orbital_core::{Value, ValueMap};
 
-    /// A resolved program: `theme` as declared (JSON, or none) with the presets it references carried.
-    fn resolved_program(theme: Option<&str>) -> orbital_core::OrbitalSchema {
-        let theme = theme.map(|t| format!(r#","theme":{t}"#)).unwrap_or_default();
-        let mut schema = orbital_core::schema::parse_schema(&format!(r#"{{"name":"t","orbitals":[]{theme}}}"#))
-            .expect("schema parses");
-        orbital_core::runtime::theme::carry_theme_definitions(
-            &mut schema,
-            orbital_core::runtime::theme::ThemePresets::installed(),
-        );
-        schema
-    }
-
     #[test]
-    fn a_program_paints_the_themes_it_declares() {
-        let css = &program_stylesheets(&resolved_program(Some(r#""almadar-dark""#)))[0];
-        assert!(css.contains(r#"[data-theme="almadar-dark"]"#));
-        assert!(css.contains(r#"[data-theme="almadar-light"]"#));
-        assert!(!css.contains(r#"[data-theme="minimalist-light"]"#), "the carried default is not painted beside it");
-    }
-
-    /// G-ORBITAL-SHELL-RUST-058: an inline theme (osama-site's Taif) is painted, as on the web, not only the
-    /// presets the program carries.
-    #[test]
-    fn a_program_paints_its_inline_theme() {
-        let css = &program_stylesheets(&resolved_program(Some(
-            r##"{"name":"taif","tokens":{"colors":{"primary":"#2b4aa0"}}}"##,
-        )))[0];
-        assert!(css.contains(r#"[data-theme="taif-light"]"#), "{css}");
-        assert!(!css.contains(r#"[data-theme="minimalist-light"]"#));
-    }
-
-    #[test]
-    fn preset_stylesheets_paint_every_installed_preset() {
-        let css = &preset_stylesheets()[0];
-        assert!(css.contains(r#"[data-theme="almadar-dark"]"#));
-        assert!(css.contains(r#"[data-theme="minimalist-light"]"#));
-        let declared = &program_stylesheets(&resolved_program(None))[0];
-        assert!(!declared.contains(r#"[data-theme="almadar-dark"]"#));
-    }
-
-    #[test]
-    fn a_program_declaring_no_theme_paints_the_default_preset() {
-        let css = &program_stylesheets(&resolved_program(None))[0];
-        assert!(css.contains(r#"[data-theme="minimalist-light"]"#));
-        assert!(!css.contains(r#"[data-theme="almadar-dark"]"#));
+    fn a_compiled_sheet_is_painted_first_and_the_shared_sheets_follow() {
+        let sheets = compiled_stylesheets("/* compiled */".to_string());
+        assert_eq!(sheets[0], "/* compiled */");
+        assert_eq!(sheets[1..], stylesheets()[..]);
     }
 
     #[test]

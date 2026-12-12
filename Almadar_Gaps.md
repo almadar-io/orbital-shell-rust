@@ -9,8 +9,6 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 
 Next code: `G-ORBITAL-SHELL-RUST-088`
 
-- **G-ORBITAL-SHELL-RUST-086** [mechanical] — The Rust shell's `parked_runs` and `legs` entries of ended sessions are never dropped, so a long-running host grows by one entry set per session that ended while a run was parked. Owning crate: orbital-shell-rust (`runtime`). Reproduce: end sessions with a parked run, then count the shell's `parked_runs` and `legs`. Prevention rung: (3) the verifiers (a retained-bytes gate over session open and end cycles). Severity: medium. Root cause: one-off. Evidence: latent. Validate-preventable: no.
-  2026-12-11 (erlang, kernel freeze run): fix written, not yet compiled or verified — an ended session's `parked_runs` and `legs` entries are dropped (legs by their owner), with a `Requester` test constructor for the test.
 
 - **G-ORBITAL-SHELL-RUST-085** [mechanical] — Flaky host test: `control_a_keyed_inbound_dispatch_to_an_undeclared_hook_answers_404` failed once in five runs (the answer read as null while the dispatch state was done). Not reproduced on demand; no structural cause found. Reproduce: run the test repeatedly (`cargo test -p orbital-shell-rust --lib control_a_keyed_inbound_dispatch_to_an_undeclared_hook_answers_404`). Prevention rung: (3) the verifiers (none structural). Severity: medium. Root cause: OK7.
 
