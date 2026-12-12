@@ -1348,7 +1348,7 @@ pub fn probe_shared_substrate() {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_on_the_spot, route_of, HostAskRoute, in_layout_row, keyed_slot_entries, parse_relayed_ask, read_file, relay_answer, slot_paint_rank,
+        answer_on_the_spot, clipboard_write_text, route_of, unanswered, HostAskRoute, in_layout_row, keyed_slot_entries, parse_relayed_ask, read_file, relay_answer, slot_paint_rank,
         slot_wrapper_class,
     };
     use orbital_core::client::helpers::{from_json, to_json};
