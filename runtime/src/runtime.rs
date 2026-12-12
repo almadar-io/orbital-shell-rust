@@ -304,8 +304,9 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
         let (Some(event), Some(trait_name)) = (parts.next(), parts.next()) else {
             return Err(failure(format!("program/dispatch: '{address}' is not a qualified address")));
         };
+        let row = runtime.kernel.addressed_dispatch_row(trait_name, event, payload);
         let outcomes = runtime
-            .dispatch_continuing(trait_name, orbital_core::RUNTIME_SINGLETON, event, payload.clone(), None, None)
+            .dispatch_continuing(trait_name, &row, event, payload.clone(), None, None)
             .map_err(|e| failure(e.to_string()))?;
         let response = orbital_core::EventResponse::from_process_results(&outcomes, trait_name, event);
         let asker = runtime.kernel.asking_session();
@@ -314,7 +315,7 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
         runtime.kernel.stamp_emitted_sources(&mut pushed);
         runtime.kernel.seal_outcomes(&mut pushed, &outcomes, None, false);
         stamp_hops(&mut pushed, &outcomes, runtime.kernel.hop_effects());
-        let ran = HostRan { orbital: None, trait_name, event, payload, entity_id: orbital_core::RUNTIME_SINGLETON };
+        let ran = HostRan { orbital: None, trait_name, event, payload, entity_id: &row };
         push_host_dispatch(&runtime.live_tx, Some(&runtime.kernel), &ran, pushed, asker.as_deref());
         serde_json::to_value(&response)
             .and_then(serde_json::from_value)
@@ -2503,6 +2504,53 @@ mod tests {
         fn read_program(&self, path: &str) -> Result<(orbital_core::OrbitalSchema, std::collections::HashMap<String, orbital_core::OrbitalSchema>), orbital_core::effects::executor::SubstrateFailure> {
             self.inner.read_program(path)
         }
+    }
+
+    fn keyed_slot_host() -> Arc<Host> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let program: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [
+                { "name": "CallerOrbital", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [{ "name": "Caller", "linkedEntity": "Call", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "SEND", { "key": "@payload.key", "n": "@payload.n" }]] }] } }] },
+                { "name": "SlotOrbital", "entity": { "name": "Slot", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "val", "type": "number", "default": 0 }] },
+                  "traits": [{ "name": "PerKey", "linkedEntity": "Slot",
+                      "listens": [{ "event": "SEND", "triggers": "SEND", "source": { "kind": "orbital", "orbital": "CallerOrbital", "trait": "Caller" }, "key": "@payload.key" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.val", "@payload.n"]] }] } }] }
+            ]
+        }))
+        .unwrap();
+        runtime.register_schema(program).unwrap();
+        runtime
+    }
+
+    fn val_of(runtime: &Host, row: &str) -> serde_json::Value {
+        serde_json::to_value(&runtime.kernel.snapshot_trait("PerKey", Some(row)).entity).unwrap()["val"].clone()
+    }
+
+    #[test]
+    fn an_addressed_program_dispatch_to_a_keyed_input_steps_the_row_its_per_listen_names() {
+        let runtime = keyed_slot_host();
+        let args: Vec<Value> = [serde_json::json!("SlotOrbital.PerKey.SEND"), serde_json::json!({ "key": "A", "n": 3 })]
+            .iter()
+            .map(|a| serde_json::from_value(a.clone()).unwrap())
+            .collect();
+        orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
+        assert_eq!(val_of(&runtime, "A"), serde_json::json!(3));
+        assert_ne!(val_of(&runtime, orbital_core::RUNTIME_SINGLETON), serde_json::json!(3), "the default row is untouched");
+    }
+
+    #[test]
+    fn control_an_addressed_program_dispatch_to_an_input_with_no_per_listen_stays_on_the_singleton() {
+        let runtime = keyed_slot_host();
+        let args: Vec<Value> = [serde_json::json!("CallerOrbital.Caller.GO"), serde_json::json!({ "key": "B", "n": 5 })]
+            .iter()
+            .map(|a| serde_json::from_value(a.clone()).unwrap())
+            .collect();
+        orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
+        assert_eq!(val_of(&runtime, "B"), serde_json::json!(5), "GO's own emit still reaches the keyed row through the listen");
     }
 
     /// Opens `program` through the served host's `program/open` with `open` options, closes it with `program/close`, and
