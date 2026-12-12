@@ -10,7 +10,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 Next code: `G-ORBITAL-SHELL-RUST-088`
 
 
-- **G-ORBITAL-SHELL-RUST-085** [mechanical] — Flaky host test: `control_a_keyed_inbound_dispatch_to_an_undeclared_hook_answers_404` failed once in five runs (the answer read as null while the dispatch state was done). Not reproduced on demand; no structural cause found. Reproduce: run the test repeatedly (`cargo test -p orbital-shell-rust --lib control_a_keyed_inbound_dispatch_to_an_undeclared_hook_answers_404`). Prevention rung: (3) the verifiers (none structural). Severity: medium. Root cause: OK7.
+- **G-ORBITAL-SHELL-RUST-085** [mechanical] — Host tests flake only when run in parallel with others and pass alone: `control_a_keyed_inbound_dispatch_to_an_undeclared_hook_answers_404` (the answer read as null while the dispatch state was done, once in five runs); and, 2026-12-12 in the `dispatch` filter (56/57 twice, 57/57 with `--test-threads=1`, each passes alone 3/3), `a_split_guest_opened_by_path_off_the_dispatch_answers_its_legs_as_one_opened_by_value` (its "the host read the program once" count) and `a_keyed_served_dispatch_reads_a_store_bound_row_through_its_driver` (`no fetch result: ""`). Something shared between tests (a process-wide port, cache or counter) is the likely cause. Reproduce: `cargo test -p orbital-shell-rust dispatch` repeatedly. Evidence: observed. Prevention rung: (3) the verifiers (none structural). Severity: medium. Root cause: OK7.
 
 
 
