@@ -471,7 +471,6 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn take_parked_runs(&self) -> Vec<Value> {
         let host = &self.host;
-        let order = |run: &String| run.strip_prefix("run-").and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
         let ticks: Vec<Value> = host
             .lolo_ticks
             .lock()
@@ -480,10 +479,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                 for (trait_name, tick) in std::mem::take(&mut lolo.fresh) {
                     lolo.handed.insert(format!("run-{}", host.leg_count.fetch_add(1, Ordering::SeqCst)), (trait_name, tick));
                 }
-                let mut offered: Vec<(&String, &(String, String))> = lolo.handed.iter().collect();
-                offered.sort_by_key(|(run, _)| order(run));
-                offered
-                    .into_iter()
+                lolo.handed
+                    .iter()
                     .map(|(run, (trait_name, tick))| serde_json::from_value(serde_json::json!({ "run": run, "kind": "tick", "trait": trait_name, "tick": tick })).unwrap_or(Value::Null))
                     .collect()
             })
@@ -494,9 +491,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         }
         parked_runs.retain(|_, parked| !parked.requester.session().is_some_and(|session| host.kernel.session_ended(session)));
         drop_ended_legs_of(host);
-        let mut offered: Vec<(&String, &orbital_core::runtime::os_host::completion::ParkedCompletion)> = parked_runs.iter().collect();
-        offered.sort_by_key(|(run, _)| order(run));
-        let completions = offered.into_iter().map(|(run, parked)| {
+        let completions = parked_runs.iter().map(|(run, parked)| {
             serde_json::from_value(serde_json::json!({
                 "run": run,
                 "trait": parked.site.trait_name,
@@ -1222,7 +1217,7 @@ pub struct Host {
     legs: Mutex<std::collections::HashMap<String, OpenLeg>>,
     leg_count: std::sync::atomic::AtomicU64,
     /// Completions the sink held for a `.lolo` kernel, by the run handle they were handed out under.
-    parked_runs: Mutex<std::collections::HashMap<String, orbital_core::runtime::os_host::completion::ParkedCompletion>>,
+    parked_runs: Mutex<Held<orbital_core::runtime::os_host::completion::ParkedCompletion>>,
     /// The ticks held for a `.lolo` kernel to run (`drive_by_lolo`); none while this host runs its own.
     lolo_ticks: Mutex<Option<LoloTicks>>,
 }
@@ -1231,10 +1226,44 @@ pub struct Host {
 #[derive(Default)]
 struct LoloTicks {
     fresh: Vec<(String, String)>,
-    handed: std::collections::HashMap<String, (String, String)>,
+    handed: Held<(String, String)>,
     held: std::collections::HashSet<(String, String)>,
     /// What finished tick legs moved, reported by the next tick pass.
     ran: DispatchOutcomes,
+}
+
+/// Runs held for a `.lolo` kernel, kept in the order the kernel's sink handed them over.
+struct Held<T>(Vec<(String, T)>);
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Held<T> {
+    fn insert(&mut self, run: String, held: T) {
+        match self.0.iter_mut().find(|(known, _)| *known == run) {
+            Some(slot) => slot.1 = held,
+            None => self.0.push((run, held)),
+        }
+    }
+    fn remove(&mut self, run: &str) -> Option<T> {
+        let at = self.0.iter().position(|(known, _)| known == run)?;
+        Some(self.0.remove(at).1)
+    }
+    fn contains_key(&self, run: &str) -> bool {
+        self.0.iter().any(|(known, _)| known == run)
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&String, &mut T) -> bool) {
+        self.0.retain_mut(|(run, held)| keep(run, held));
+    }
+    fn iter(&self) -> impl Iterator<Item = (&String, &T)> {
+        self.0.iter().map(|(run, held)| (run, held))
+    }
 }
 
 /// A server leg open for a `.lolo` kernel's steps.
@@ -1638,11 +1667,14 @@ impl Host {
     /// the timer sends (P-058 P1), waited on for its program session's outcomes, which are broadcast.
     fn tick_pass_moving(&self, posted: &Posted, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
         let mut ran = Vec::new();
-        for (trait_name, tick) in self.due_ticks(now_ms, calendar) {
-            if !self.kernel.tick_runs(&trait_name, &tick) {
-                continue;
-            }
-            match self.kernel.fire_due_tick(&trait_name, &tick, posted.mount.clone()).1 {
+        let posted_ticks: Vec<_> = self
+            .due_ticks(now_ms, calendar)
+            .into_iter()
+            .filter(|(trait_name, tick)| self.kernel.tick_runs(trait_name, tick))
+            .filter_map(|(trait_name, tick)| self.kernel.post_fired_tick(&trait_name, &tick, posted.mount.clone()).1.map(|reply| (trait_name, tick, reply)))
+            .collect();
+        for (trait_name, tick, reply) in posted_ticks {
+            match Some(reply.wait()) {
                 Some(Ok(outcomes)) => {
                     let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(&tick));
                     self.broadcast_persisted(&response, None);
