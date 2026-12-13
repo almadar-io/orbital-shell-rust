@@ -465,7 +465,10 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn drive_by_lolo(&self) -> Result<(), String> {
         self.host.sink.park_completions();
-        *self.host.lolo_ticks.lock() = Some(LoloTicks::default());
+        let replaced = self.host.lolo_ticks.lock().replace(LoloTicks::default());
+        for (trait_name, tick) in replaced.into_iter().flat_map(|lolo| lolo.fresh.into_iter().chain(lolo.handed.0.into_iter().map(|(_, tick)| tick))) {
+            self.host.kernel.tick_handed_back(&trait_name, &tick);
+        }
         Ok(())
     }
 
