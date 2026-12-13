@@ -4801,7 +4801,7 @@ mod tests {
                         "events": [{ "key": "ASK", "inbound": { "name": "ask", "answers": "ASK_ANSWERED" } }, { "key": "ACTED" }, { "key": "ACT_FAILED" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.START", { "key": "k1" }, options, { "key": "act-1", "emit": { "success": "ACTED", "failure": "ACT_FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "ACTED", "effects": [["emit", "ASK_ANSWERED", { "status": 200, "body": "@payload.result.reply.event" }]] },
+                            { "from": "idle", "to": "idle", "event": "ACTED", "effects": [["emit", "ASK_ANSWERED", { "status": 200, "body": "@payload.value.reply.event" }]] },
                             { "from": "idle", "to": "idle", "event": "ACT_FAILED", "effects": [["emit", "ASK_ANSWERED", { "status": 500, "body": "@payload.error" }]] }]
                     }
                 }, {
@@ -4840,6 +4840,7 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let options = serde_json::json!({ "orbital": "Relay", "targetTrait": "Worker", "event": "START", "clientId": "agent-test", "input": true, "reply": { "match": "key", "timeoutMs": 5000 } });
         runtime.register_schema(deferred_answer_program_with(options)).unwrap();
+        mount_session(&runtime, "agent-test");
         let answer = runtime.deliver_inbound_awaiting("ask", [], "{}", Some(std::time::Duration::from_secs(10)));
         assert_eq!((answer.status, answer.body.as_str()), (200, "ANSWERED"));
     }
@@ -4862,7 +4863,7 @@ mod tests {
                             { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.START", { "key": "k1" },
                                 { "orbital": "Relay", "targetTrait": "Worker", "event": "START", "clientId": "agent-test", "input": true, "reply": { "match": "key", "timeoutMs": 5000 } },
                                 { "key": "act-1", "emit": { "success": "ACTED", "failure": "ACT_FAILED" } }]] },
-                            { "from": "idle", "to": "idle", "event": "ACTED", "effects": [["emit", "ASK_ANSWERED", { "status": 200, "body": "@payload.result.reply.event" }]] },
+                            { "from": "idle", "to": "idle", "event": "ACTED", "effects": [["emit", "ASK_ANSWERED", { "status": 200, "body": "@payload.value.reply.event" }]] },
                             { "from": "idle", "to": "idle", "event": "ACT_FAILED", "effects": [["emit", "ASK_ANSWERED", { "status": 500, "body": "@payload.error" }]] }]
                     }
                 }, {
@@ -4912,6 +4913,7 @@ mod tests {
     fn an_agent_request_to_a_keyed_program_wide_input_is_answered_after_a_reply_its_row_hears_through_a_listen() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(keyed_answer_program()).unwrap();
+        mount_session(&runtime, "agent-test");
         let answer = runtime.deliver_inbound_awaiting("ask", [], "{}", Some(std::time::Duration::from_secs(10)));
         assert_eq!((answer.status, answer.body.as_str()), (200, "ANSWERED"));
     }
