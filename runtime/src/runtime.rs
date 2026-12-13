@@ -146,7 +146,9 @@ impl SelfSubstrate {
             return Some(runtime.trace.source(&options));
         }
         if options.get("kind").and_then(Value::as_str) == Some("guest") {
-            let guest = options.get("guest").and_then(Value::as_str).unwrap_or_default().to_string();
+            let Some(guest) = options.get("guest").and_then(Value::as_str).map(str::to_string) else {
+                return Some(Box::new(|| StreamPoll::Failed("program/live kind guest needs a guest".to_string())));
+            };
             let host = Arc::downgrade(&runtime);
             return Some(Box::new(move || {
                 let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
@@ -161,7 +163,8 @@ impl SelfSubstrate {
         let client_id = options.get("clientId").and_then(Value::as_str).map(str::to_string);
         // A hosted guest runs on a host of its own: its viewer's items are on that host's stream, never on this one (EXEC-CONC-7).
         if let Some(guest) = options.get("guest").and_then(Value::as_str) {
-            return Some(runtime.kernel.guest_live_source(guest, &options).unwrap_or_else(|| Box::new(|| StreamPoll::Ended)));
+            let unknown = format!("no hosted guest {guest}");
+            return Some(runtime.kernel.guest_live_source(guest, &options).unwrap_or_else(|| Box::new(move || StreamPoll::Failed(unknown.clone()))));
         }
         let since = options.get("since").and_then(Value::as_str).map(str::to_string);
         Some(host_live_stream(&runtime, client_id, since))
@@ -622,7 +625,10 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, String, String), String> {
         let mut legs = self.host.legs.lock();
         match legs.remove(leg) {
-            Some(OpenLeg { begun: LegOf::Plain { targets, event }, outcomes, .. }) => Ok((outcomes, targets.first().cloned().unwrap_or_default(), event)),
+            Some(OpenLeg { begun: LegOf::Plain { targets, event }, outcomes, .. }) => match targets.first() {
+                Some(first) => Ok((outcomes, first.clone(), event)),
+                None => Err(format!("leg {leg} names no trait")),
+            },
             Some(other) => {
                 legs.insert(leg.to_string(), other);
                 Err(format!("leg {leg} is not a plain dispatch"))
@@ -1178,12 +1184,8 @@ impl EntitySource for PersistenceEntitySource {
         self.adapter.held(held);
     }
 
-    fn count(&self) -> usize {
-        self.adapter
-            .entity_types()
-            .iter()
-            .map(|t| self.adapter.count(t).unwrap_or(0))
-            .sum()
+    fn count(&self) -> Result<usize, String> {
+        self.adapter.entity_types().iter().map(|t| self.adapter.count(t)).sum()
     }
 }
 
