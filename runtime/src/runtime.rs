@@ -1560,6 +1560,7 @@ impl Host {
     pub fn register_schema(&self, schema: orbital_core::OrbitalSchema) -> Result<(), HostError> {
         self.declare_capabilities(&schema);
         self.handles.kv.name_program(&schema);
+        self.kernel.set_os_anchors(self.handles.anchors.clone());
         self.kernel
             .register_schema(schema)
             .map_err(host_error)?;
