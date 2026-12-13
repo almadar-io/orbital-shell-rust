@@ -519,9 +519,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                 let rows = match host.tick_rows_listed(&trait_name) {
                     Ok(rows) => rows,
                     Err(message) => {
-                        if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
-                            lolo.held.remove(&(trait_name.clone(), tick.clone()));
-                        }
+                        host.kernel.tick_handed_back(&trait_name, &tick);
                         return Err(failure(leg_failure(format!("program/dispatch: tick {tick} of {trait_name}: {message}"), Refusal::EVENT_PROCESSING_ERROR)));
                     }
                 };
@@ -693,8 +691,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                 let host = &self.host;
                 let response = orbital_core::EventResponse::from_process_results(&open.outcomes, "", &orbital_core::tick_event_key(tick));
                 host.broadcast_persisted(&response, None);
+                host.kernel.tick_handed_back(trait_name, tick);
                 if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
-                    lolo.held.remove(&(trait_name.clone(), tick.clone()));
                     lolo.ran.extend(open.outcomes);
                 }
                 Ok(serde_json::from_value(serde_json::json!({ "completed": true })).unwrap_or(Value::Null))
@@ -713,9 +711,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             }
             LegOf::Tick { trait_name, tick } => {
                 tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed");
-                if let Some(lolo) = host.lolo_ticks.lock().as_mut() {
-                    lolo.held.remove(&(trait_name.clone(), tick.clone()));
-                }
+                host.kernel.tick_handed_back(trait_name, tick);
             }
             LegOf::Request(_) | LegOf::Plain { .. } => {}
         }
@@ -1222,12 +1218,11 @@ pub struct Host {
     lolo_ticks: Mutex<Option<LoloTicks>>,
 }
 
-/// A `.lolo`-driven guest's due ticks: each `(trait, tick)` is held once until the leg running it finishes.
+/// A `.lolo`-driven guest's due ticks, handed out once each by the kernel until the leg running it finishes.
 #[derive(Default)]
 struct LoloTicks {
     fresh: Vec<(String, String)>,
     handed: Held<(String, String)>,
-    held: std::collections::HashSet<(String, String)>,
     /// What finished tick legs moved, reported by the next tick pass.
     ran: DispatchOutcomes,
 }
@@ -1698,7 +1693,7 @@ impl Host {
         if let Some(lolo) = self.lolo_ticks.lock().as_mut() {
             for (trait_name, tick) in due {
                 let key = (trait_name.to_string(), tick.to_string());
-                if lolo.held.insert(key.clone()) {
+                if self.kernel.hand_tick_out(&key.0, &key.1) {
                     lolo.fresh.push(key);
                 }
             }
