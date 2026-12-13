@@ -737,23 +737,14 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             .map_err(|e| e.to_string())
     }
 
+    fn request_later(&self, payload: &Value, options: &ValueMap, done: orbital_core::runtime::kernel::guest_hosting::GuestLegDone) {
+        let logged = tracing::enabled!(target: orbital_core::logging::ns::SERVER_DATA, tracing::Level::DEBUG).then(|| options.clone());
+        self.host.request_answer_later(payload, options, Box::new(move |answered| done(leg_answered(logged.as_ref(), answered))));
+    }
+
     fn request(&self, payload: &Value, options: &ValueMap) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
-        let answered = self.host.request_answer(payload, options);
-        if tracing::enabled!(target: orbital_core::logging::ns::SERVER_DATA, tracing::Level::DEBUG) {
-            let option = |key: &str| options.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-            let outcome = match &answered {
-                Ok(value) => {
-                    let json = orbital_core::json_value::value_to_json(value);
-                    format!("success={} transitioned={} error={} rejections={}", json["success"], json["transitioned"], json["error"], json["rejections"])
-                }
-                Err((message, code, status)) => format!("refused {code} {status}: {message}"),
-            };
-            tracing::debug!(target: orbital_core::logging::ns::SERVER_DATA, orbital = %option("orbital"), target_trait = %option("targetTrait"), event = %option("event"), client = %option("clientId"), %outcome, "guest leg request answered");
-        }
-        answered.map_err(|(message, code, status)| orbital_core::effects::executor::SubstrateFailure {
-            errors: vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)],
-            message,
-        })
+        let logged = tracing::enabled!(target: orbital_core::logging::ns::SERVER_DATA, tracing::Level::DEBUG).then_some(options);
+        leg_answered(logged, self.host.request_answer(payload, options))
     }
 
     fn inbound(&self, ask: &ValueMap) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
@@ -847,6 +838,37 @@ pub type LegFailure = (String, &'static str, u16);
 
 fn leg_failure(message: String, refusal: Refusal) -> LegFailure {
     (message, refusal.code, refusal.status)
+}
+
+/// A guest leg's answer as its opener hears it, logged at debug with the request's `options` when they are given.
+fn leg_answered(options: Option<&ValueMap>, answered: Result<Value, LegFailure>) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
+    if let Some(options) = options {
+        let option = |key: &str| options.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let outcome = match &answered {
+            Ok(value) => {
+                let json = orbital_core::json_value::value_to_json(value);
+                format!("success={} transitioned={} error={} rejections={}", json["success"], json["transitioned"], json["error"], json["rejections"])
+            }
+            Err((message, code, status)) => format!("refused {code} {status}: {message}"),
+        };
+        tracing::debug!(target: orbital_core::logging::ns::SERVER_DATA, orbital = %option("orbital"), target_trait = %option("targetTrait"), event = %option("event"), client = %option("clientId"), %outcome, "guest leg request answered");
+    }
+    answered.map_err(|(message, code, status)| orbital_core::effects::executor::SubstrateFailure {
+        errors: vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)],
+        message,
+    })
+}
+
+/// A host error as the leg answer that reports it.
+fn host_leg_failure(error: HostError) -> LegFailure {
+    let refusal = error.refusal();
+    (error.to_string(), refusal.code, refusal.status)
+}
+
+/// A begun leg's dispatch: answered with no dispatch to run, or posted and landing on its reply.
+enum LegPost {
+    Ran(Vec<(String, ProcessEventResult)>),
+    Posted(orbital_core::runtime::kernel::viewer_dispatch::ViewerReply),
 }
 
 /// How a leg's answer is shaped: the browser's view, stream items, framed bytes.
@@ -1835,23 +1857,55 @@ impl Host {
 
     /// [`Self::run_leg`] begun inside the work of `outer`: the request's tab, else `outer`'s, in `outer`'s route mount.
     fn run_leg_for(&self, outer: &Posted, begun: &LegBegun) -> Result<Vec<(String, ProcessEventResult)>, LegFailure> {
-        let failed = |e: HostError| {
-            let refusal = e.refusal();
-            (e.to_string(), refusal.code, refusal.status)
-        };
+        match self.post_leg_for(outer, begun) {
+            LegPost::Ran(outcomes) => Ok(outcomes),
+            LegPost::Posted(reply) => reply.wait().map_err(dispatch_host_error).map_err(host_leg_failure),
+        }
+    }
+
+    /// [`Self::run_leg_for`] up to its dispatch: posted, not waited for.
+    fn post_leg_for(&self, outer: &Posted, begun: &LegBegun) -> LegPost {
         let RequestRun { request, entity_id, payload, plan, .. } = &begun.open;
         let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: leg_locale(begun).or_else(|| outer.locale.clone()), ..outer.in_session(begun.runs_in()) };
         match plan {
-            RequestPlan::Input { trait_name } => self.dispatch_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), None, None).map_err(failed),
+            RequestPlan::Input { trait_name } => LegPost::Posted(self.post_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), None, None)),
             RequestPlan::Targeted { trait_name, delivery, log } => {
-                self.dispatch_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), delivery.as_ref(), log.as_ref()).map_err(failed)
+                LegPost::Posted(self.post_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), delivery.as_ref(), log.as_ref()))
             }
-            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => self.dispatch_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone()).map_err(failed),
-            RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => Ok(Vec::new()),
-            RequestPlan::Mount { unseeded, .. } => self.dispatch_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload.clone()).map_err(failed),
-            RequestPlan::Discover { handlers, .. } if handlers.is_empty() => Ok(Vec::new()),
-            RequestPlan::Discover { handlers, .. } => self.dispatch_each_for(posted, handlers, entity_id, &request.event, payload.clone()).map_err(failed),
+            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone())),
+            RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => LegPost::Ran(Vec::new()),
+            RequestPlan::Mount { unseeded, .. } => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload.clone())),
+            RequestPlan::Discover { handlers, .. } if handlers.is_empty() => LegPost::Ran(Vec::new()),
+            RequestPlan::Discover { handlers, .. } => LegPost::Posted(self.post_each_for(posted, handlers, entity_id, &request.event, payload.clone())),
         }
+    }
+
+    /// [`Self::request_answer`] answered through `done` once its dispatch lands, holding no thread meanwhile
+    /// (EXEC-CONC-3, G-ORBITAL-CORE-366): the leg is begun and its dispatch posted here, and finished on an I/O worker.
+    fn request_answer_later(self: &Arc<Self>, payload: &Value, options: &ValueMap, done: Box<dyn FnOnce(Result<Value, LegFailure>) + Send>) {
+        let begun = match self.begin_leg_for(&Posted::default(), payload, options) {
+            Err(refused) => return done(Err(refused)),
+            Ok(LegStart::Answered(answer)) => return done(Ok(answer)),
+            Ok(LegStart::Begun(begun)) => begun,
+        };
+        let post = match self.enter_leg(&begun) {
+            Ok(_scope) => self.post_leg_for(&Posted::default(), &begun),
+            Err(refused) => return done(Err(refused)),
+        };
+        let reply = match post {
+            LegPost::Ran(outcomes) => return done(self.finish_entered(&begun, outcomes)),
+            LegPost::Posted(reply) => reply,
+        };
+        let host = Arc::clone(self);
+        reply.then_off_turn(move |landed| {
+            done(landed.map_err(dispatch_host_error).map_err(host_leg_failure).and_then(|outcomes| host.finish_entered(&begun, outcomes)));
+        });
+    }
+
+    /// A begun leg's answer, finished in its scope.
+    fn finish_entered(&self, begun: &LegBegun, outcomes: Vec<(String, ProcessEventResult)>) -> Result<Value, LegFailure> {
+        let _scope = self.enter_leg(begun)?;
+        self.finish_leg_for(&Posted::default(), begun, outcomes)
     }
 
     /// A begun leg's answer, from the outcomes its dispatch made (run natively or stepped by a `.lolo` kernel).
@@ -2008,6 +2062,18 @@ impl Host {
         to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
         named: Option<(&str, &str)>,
     ) -> Result<DispatchOutcomes, HostError> {
+        self.post_sent_by(start, posted, target, to, named).wait().map_err(dispatch_host_error)
+    }
+
+    /// [`Self::finish_sent_by`] posted, not waited for.
+    fn post_sent_by(
+        &self,
+        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
+        posted: &Posted,
+        target: Option<(&str, &str)>,
+        to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
+        named: Option<(&str, &str)>,
+    ) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
         let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), start);
         let dispatch = match target {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
@@ -2018,7 +2084,7 @@ impl Host {
             None => dispatch,
         };
         let dispatch = dispatch.in_locale(posted.locale.as_deref());
-        posted.turn(&self.kernel).post_dispatch(dispatch, to).wait().map_err(dispatch_host_error)
+        posted.turn(&self.kernel).post_dispatch(dispatch, to)
     }
 
     /// [`Self::finish_sent`] for a guest's dispatch of `named` `(trait, event)` handed to this guest's host (P-058 L8b);
@@ -2271,9 +2337,24 @@ impl Host {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.post_continuing_for(posted, trait_name, entity_id, event_name, payload, delivery, log).wait().map_err(dispatch_host_error)
+    }
+
+    /// [`Self::dispatch_continuing_for`] posted, not waited for.
+    #[allow(clippy::too_many_arguments)]
+    fn post_continuing_for(
+        &self,
+        posted: &Posted,
+        trait_name: &str,
+        entity_id: &str,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
         let named = Some((trait_name, event_name));
         let (trait_name, entity_id, event_name, delivery, log) = (trait_name.to_string(), entity_id.to_string(), event_name.to_string(), delivery.cloned(), log.cloned());
-        self.finish_sent_by(
+        self.post_sent_by(
             Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
             posted,
             None,
@@ -2324,10 +2405,18 @@ impl Host {
 
     /// [`Self::dispatch_each`] for `posted`'s tab and route mount.
     fn dispatch_each_for(&self, posted: &Posted, traits: &[String], entity_id: &str, event_name: &str, payload: Value) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.post_each_for(posted, traits, entity_id, event_name, payload).wait().map_err(dispatch_host_error)
+    }
+
+    /// [`Self::dispatch_each_for`] posted, not waited for.
+    fn post_each_for(&self, posted: &Posted, traits: &[String], entity_id: &str, event_name: &str, payload: Value) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.to_string(), event_name.to_string());
-        self.finish_sent(
+        self.post_sent_by(
             Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
             posted,
+            None,
+            orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer,
+            None,
         )
     }
 
@@ -2373,9 +2462,22 @@ impl Host {
         entity_id: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.post_mount_for(posted, route, crumb, seeds, entity_id, payload).wait().map_err(dispatch_host_error)
+    }
+
+    /// [`Self::dispatch_mount_for`] posted, not waited for.
+    fn post_mount_for(
+        &self,
+        posted: &Posted,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[orbital_core::effects::MountSeed],
+        entity_id: &str,
+        payload: Value,
+    ) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
         let mount = route_mount(route, crumb, seeds, Some(entity_id), payload, posted.locale.as_deref());
         let to = orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer;
-        self.kernel.post_route_mount(&posted.turn(&self.kernel), mount, posted.origin.clone(), posted.mount.clone(), to).wait().map_err(dispatch_host_error)
+        self.kernel.post_route_mount(&posted.turn(&self.kernel), mount, posted.origin.clone(), posted.mount.clone(), to)
     }
 
     /// The keyed calls whose completion is still wanted: open streams (a listener, a watch) and deferred answers.
@@ -5899,6 +6001,34 @@ mod tests {
                 orbital_core::json_value::value_to_json(&answer)
             })
             .collect()
+    }
+
+    // G-ORBITAL-CORE-366: a leg answered once its dispatch lands, holding no thread while it runs, answers what the
+    // leg that waits answers.
+    #[test]
+    fn a_leg_answered_when_its_dispatch_lands_answers_what_the_waiting_leg_answers() {
+        let answers = |later: bool| -> Vec<serde_json::Value> {
+            let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+            host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
+            split_legs()
+                .iter()
+                .map(|leg| {
+                    let Value::Object(options) = serde_json::from_value::<Value>(leg.clone()).unwrap() else { panic!("a leg's options are a record") };
+                    let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
+                    let answer = if later {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        host.request_answer_later(&payload, &options, Box::new(move |answered| tx.send(answered).unwrap()));
+                        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the leg answers once its dispatch lands")
+                    } else {
+                        host.request_answer(&payload, &options)
+                    };
+                    orbital_core::json_value::value_to_json(&answer.expect("the leg answers"))
+                })
+                .collect()
+        };
+        let (waited, landed) = (answers(false), answers(true));
+        assert_eq!(waited.len(), 2);
+        assert_eq!(waited, landed);
     }
 
     #[test]
