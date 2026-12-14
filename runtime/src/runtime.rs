@@ -5848,14 +5848,94 @@ mod tests {
                 .collect();
                 orbital_core::effects::executor::SubstrateHandler::run(host.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message)
             };
-            let answered = send("OPEN", serde_json::json!({ "program": guest })).and_then(|_| send("ASK", serde_json::json!({}))).map(|_| {
-                let turn = host.kernel.host_turn(Some("tab-g"));
-                serde_json::to_value(&turn.snapshot_trait("Opener", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["answer"].to_string()
+            let answered = send("OPEN", serde_json::json!({ "program": guest })).and_then(|_| {
+                let parked = parks_on_host_asks(&host);
+                send("ASK", serde_json::json!({})).map(|_| {
+                    let turn = host.kernel.host_turn(Some("tab-g"));
+                    let answer = serde_json::to_value(&turn.snapshot_trait("Opener", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["answer"].to_string();
+                    (answer, parks_on_host_asks(&host) > parked)
+                })
             });
             let _ = tx.send(answered);
         });
-        let answer = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the ask settles").unwrap();
+        let (answer, parked) = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the ask settles").unwrap();
         assert!(answer.contains(r#"\"Signer\":\"out\""#), "{answer}");
+        assert!(parked, "the opener's turn waited on its hosted guest's dispatch in place (G-ORBITAL-CORE-369): {answer}");
+    }
+
+    fn parks_on_host_asks(runtime: &Host) -> u64 {
+        let tables = orbital_core::json_value::value_to_json(&runtime.kernel.tables_fact());
+        tables.as_array().unwrap().iter().find(|t| t["table"] == "parksOnHostAsks").expect("the park table")["entries"].as_f64().unwrap() as u64
+    }
+
+    // G-ORBITAL-SHELL-RUST-090: a `.lolo` kernel's dry `kernel/step` into its hosted guest, from a turn that parks, is a
+    // host ask the turn parks on, so the host's wait on the guest's reply holds an I/O-pool thread, never a scheduler thread.
+    #[test]
+    fn a_dry_kernel_step_into_a_hosted_guest_from_a_parking_turn_parks_on_a_host_ask() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let guest = serde_json::json!({
+            "name": "Counted", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
+                "traits": [{ "name": "Counter", "linkedEntity": "Tally", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "bumped" }],
+                    "events": [{ "key": "BUMP", "name": "Bump" }],
+                    "transitions": [{ "from": "idle", "to": "bumped", "event": "BUMP", "effects": [["set", "@entity.count", 1]] }] } }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Counter" }] }]
+            }]
+        });
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "answer", "type": "string" }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
+                "traits": [{
+                    "name": "Opener", "linkedEntity": "Box",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
+                            { "key": "STEP", "name": "Step" }, { "key": "OPENED", "name": "Opened" }, { "key": "FAILED", "name": "Failed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                            { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.answer", ["json/stringify", ["kernel/step", "@entity.guest", { "trait": "Counter", "from": "idle", "event": "BUMP" }]]]] },
+                            { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "failed: ", ["json/stringify", "@payload"]]]] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        mount_session(&runtime, "tab-g");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            let send = |event: &str, payload: serde_json::Value| {
+                let args: Vec<Value> = [
+                    serde_json::json!(format!("Opener.Opener.{event}")),
+                    payload,
+                    serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": event, "clientId": "tab-g" }),
+                ]
+                .iter()
+                .map(|a| serde_json::from_value(a.clone()).unwrap())
+                .collect();
+                orbital_core::effects::executor::SubstrateHandler::run(host.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message)
+            };
+            let answered = send("OPEN", serde_json::json!({ "program": guest })).and_then(|_| {
+                let parked = parks_on_host_asks(&host);
+                send("STEP", serde_json::json!({})).map(|_| {
+                    let turn = host.kernel.host_turn(Some("tab-g"));
+                    let answer = serde_json::to_value(&turn.snapshot_trait("Opener", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()["answer"].to_string();
+                    (answer, parks_on_host_asks(&host) > parked)
+                })
+            });
+            let _ = tx.send(answered);
+        });
+        let (answer, parked) = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the step settles").unwrap();
+        assert!(answer.contains(r#"\"fired\":true"#) && answer.contains(r#"\"to\":\"bumped\""#), "the guest's step answered: {answer}");
+        assert!(parked, "the opener's turn took the hosted guest's step in place on its scheduler thread: {answer}");
     }
 
     fn guest_open_answer_with(program: serde_json::Value, opener_grants: serde_json::Value, open: serde_json::Value) -> String {
