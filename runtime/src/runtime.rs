@@ -190,7 +190,7 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
             Err(broadcast::error::TryRecvError::Empty) => return StreamPoll::Waiting,
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
                 receiver = receiver.resubscribe();
-                return StreamPoll::Item(resync_frame());
+                return StreamPoll::Item(runtime.kernel.live_resync_value());
             }
             Err(broadcast::error::TryRecvError::Closed) => return StreamPoll::Ended,
         };
@@ -199,7 +199,7 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
             turn.session_viewer().is_ok_and(|viewer| runtime.live_item_visible_to(item, &viewer))
         };
         if item.delivered_to(client_id.as_deref(), readable) {
-            return StreamPoll::Item(item.frame_value());
+            return StreamPoll::Item(runtime.kernel.live_stream_value(&item));
         }
     })
 }
@@ -214,7 +214,7 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
     Box::new(move || {
         let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
         match stream.next(&runtime.kernel) {
-            Some(frame) => StreamPoll::Item(frame.value()),
+            Some(frame) => StreamPoll::Item(frame.value(runtime.kernel.clock_now())),
             None => StreamPoll::Waiting,
         }
     })
@@ -1025,10 +1025,6 @@ pub struct TraceAsk {
 }
 
 /// What a reader that fell behind the live broadcast receives in place of the items it missed: it reseeds, then reads on from the newest.
-fn resync_frame() -> Value {
-    Value::object(ValueMap::from_iter([("type".into(), Value::string("resync"))]))
-}
-
 /// The live broadcast: items go out in the order the kernel's `live_release` hands them.
 #[derive(Clone)]
 struct LiveSink {
@@ -9357,7 +9353,7 @@ mod tests {
         let mut seen = Vec::new();
         while std::time::Instant::now() < deadline {
             match stream.next(&runtime.kernel) {
-                Some(frame) => seen.push(serde_json::to_value(frame.value()).unwrap()),
+                Some(frame) => seen.push(serde_json::to_value(frame.value(0.0)).unwrap()),
                 None if seen.iter().any(|f| f["data"]["type"] == "dispatch" || f["type"] == "dispatch") => break,
                 None => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
