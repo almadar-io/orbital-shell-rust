@@ -6247,7 +6247,7 @@ mod tests {
         serde_json::json!({ "name": "Beat", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "beats", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] })
     }
 
-    // P-058 L4, G-ORBITAL-CORE-290: a guest's kernel keeps its own clock (loose5/9): each due tick goes to the guest
+    // P-058 L4, G-ORBITAL-CORE-371: a guest's kernel keeps its own clock (loose5/9): each due tick goes to the guest
     // kernel's mailbox as a message of its own, which parks on a call it must wait for.
     #[test]
     fn an_unwatched_guests_due_tick_is_a_message_of_the_guests_kernel() {
@@ -6638,7 +6638,7 @@ mod tests {
     }
 
     /// `steps`, each a `(guest, request)`, committed into a guest one after another as a `.lolo` kernel commits them: each
-    /// keyed and routed, so the opener's turn never waits on the guest in place (G-ORBITAL-CORE-290), the next run on
+    /// keyed and routed, so the opener's turn never waits on the guest in place (G-ORBITAL-CORE-371), the next run on
     /// the success of the one before and `then` on the last's. The first step's effect, and the events and transitions
     /// that carry the rest.
     fn committed_chain(name: &str, steps: &[(&str, serde_json::Value)], then: serde_json::Value) -> (serde_json::Value, Vec<serde_json::Value>, Vec<serde_json::Value>) {
