@@ -1963,7 +1963,7 @@ impl Host {
         let items = if flags.stream {
             let mut items = stream_items(outcomes, &response);
             self.kernel.redact_stream_items(&mut items);
-            Some(serde_json::to_value(items).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?)
+            Some(orbital_core::value_serialize::to_value(&items).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?)
         } else {
             None
         };
@@ -1973,19 +1973,17 @@ impl Host {
         let response = if flags.wire { self.kernel.client_view(response) } else { response };
         if flags.framed {
             let (head, body) = self.kernel.framed_answer(&response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
-            let mut answer = serde_json::to_value(&head)
-                .and_then(serde_json::from_value::<Value>)
-                .map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?;
+            let mut answer = orbital_core::value_serialize::to_value(&head).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?;
             if let Value::Object(fields) = &mut answer {
                 fields.insert("framed".to_string().into(), Value::bytes(body));
             }
             return Ok(answer);
         }
-        let mut answer = serde_json::to_value(&response).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?;
-        if let (Some(items), serde_json::Value::Object(fields)) = (items, &mut answer) {
-            fields.insert("items".to_string(), items);
+        let mut answer = orbital_core::value_serialize::to_value(&response).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?;
+        if let (Some(items), Value::Object(fields)) = (items, &mut answer) {
+            fields.insert("items".to_string().into(), items);
         }
-        serde_json::from_value(answer).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))
+        Ok(answer)
     }
 
     /// `program/resolve-rows`: a row-set reference resolved for the identity bound to the asking session, `@read`
