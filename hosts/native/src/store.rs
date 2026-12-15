@@ -12,28 +12,13 @@ use orbital_core::runtime::row_query::{
     WriteCapabilities,
 };
 use orbital_core::{PersistenceHandler, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 
 /// Server storage operations; deliberately not a `FetchHandler` — reads go through the kernel's `@read`-enforcing owner.
 pub trait PersistenceAdapter: PersistenceHandler + Send + Sync {
-    /// List entities with filtering
-    fn list_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, String>;
-
     /// Count entities of a given type
     fn count(&self, entity_type: &str) -> Result<usize, String>;
-
-    /// Count entities with filtering
-    fn count_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<usize, String>;
 
     /// Check if an entity exists
     fn exists(&self, entity_type: &str, id: &str) -> Result<bool, String>;
@@ -51,6 +36,9 @@ pub trait PersistenceAdapter: PersistenceHandler + Send + Sync {
     fn durable(&self) -> bool {
         false
     }
+
+    /// The bytes of rows this adapter keeps in process memory (EXEC-COST-2); a store whose rows live elsewhere counts none.
+    fn held(&self, _held: &mut orbital_core::held::HeldBytes) {}
 
     /// Bind `entity_type` to its declared `[persistent: tbl]` collection; a store that keys its rows by the
     /// entity name alone ignores it.
@@ -111,14 +99,6 @@ impl DriverAdapter {
     }
 }
 
-fn row_matches(row: &Value, filter: &HashMap<String, Value>) -> bool {
-    row.as_object().is_some_and(|obj| {
-        filter
-            .iter()
-            .all(|(key, expected)| obj.get(key) == Some(expected))
-    })
-}
-
 impl PersistenceHandler for DriverAdapter {
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
         self.source.create(entity_type, data)
@@ -155,6 +135,15 @@ impl PersistenceHandler for DriverAdapter {
             .collect())
     }
 
+    fn sample(&self, entity_type: &str, limit: usize) -> Result<Vec<Value>, String> {
+        Ok(self
+            .source
+            .list_limited(entity_type, limit)?
+            .iter()
+            .map(|row| (**row).clone())
+            .collect())
+    }
+
     fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
         self.source.write_where(op)
     }
@@ -169,32 +158,16 @@ impl PersistenceAdapter for DriverAdapter {
         self.durable
     }
 
+    fn held(&self, held: &mut orbital_core::held::HeldBytes) {
+        self.source.held(held);
+    }
+
     fn bind_collection(&self, entity_type: &str, collection: &str) {
         self.source.bind_collection(entity_type, collection);
     }
 
-    fn list_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, String> {
-        Ok(self
-            .list(entity_type)?
-            .into_iter()
-            .filter(|row| row_matches(row, filter))
-            .collect())
-    }
-
     fn count(&self, entity_type: &str) -> Result<usize, String> {
         Ok(self.list(entity_type)?.len())
-    }
-
-    fn count_filtered(
-        &self,
-        entity_type: &str,
-        filter: &HashMap<String, Value>,
-    ) -> Result<usize, String> {
-        Ok(self.list_filtered(entity_type, filter)?.len())
     }
 
     fn exists(&self, entity_type: &str, id: &str) -> Result<bool, String> {
@@ -271,9 +244,6 @@ mod tests {
         assert!(store
             .exists("User", &orbital_core::runtime::row_query::row_id(&minted))
             .unwrap());
-        let active = HashMap::from([("status".to_string(), Value::String("active".into()))]);
-        assert_eq!(store.list_filtered("User", &active).unwrap().len(), 2);
-        assert_eq!(store.count_filtered("User", &active).unwrap(), 2);
         assert_eq!(store.count("User").unwrap(), 4);
         assert_eq!(
             store.get_many("User", &["u1", "u2", "u9"]).unwrap().len(),
@@ -304,5 +274,16 @@ mod tests {
             1,
             "control: another table is untouched"
         );
+    }
+
+    #[test]
+    fn a_bounded_raw_read_returns_at_most_the_limit_and_the_whole_table_below_it() {
+        let store = DriverAdapter::memory();
+        for id in ["u0", "u1", "u2"] {
+            store.create("User", &row(&[("id", id), ("status", "active")])).unwrap();
+        }
+        assert_eq!(store.sample("User", 2).unwrap().len(), 2);
+        assert_eq!(store.sample("User", 10).unwrap().len(), 3, "control: a limit above the table reads it whole");
+        assert!(store.sample("Ghost", 2).unwrap().is_empty(), "control: a table with no rows reads none");
     }
 }

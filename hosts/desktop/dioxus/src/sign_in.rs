@@ -191,6 +191,8 @@ pub fn viewer_of(id_token: &str) -> Result<Viewer, String> {
 #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
 pub mod desktop {
     use super::*;
+    use orbital_core::client::client_kernel::{ClientIn, FileKept, PortKeeper};
+    use orbital_core::effects::FrameIdentity;
     use std::sync::OnceLock;
 
     /// How long a viewer has to finish signing in in the browser.
@@ -270,11 +272,73 @@ pub mod desktop {
         }
     }
 
-    /// Keep `kernel`'s bearer current from `refresh_token` until a renewal fails or the viewer signs out
+    /// A [`PortKeeper`] that holds the viewer's identity (the user record included) in the OS keychain under
+    /// `<program>#identity`, apart from the refresh-token account, and the locale in a file that holds nothing else.
+    pub struct KeychainKept {
+        account: String,
+        locale: FileKept,
+    }
+
+    impl KeychainKept {
+        pub fn new(program: &str, locale_file: impl Into<std::path::PathBuf>) -> Self {
+            let locale = FileKept::at(locale_file);
+            // A file written before the identity moved to the keychain may still hold it in plain text.
+            locale.keep_identity(None);
+            Self { account: format!("{program}#identity"), locale }
+        }
+
+        /// The kept identity, or why the keychain could not give it; no entry is nothing kept.
+        fn read_identity(&self) -> Result<Option<FrameIdentity>, String> {
+            let text = entry(&self.account).and_then(|e| match e.get_password() {
+                Ok(text) => Ok(Some(text)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(format!("keychain: {e}")),
+            })?;
+            text.map(|text| serde_json::from_str(&text).map_err(|e| format!("keychain {}: {e}", self.account))).transpose()
+        }
+    }
+
+    impl PortKeeper for KeychainKept {
+        fn kept(&self) -> ClientIn {
+            let (locale, locale_unread) = match self.locale.kept() {
+                ClientIn::Kept { locale, unread, .. } => (locale, unread),
+                _ => (None, None),
+            };
+            let (identity, identity_unread) = match self.read_identity() {
+                Ok(identity) => (identity, None),
+                Err(reason) => (None, Some(reason)),
+            };
+            let unread = match (identity_unread, locale_unread) {
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (a, b) => a.or(b),
+            };
+            ClientIn::Kept { identity, locale, trails: None, unread }
+        }
+
+        fn keep_identity(&self, identity: Option<FrameIdentity>) {
+            let written = match identity {
+                Some(identity) => serde_json::to_string(&identity)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| entry(&self.account)?.set_password(&text).map_err(|e| format!("keychain: {e}"))),
+                None => entry(&self.account).map(|e| {
+                    let _ = e.delete_credential();
+                }),
+            };
+            if let Err(error) = written {
+                tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not written");
+            }
+        }
+
+        fn keep_locale(&self, locale: Option<String>) {
+            self.locale.keep_locale(locale);
+        }
+    }
+
+    /// Keep `bridge`'s bearer current from `refresh_token` until a renewal fails or the viewer signs out
     /// (`signed_in` turns false): each round sleeps until shortly before the token expires, renews and re-stores.
     pub fn keep_fresh(
         site: String,
-        kernel: std::sync::Arc<orbital_core::client::client_kernel::ClientKernel>,
+        bridge: std::sync::Arc<dyn orbital_core::client::bridge::ServerBridge>,
         mut tokens: DeviceTokens,
         signed_in: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -289,14 +353,14 @@ pub mod desktop {
             match renew(&site, &tokens.refresh_token) {
                 Ok(renewed) => {
                     tokens = renewed.tokens;
-                    kernel.set_bearer(Some(tokens.id_token.clone()));
+                    bridge.set_bearer(Some(tokens.id_token.clone()));
                     if let Err(error) = remember(&site, &tokens.refresh_token) {
                         tracing::error!(%error, "sign-in: the renewed refresh token was not kept");
                     }
                 }
                 Err(error) => {
                     tracing::error!(%error, "sign-in: renewal failed; the viewer is signed out");
-                    kernel.set_bearer(None);
+                    bridge.set_bearer(None);
                     return;
                 }
             }

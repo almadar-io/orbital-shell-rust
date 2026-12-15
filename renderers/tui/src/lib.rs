@@ -7,6 +7,7 @@
 pub mod components;
 
 use crossterm::event::KeyCode;
+use orbital_core::client::ClientIn;
 use orbital_core::client::client_core::{host_ask_route, ClientCore, HostAskOutcome};
 use orbital_core::client::helpers::*;
 use orbital_core::Value;
@@ -138,6 +139,28 @@ pub struct TuiApp {
     core: ClientCore,
     request_history: Vec<RequestLog>,
     pattern_registry: PatternRegistry,
+    /// The buffer-mode code-blocks of the last painted frame: where each sits, its props and its trait.
+    painted_buffers: Vec<(Rect, Value, Option<String>)>,
+    /// The `editorId` of the key-taking component holding focus; only a component declaring `focusOrder` can hold it.
+    focused_editor: Option<String>,
+    /// The rows of the main viewport each trait's content drew in the last frame, as `(trait, first row, past-the-last row)`.
+    painted_rows: Vec<(String, u16, u16)>,
+    /// The first drawn row the terminal shows: the main viewport's scroll offset.
+    scroll_offset: u16,
+    /// The presence last reported to the core, so only a change posts.
+    reported_presence: HashMap<String, bool>,
+}
+
+/// Whether any of each trait's drawn rows falls inside the `height` terminal rows that start at `offset`.
+pub fn presence_of_rows(painted: &[(String, u16, u16)], offset: u16, height: u16) -> HashMap<String, bool> {
+    let shown_end = u32::from(offset) + u32::from(height);
+    let mut presence: HashMap<String, bool> = HashMap::new();
+    for (trait_name, start, end) in painted {
+        let inside = u32::from(*start) < shown_end && u32::from(*end) > u32::from(offset) && end > start;
+        let entry = presence.entry(trait_name.clone()).or_insert(false);
+        *entry = *entry || inside;
+    }
+    presence
 }
 
 impl TuiApp {
@@ -152,6 +175,11 @@ impl TuiApp {
             core,
             request_history: Vec::new(),
             pattern_registry,
+            painted_buffers: Vec::new(),
+            focused_editor: None,
+            painted_rows: Vec::new(),
+            scroll_offset: 0,
+            reported_presence: HashMap::new(),
         };
         app.mount();
         app
@@ -167,6 +195,11 @@ impl TuiApp {
         &mut self.core
     }
 
+    /// Where each buffer-mode code-block sat in the last painted frame.
+    pub fn painted_buffer_areas(&self) -> Vec<Rect> {
+        self.painted_buffers.iter().map(|(area, _, _)| *area).collect()
+    }
+
     /// The renderer registry (its `supports`/`coverage` are this target's pattern list).
     pub fn registry(&self) -> &PatternRegistry {
         &self.pattern_registry
@@ -174,7 +207,6 @@ impl TuiApp {
 
     fn mount(&mut self) {
         if !self.core.is_online() {
-            self.core.handle_offline_event("INIT");
             self.core.status_message = Some((
                 "Offline mode: Connect to server for full functionality".to_string(),
                 true,
@@ -182,7 +214,8 @@ impl TuiApp {
             return;
         }
         self.timed("INIT", |core| {
-            core.mount_page_blocking();
+            core.start(None);
+            core.run_blocking();
         });
     }
 
@@ -193,6 +226,7 @@ impl TuiApp {
         self.core.status_message = None;
         drive(&mut self.core);
         self.refuse_host_asks();
+        self.refuse_external_opens();
         let error = self
             .core
             .status_message
@@ -214,6 +248,15 @@ impl TuiApp {
         }
     }
 
+    /// A terminal has no opener: an `external` navigate is refused on the status line, with the address to copy.
+    fn refuse_external_opens(&mut self) {
+        for address in std::mem::take(&mut self.core.pending_external_opens) {
+            let message = format!("the terminal host cannot open {address}");
+            error!(address = %address, "external navigate refused: the terminal host has no opener");
+            self.core.status_message = Some((message, true));
+        }
+    }
+
     fn refuse_host_asks(&mut self) {
         for ask in std::mem::take(&mut self.core.pending_host_asks) {
             let message = format!(
@@ -221,26 +264,27 @@ impl TuiApp {
                 ask.op
             );
             error!(op = %ask.op, source_trait = %ask.source_trait, "{message}");
+            self.core.post(ClientIn::HostAsked { op: ask.op.clone(), succeeded: false });
             let Some(completion) = ask.completion else {
                 self.core.status_message = Some((message, true));
                 continue;
             };
-            let refused = HostAskOutcome::Refused { error: message.clone(), kind: "unavailable".to_string() };
+            let refused = if ask.op == "host/ask" {
+                HostAskOutcome::Unprovided { unprovided: ask.op.clone() }
+            } else {
+                HostAskOutcome::Refused { error: message.clone(), kind: "unavailable".to_string() }
+            };
             let Some((event, payload)) = host_ask_route(&completion, &refused) else {
                 continue;
             };
-            let Some(kernel) = self.core.client_kernel.clone() else {
-                self.core.status_message = Some((message, true));
-                continue;
-            };
-            match self
+            if self
                 .core
-                .begin_host_completion(&completion, &event, payload)
+                .post_host_completion(&completion, &event, payload)
+                .is_some()
             {
-                Ok(begun) => self.core.finish_control(&begun, kernel.settle(&begun)),
-                Err(error) => {
-                    self.core.status_message = Some((format!("{message}: {error}"), true));
-                }
+                self.core.run_blocking();
+            } else {
+                self.core.status_message = Some((message, true));
             }
         }
     }
@@ -248,7 +292,6 @@ impl TuiApp {
     /// Dispatch `event` as the active trait.
     pub fn send_event(&mut self, event: &str, payload: Value) {
         if !self.core.is_online() {
-            self.core.handle_offline_event(event);
             self.core.status_message =
                 Some((format!("Cannot execute '{}' in offline mode", event), true));
             return;
@@ -266,25 +309,105 @@ impl TuiApp {
         }
     }
 
-    /// A key press. A painted buffer that takes keys (a `code-block` in buffer mode declaring `onKey`) gets every key
-    /// but Ctrl+C, which always quits; with none painted the host's own shortcuts apply. Returns true to quit.
+    /// A key press. Keys go to the focused key-taking `code-block` (buffer mode declaring `onKey`); focus is declared by
+    /// `focusOrder`, Tab and Shift-Tab walk the declared order, and a lone key-taking block with no order takes every key.
+    /// Ctrl+C always quits; with no key-taking block painted the host's own shortcuts apply. Returns true to quit.
     pub fn handle_key_event(&mut self, key: crossterm::event::KeyEvent) -> bool {
         if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
-        let taken = self.core.slot_contents("main").into_iter().find_map(|content| {
-            if content.pattern != "code-block" {
-                return None;
+        let takers: Vec<(Value, Option<String>)> = self
+            .core
+            .slot_contents("main")
+            .into_iter()
+            .filter(|content| {
+                content.pattern == "code-block"
+                    && components::core::molecules::code_block::is_buffer_mode(&content.props)
+                    && get_string(&content.props, "onKey").is_some()
+            })
+            .map(|content| (content.props.clone(), content.source_trait.clone()))
+            .collect();
+        if takers.is_empty() {
+            return self.handle_key(key.code);
+        }
+        let order_of = |props: &Value| props.get("focusOrder").and_then(Value::as_number);
+        let mut ordered: Vec<(f64, String)> = takers
+            .iter()
+            .filter_map(|(props, _)| Some((order_of(props)?, get_string(props, "editorId")?)))
+            .collect();
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if ordered.is_empty() {
+            if takers.len() > 1 {
+                debug!("no focus is declared: {} key-taking components are painted and none declares focusOrder", takers.len());
+                return false;
             }
-            let (event, payload) = components::core::molecules::code_block::key_event(&content.props, &key)?;
-            Some((event, content.source_trait.clone(), payload))
-        });
-        match taken {
-            Some(queued) => {
-                self.core.pending_events.push(queued);
+            return self.queue_key(&takers[0].0, takers[0].1.clone(), &key);
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            let backwards = key.code == KeyCode::BackTab || key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT);
+            let at = self.focused_editor.as_ref().and_then(|id| ordered.iter().position(|(_, e)| e == id));
+            let next = match (at, backwards) {
+                (None, false) => 0,
+                (None, true) => ordered.len() - 1,
+                (Some(i), false) => (i + 1) % ordered.len(),
+                (Some(i), true) => (i + ordered.len() - 1) % ordered.len(),
+            };
+            self.focused_editor = Some(ordered[next].1.clone());
+            return false;
+        }
+        let focused = self
+            .focused_editor
+            .as_ref()
+            .and_then(|id| takers.iter().find(|(props, _)| order_of(props).is_some() && get_string(props, "editorId").as_deref() == Some(id.as_str())))
+            .cloned();
+        match focused {
+            Some((props, source)) => self.queue_key(&props, source, &key),
+            None => self.handle_key(key.code),
+        }
+    }
+
+    fn queue_key(&mut self, props: &Value, source: Option<String>, key: &crossterm::event::KeyEvent) -> bool {
+        match components::core::molecules::code_block::key_event(props, key) {
+            Some((event, payload)) => {
+                self.core.pending_events.push((event, source, payload));
                 false
             }
             None => self.handle_key(key.code),
+        }
+    }
+
+    /// A mouse event: a left press or a pointer move over a painted buffer-mode code-block queues its declared
+    /// `onPointerDown` or `onHover` event with the text cell under the pointer.
+    pub fn handle_mouse_event(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let prop = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => "onPointerDown",
+            MouseEventKind::Moved => "onHover",
+            _ => return,
+        };
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            let hit = self.painted_buffers.iter().find_map(|(area, props, _)| {
+                let inside = mouse.column >= area.x
+                    && mouse.column < area.x + area.width
+                    && mouse.row >= area.y
+                    && mouse.row < area.y + area.height;
+                if inside && props.get("focusOrder").and_then(Value::as_number).is_some() {
+                    get_string(props, "editorId")
+                } else {
+                    None
+                }
+            });
+            if hit.is_some() {
+                self.focused_editor = hit;
+            }
+        }
+        let taken = self.painted_buffers.iter().find_map(|(area, props, source_trait)| {
+            let (event, payload) =
+                components::core::molecules::code_block::pointer_event(props, *area, prop, mouse.column, mouse.row)?;
+            Some((event, source_trait.clone(), payload))
+        });
+        if let Some(queued) = taken {
+            self.core.pending_events.push(queued);
         }
     }
 
@@ -309,9 +432,27 @@ impl TuiApp {
     }
 
     fn switch_orbital(&mut self, idx: usize) {
-        self.core.set_orbital(idx);
+        let Some(orbital) = self.core.schema.orbitals.get(idx).map(|o| o.name.clone()) else { return };
         self.core.form_data.clear();
-        self.mount();
+        self.timed("INIT", |core| {
+            core.post(ClientIn::OpenOrbital { orbital });
+            core.run_blocking();
+        });
+    }
+
+    /// Scroll the main viewport so it starts at drawn row `offset`; the next frame reports the traits that moved on or off screen.
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.scroll_offset = offset;
+    }
+
+    fn report_presence(&mut self, viewport_height: u16) {
+        let presence = presence_of_rows(&self.painted_rows, self.scroll_offset, viewport_height);
+        if presence == self.reported_presence || !self.core.is_online() {
+            return;
+        }
+        self.core.report_presence(&presence);
+        self.core.run_blocking();
+        self.reported_presence = presence;
     }
 
     /// Draw one frame.
@@ -328,6 +469,7 @@ impl TuiApp {
 
         self.render_sidebar(frame, main_layout[0]);
         self.render_main_content(frame, content_layout[0]);
+        self.report_presence(content_layout[0].height);
         self.render_status_bar(frame, content_layout[1]);
     }
 
@@ -384,6 +526,8 @@ impl TuiApp {
     fn render_main_content(&mut self, frame: &mut Frame, area: Rect) {
         let mut main_contents = self.core.slot_contents("main");
         main_contents.extend(self.core.circuit_fault_content());
+        main_contents.extend(self.core.mount_fault_content());
+        self.painted_rows.clear();
         if main_contents.is_empty() {
             let empty = Paragraph::new("No content to display")
                 .alignment(Alignment::Center)
@@ -421,10 +565,17 @@ impl TuiApp {
                 .render(target.frame, target.area, child, None, ctx);
         };
 
+        self.painted_buffers.clear();
         for (content, area) in main_contents.iter().zip(areas) {
             let renderer = self.pattern_registry.get_renderer(&content.pattern);
+            if let Some(source) = &content.source_trait {
+                self.painted_rows.push((source.clone(), area.y, area.y + area.height));
+            }
             let painted =
                 resolve_row_set_markers(&content.props, &|reference| core.resolve_rows(reference));
+            if content.pattern == "code-block" && components::core::molecules::code_block::is_buffer_mode(&painted) {
+                self.painted_buffers.push((area, painted.clone(), content.source_trait.clone()));
+            }
             let mut ctx = RenderContext {
                 trait_name: core.current_trait_name.as_str(),
                 orbital_name: orbital_name.as_str(),
@@ -889,5 +1040,20 @@ impl PatternRenderer for UnsupportedPatternRenderer {
             )))),
             area,
         );
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::presence_of_rows;
+
+    #[test]
+    fn a_trait_is_on_screen_only_while_a_drawn_row_is_inside_the_visible_rows() {
+        let painted = vec![("Top".to_string(), 0, 5), ("Bottom".to_string(), 5, 10), ("Split".to_string(), 3, 8)];
+        let at_top = presence_of_rows(&painted, 0, 5);
+        assert_eq!((at_top["Top"], at_top["Bottom"], at_top["Split"]), (true, false, true));
+        let scrolled = presence_of_rows(&painted, 5, 5);
+        assert_eq!((scrolled["Top"], scrolled["Bottom"], scrolled["Split"]), (false, true, true));
+        assert!(!presence_of_rows(&[("Empty".to_string(), 2, 2)], 0, 5)["Empty"], "a trait that drew no rows shows nothing");
     }
 }

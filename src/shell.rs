@@ -129,33 +129,7 @@ impl Shell for RustShell {
 
 /// Recursively copy a directory, skipping generated artifacts.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ShellError> {
-    if !dst.exists() {
-        std::fs::create_dir_all(dst)?;
-    }
-
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let file_name = entry.file_name();
-        let file_name_str = file_name.to_string_lossy();
-
-        if file_name_str == "generated"
-            || file_name_str == "target"
-            || file_name_str == ".git"
-            || file_name_str == "Cargo.lock"
-        {
-            continue;
-        }
-
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            std::fs::copy(&src_path, &dst_path)?;
-        }
-    }
-
-    Ok(())
+    orbital_core::shell::copy_dir_skipping(src, dst, &["generated", "target", ".git", "Cargo.lock"])
 }
 
 /// Build placeholder replacement map from a project name.
@@ -171,28 +145,7 @@ fn replace_placeholders_in_dir(
     dir: &Path,
     replacements: &std::collections::HashMap<&str, String>,
 ) -> Result<(), ShellError> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            replace_placeholders_in_dir(&path, replacements)?;
-            continue;
-        }
-
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let is_text = matches!(ext, "rs" | "toml" | "md" | "txt");
-        if !is_text {
-            continue;
-        }
-
-        let content = std::fs::read_to_string(&path)?;
-        let mut updated = content;
-        for (placeholder, value) in replacements {
-            updated = updated.replace(placeholder, value);
-        }
-        std::fs::write(&path, updated)?;
-    }
-    Ok(())
+    orbital_core::shell::replace_placeholders_in_dir(dir, replacements, &["rs", "toml", "md", "txt"])
 }
 
 #[cfg(test)]

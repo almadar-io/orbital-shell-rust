@@ -73,10 +73,15 @@ pub fn boot_app(
         Arc::new(DriverAdapter::memory()),
         env,
         trace_by_default,
-        HostConfig { substrate: Some(port), unconnected_session_expiry, ..HostConfig::default() },
+        HostConfig {
+            substrate: Some(port),
+            unconnected_session_expiry,
+            step_budget: orbital_core::runtime::config::SERVED_STEP_BUDGET,
+            ..HostConfig::default()
+        },
     )?;
     release_boot_memory();
-    start_tick_driver(&runtime);
+    runtime.kernel().keep_clock();
     Ok(runtime)
 }
 
@@ -100,7 +105,7 @@ pub fn boot_embedded(
         HostConfig::default(),
     )?;
     release_boot_memory();
-    start_tick_driver(&runtime);
+    runtime.kernel().keep_clock();
     Ok(runtime)
 }
 
@@ -165,18 +170,6 @@ pub fn boot(
     Ok(runtime)
 }
 
-/// Run a tick pass about 60 times a second for as long as the process lives, as the JS host's scheduler does.
-pub fn start_tick_driver(runtime: &Arc<Host>) {
-    let runtime = Arc::clone(runtime);
-    std::thread::Builder::new()
-        .name("orbital-ticks".to_string())
-        .spawn(move || loop {
-            runtime.tick_pass(runtime.monotonic_ms(), orbital_core::Calendar::local_now());
-            std::thread::sleep(std::time::Duration::from_millis(16));
-        })
-        .map(|_| ())
-        .unwrap_or_else(|error| tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, %error, "the tick driver did not start"));
-}
 
 #[cfg(test)]
 mod boot_tests {
@@ -318,7 +311,7 @@ mod composed_tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Desk",
-                "entity": { "name": "Memo", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "entity": { "name": "Memo", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
                 "traits": [{ "name": "Memos", "linkedEntity": "Memo",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
@@ -388,8 +381,8 @@ mod composed_tests {
         let dir = lazy_files("file", true);
         let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
         assert_eq!(host.kernel().lazy_pending(), ["Late"], "boot registers a stub, not the orbital");
-        host.kernel().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap();
-        assert_eq!(host.kernel().get_state("Hear", None).unwrap().current_state, "heard");
+        host.kernel().program_turn().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap();
+        assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
         assert!(host.kernel().lazy_pending().is_empty());
     }
 
@@ -399,15 +392,31 @@ mod composed_tests {
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
         let host = boot_app(schema, &app, port(), &Default::default(), false, None).unwrap();
-        host.kernel().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
-        assert_eq!(host.kernel().get_state("Hear", None).unwrap().current_state, "heard");
+        host.kernel().program_turn().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
+        assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
+    }
+
+    #[test]
+    fn the_serving_boot_runs_its_kernel_under_the_served_budget() {
+        let dir = lazy_files("served", true);
+        let app = dir.join("app.orb");
+        let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
+        let host = boot_app(schema, &app, port(), &Default::default(), false, None).unwrap();
+        assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::SERVED_STEP_BUDGET);
+    }
+
+    #[test]
+    fn control_a_command_line_boot_runs_under_the_command_line_budget() {
+        let dir = lazy_files("command", true);
+        let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
+        assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::COMMAND_LINE_STEP_BUDGET);
     }
 
     #[test]
     fn edge_a_missing_lazy_file_fails_the_event_that_reaches_it_and_names_the_file() {
         let dir = lazy_files("missing", false);
         let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
-        let error = host.kernel().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap_err();
+        let error = host.kernel().program_turn().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("Late") && message.contains("Late.orb"), "{message}");
     }

@@ -6,7 +6,7 @@ use orbital_client_dioxus::{offscreen, shell as dioxus};
 use orbital_client_tui::TuiApp;
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
 use orbital_core::client::client_core::ClientCore;
-use orbital_core::client::client_kernel::ClientKernel;
+use orbital_core::client::client_kernel::ClientIn;
 use orbital_core::client::http::SyncServerBridge;
 use orbital_core::client::render_probe::{GameCanvasOutcome, RenderTarget};
 use orbital_core::desktop_protocol::{CaptureViewport, DesktopProgram, DesktopReply, DesktopRequest, RENDERERS};
@@ -60,18 +60,9 @@ fn kernel(schema: &OrbitalSchema) -> Result<Arc<dyn ServerBridge>, String> {
     Ok(Arc::new(kernel))
 }
 
-/// The client-role circuit over `bridge`.
+/// The client-role circuit over `bridge`; the core paints a program the kernel refuses as an error-state.
 fn circuit(schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>) -> Result<ClientCore, String> {
-    // The kernel's refusal is painted as the web paints it (an error-state), not turned into a failed capture.
-    let kernel = match ClientKernel::new(schema.clone(), Some(bridge)) {
-        Ok(kernel) => kernel,
-        Err(refusal) => {
-            let mut core = ClientCore::new(schema.clone(), None);
-            core.refuse_circuit(refusal.to_string());
-            return Ok(core);
-        }
-    };
-    Ok(ClientCore::with_client_kernel(schema.clone(), Arc::new(kernel)))
+    Ok(ClientCore::reading(schema.clone(), Some(bridge), None))
 }
 
 /// One mounted app on one renderer: drive its circuit, capture what it shows.
@@ -81,12 +72,13 @@ enum Surface {
 }
 
 impl Surface {
-    fn mount(renderer: Renderer, schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>) -> Result<Self, String> {
+    fn mount(renderer: Renderer, schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>, themes_css: Option<&str>) -> Result<Self, String> {
         let core = circuit(schema, bridge)?;
         Ok(match renderer {
             Renderer::Dioxus => {
+                let themes = themes_css.ok_or("the dioxus renderer paints the program's compiled themes sheet: the request needs `themesCss` (themes.css, written by `orb compile`)")?;
                 dioxus::mount_circuit(core);
-                orbital_client_dioxus::app::CSS_TEXT.with(|c| *c.borrow_mut() = orbital_client_dioxus::styles::program_stylesheets(schema));
+                orbital_client_dioxus::app::CSS_TEXT.with(|c| *c.borrow_mut() = orbital_client_dioxus::styles::compiled_stylesheets(themes.to_string()));
                 Surface::Dioxus
             }
             Renderer::Tui => Surface::Tui(Box::new(TuiApp::with_core(core, Vec::new()))),
@@ -119,9 +111,9 @@ impl Surface {
 }
 
 /// Every orbital, initialised, captured once.
-fn screenshot(renderer: Renderer, item: &str, schema: &OrbitalSchema, out_dir: &Path, viewport: CaptureViewport) -> Result<Vec<PathBuf>, String> {
+fn screenshot(renderer: Renderer, item: &str, schema: &OrbitalSchema, out_dir: &Path, viewport: CaptureViewport, themes_css: Option<&str>) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let mut surface = Surface::mount(renderer, schema, kernel(schema)?)?;
+    let mut surface = Surface::mount(renderer, schema, kernel(schema)?, themes_css)?;
     let mut written = Vec::new();
     for idx in 0..schema.orbitals.len().max(1) {
         surface.drive(|core| {
@@ -143,18 +135,19 @@ fn screenshot_route(
     route: &str,
     server: Option<&str>,
     viewport: CaptureViewport,
+    themes_css: Option<&str>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let (schema, bridge): (OrbitalSchema, Arc<dyn ServerBridge>) = match server {
         Some(url) => (client_schema(schema)?, Arc::new(SyncServerBridge::new(url))),
         None => (schema.clone(), kernel(schema)?),
     };
-    let mut surface = Surface::mount(renderer, &schema, bridge)?;
+    let mut surface = Surface::mount(renderer, &schema, bridge, themes_css)?;
     let painted = surface.drive(|core| {
         // The window's first mount already opened the program's first page; another route is opened as navigation.
-        if core.page_mount_route().as_deref() != Some(route) {
-            core.navigate_to(route, None);
-            core.mount_page_blocking();
+        if core.page_path.as_deref() != Some(route) {
+            core.post(ClientIn::Location { path: route.to_string() });
+            core.run_blocking();
         }
         core.settle(8);
         // The window's frame loop: run frames until nothing ran and nothing awaits (bounded), as the app would paint.
@@ -225,7 +218,7 @@ impl DesktopProgram for Desktop {
                 Renderer::Dioxus => orbital_client_dioxus::probe_target::DioxusTarget::new().probe_game_canvas(&pattern, &props),
                 Renderer::Tui => GameCanvasOutcome::Skip(format!("`{pattern}`: the terminal renderer paints no canvases")),
             })),
-            DesktopRequest::Screenshot { renderer, item, schema, out_dir, route, server, viewport } => match route {
+            DesktopRequest::Screenshot { renderer, item, schema, out_dir, route, server, viewport, themes_css } => match route {
                 Some(route) => screenshot_route(
                     Renderer::parse(&renderer)?,
                     &item,
@@ -234,10 +227,11 @@ impl DesktopProgram for Desktop {
                     &route,
                     server.as_deref(),
                     viewport.unwrap_or(DEFAULT_VIEWPORT),
+                    themes_css.as_deref(),
                 )
                     .map(|file| DesktopReply::Files(vec![file]))
                     .map_err(failed),
-                None => screenshot(Renderer::parse(&renderer)?, &item, &schema, &out_dir, viewport.unwrap_or(DEFAULT_VIEWPORT))
+                None => screenshot(Renderer::parse(&renderer)?, &item, &schema, &out_dir, viewport.unwrap_or(DEFAULT_VIEWPORT), themes_css.as_deref())
                     .map(DesktopReply::Files)
                     .map_err(failed),
             },
@@ -251,7 +245,7 @@ impl DesktopProgram for Desktop {
                 let json = std::fs::read_to_string(schema_path).map_err(|e| format!("{}: {e}", schema_path.display()))?;
                 let schema = orbital_core::schema::parse_schema(&json).map_err(|e| e.to_string())?;
                 let title = schema.name.clone();
-                let css = orbital_client_dioxus::styles::program_stylesheets(&schema);
+                let css = orbital_client_dioxus::styles::compiled_stylesheets_beside(schema_path)?;
                 let (circuit_schema, bridge): (OrbitalSchema, Arc<dyn ServerBridge>) = match server {
                     Some(url) => (client_schema(&schema)?, Arc::new(SyncServerBridge::new(url))),
                     None => (schema.clone(), kernel(&schema)?),

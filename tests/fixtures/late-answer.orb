@@ -161,8 +161,9 @@
               "eventId": "evt_FYN18XFSQPWVVD1J6M7YHMYG28",
               "payloadSchema": [
                 {
-                  "name": "pid",
-                  "type": "number"
+                  "name": "value",
+                  "type": "object",
+                  "properties": [{ "name": "pid", "type": "number" }]
                 }
               ],
               "scope": "internal"
@@ -238,8 +239,9 @@
                 "name": "Sleeper Started",
                 "payloadSchema": [
                   {
-                    "name": "pid",
-                    "type": "number"
+                    "name": "value",
+                    "type": "object",
+                    "properties": [{ "name": "pid", "type": "number" }]
                   }
                 ]
               },
@@ -337,7 +339,7 @@
                 "effects": [
                   [
                     "os/wait",
-                    "@payload.pid",
+                    "@payload.value.pid",
                     {
                       "emit": {
                         "failure": "SLEEP_FAILED",

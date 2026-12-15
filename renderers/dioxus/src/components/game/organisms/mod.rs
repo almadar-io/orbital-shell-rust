@@ -1,1 +1,0 @@
-//! game organisms renderers.

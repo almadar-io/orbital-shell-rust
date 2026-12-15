@@ -12,6 +12,7 @@ use crate::recurse;
 use crate::registry::DioxusPatternRegistry;
 use crate::renderer::{DioxusView, EventSink, NavigationSink};
 use dioxus::prelude::*;
+use orbital_core::client::client_kernel::ClientIn;
 use orbital_core::client::helpers::{resolve_row_set_markers, SlotContent};
 use orbital_core::runtime::theme::resolve_preset_key;
 use orbital_core::{slot_role, SlotRole, ThemeMode, ThemePresets, Value, ValueMap};
@@ -43,173 +44,88 @@ fn bump(mut version: Signal<u32>) {
 }
 
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-fn remote_mount(version: Signal<u32>) {
-    let begun = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        kernel.open_feed();
-        match state.core.begin_mount_page() {
-            Ok(begun) => Some((kernel, begun)),
-            Err(error) => {
-                tracing::error!(target: "almadar::client", %error, "remote mount refused");
-                state.core.fail_mount(error.to_string());
-                state.core.status_message = Some((format!("Error: {error}"), true));
-                None
+fn pump(version: Signal<u32>) {
+    for _ in 0..8 {
+        let (calls, bridge, painted, queued, sign_in) = APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(state) = borrow.as_mut() else {
+                return (Vec::new(), None, false, false, None);
+            };
+            let calls = state.core.run();
+            let sign_in = state.core.sign_in.take();
+            let events = std::mem::take(&mut state.core.pending_events);
+            let queued = !events.is_empty();
+            for (event, origin, payload) in events {
+                state.core.post_control(&event, origin.as_deref(), payload);
+            }
+            (calls, state.core.bridge(), state.core.take_painted(), queued, sign_in)
+        });
+        if painted {
+            bump(version);
+        }
+        if let Some(return_to) = sign_in {
+            tracing::info!(target: "almadar::client", ?return_to, "the program opened the host's sign-in screen");
+            #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+            desktop_port_sign_in(version);
+            #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
+            tracing::error!(target: "almadar::client", "this host has no sign-in");
+        }
+        if let Some(bridge) = bridge {
+            for call in calls {
+                let bridge = bridge.clone();
+                spawn_server_leg(
+                    move || call.call(bridge.as_ref()),
+                    move |answer| {
+                        APP.with(|cell| {
+                            if let Some(state) = cell.borrow_mut().as_mut() {
+                                state.core.answer(answer);
+                            }
+                        });
+                        pump(version);
+                    },
+                );
             }
         }
-    });
-    let Some((kernel, begun)) = begun else { return };
-    let awaiting = if begun.has_legs() {
-        APP.with(|cell| {
-            cell.borrow_mut().as_mut().and_then(|state| {
-                state
-                    .core
-                    .begin_awaiting(&begun.awaiting(), web_time::Instant::now())
-            })
-        })
-    } else {
-        None
-    };
-    bump(version);
-    tracing::info!(target: "almadar::client", server_legs = begun.has_legs(), "remote mount begun");
-    remote_followups(version);
-    if !begun.has_legs() {
-        APP.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_mut() {
-                state.core.finish_mount_page(begun.settle(&kernel));
-            }
-        });
-        bump(version);
-        remote_followups(version);
-        return;
+        if !queued {
+            break;
+        }
     }
-    spawn_server_leg(
-        move || begun.settle(&kernel),
-        move |result| {
-            if let Err(error) = &result {
-                tracing::error!(target: "almadar::client", %error, "remote mount failed");
-            }
-            if let Ok(response) = &result {
-                tracing::info!(target: "almadar::client", success = response.success, emitted = response.emitted_events.len(), paints = response.client_effects_by_trait.as_ref().map_or(0, Vec::len), "remote mount settled");
-            }
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Some(token) = awaiting {
-                        state.core.end_awaiting(token);
-                    }
-                    state.core.finish_mount_page(result);
-                }
-            });
-            bump(version);
-            remote_followups(version);
-        },
-    );
+}
+
+#[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+fn remote_mount(version: Signal<u32>) {
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.core.start(None);
+        }
+    });
+    tracing::info!(target: "almadar::client", "remote mount begun");
+    pump(version);
 }
 
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 fn remote_control(event: String, source: Option<String>, payload: Value, version: Signal<u32>) {
-    let begun = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        match state.core.begin_control(&event, source.as_deref(), payload) {
-            Ok(begun) => Some((kernel, begun)),
-            Err(error) => {
-                tracing::error!(target: "almadar::client", %error, "remote control refused");
-                state.core.status_message = Some((format!("Error: {error}"), true));
-                None
-            }
-        }
+    let posted = APP.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|state| state.core.post_control(&event, source.as_deref(), payload))
     });
-    let Some((kernel, begun)) = begun else { return };
-    let awaiting = if begun.has_legs() {
-        APP.with(|cell| {
-            cell.borrow_mut().as_mut().and_then(|state| {
-                state
-                    .core
-                    .begin_awaiting(begun.awaiting(), web_time::Instant::now())
-            })
-        })
-    } else {
-        None
-    };
-    bump(version);
-    remote_followups(version);
-    if !begun.has_legs() {
-        APP.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_mut() {
-                state.core.finish_control(&begun, kernel.settle(&begun));
-            }
-        });
-        remote_followups(version);
+    if posted.is_none() {
+        tracing::error!(target: "almadar::client", %event, "remote control refused: no circuit");
         return;
     }
-    spawn_server_leg(
-        move || {
-            let result = kernel.settle(&begun);
-            (begun, result)
-        },
-        move |(begun, result)| {
-            if let Err(error) = &result {
-                tracing::error!(target: "almadar::client", %error, "remote control failed");
-            }
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Some(token) = awaiting {
-                        state.core.end_awaiting(token);
-                    }
-                    state.core.finish_control(&begun, result);
-                }
-            });
-            bump(version);
-            remote_followups(version);
-        },
-    );
-}
-
-#[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-fn remote_followups(version: Signal<u32>) {
-    if REMOTE_PUMPING.with(|pumping| pumping.replace(true)) {
-        return;
-    }
-    for _ in 0..8 {
-        let (navigate, events) = APP.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let Some(state) = borrow.as_mut() else {
-                return (false, Vec::new());
-            };
-            (
-                state.core.needs_page_mount(),
-                std::mem::take(&mut state.core.pending_events),
-            )
-        });
-        if !navigate && events.is_empty() {
-            break;
-        }
-        tracing::info!(target: "almadar::client", navigate, events = events.len(), "remote followups");
-        if navigate {
-            remote_mount(version);
-        }
-        for (event, source, payload) in events {
-            remote_control(event, source, payload, version);
-        }
-    }
-    REMOTE_PUMPING.with(|pumping| pumping.set(false));
+    pump(version);
 }
 
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 fn remote_frame(version: Signal<u32>) {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     mobile_identity_events(version);
-    let heard = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        borrow.as_mut().is_some_and(|state| state.core.drain_host_feed())
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.core.wake_if_due();
+        }
     });
-    if heard {
-        bump(version);
-        remote_followups(version);
-    }
     if APP.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -217,57 +133,7 @@ fn remote_frame(version: Signal<u32>) {
     }) {
         bump(version);
     }
-    let begun = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        match state.core.begin_frame() {
-            Ok(Some(begun)) => Some((kernel, begun)),
-            Ok(None) => None,
-            Err(error) => {
-                state.core.finish_frame(Err(error));
-                None
-            }
-        }
-    });
-    let Some((kernel, begun)) = begun else { return };
-    let awaiting = if begun.has_legs() {
-        APP.with(|cell| {
-            cell.borrow_mut().as_mut().and_then(|state| {
-                state
-                    .core
-                    .begin_awaiting(&begun.awaiting(), web_time::Instant::now())
-            })
-        })
-    } else {
-        None
-    };
-    bump(version);
-    remote_followups(version);
-    if !begun.has_legs() {
-        APP.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_mut() {
-                state.core.finish_frame(kernel.settle_frame(&begun));
-            }
-        });
-        remote_followups(version);
-        return;
-    }
-    spawn_server_leg(
-        move || kernel.settle_frame(&begun),
-        move |result| {
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Some(token) = awaiting {
-                        state.core.end_awaiting(token);
-                    }
-                    state.core.finish_frame(result);
-                }
-            });
-            bump(version);
-            remote_followups(version);
-        },
-    );
+    pump(version);
 }
 
 /// Everything a running Dioxus Orbital app needs: the shared circuit and the
@@ -296,7 +162,7 @@ std::thread_local! {
     /// on web, where CSS arrives via `<link>` in the preview HTML instead.
     pub static CSS_TEXT: RefCell<Vec<String>> = RefCell::new(Vec::new());
     /// Active design-system theme (`@almadar/ui` `[data-theme="…"]` blocks in
-    /// the generated preset stylesheet). `None` uses the web shell's wireframe-light default.
+    /// the generated preset stylesheet). `None` paints the theme the kernel resolves.
     /// Read by the root `App`
     /// component into the `data-theme` attribute.
     pub static THEME: RefCell<Option<String>> = RefCell::new(None);
@@ -376,94 +242,578 @@ fn painted_trait_content_at(core: &ClientCore, now: web_time::Instant) -> ValueM
 }
 
 /// Why this host could not answer an ask, as the failure route's `kind` and `error` (EXEC-DIST-13).
-#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+#[derive(Debug)]
 pub(crate) struct HostAskFailure {
     pub kind: &'static str,
     pub error: String,
 }
 
+/// What a host answers an ask with: the value its raw I/O produced, or the refusal and why (EXEC-DIST-13).
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+pub(crate) type HostAnswer = Result<Value, HostAskFailure>;
+
+/// An ask waiting on this host's answer. A relayed one is a guest's ask arriving inside `program/host-ask`: it carries
+/// the inner op and args, and its answer settles the outer ask as the relay's `{ answer }`.
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+pub(crate) struct Reply {
+    ask: orbital_core::client::client_core::PendingHostAsk,
+    relayed_from: Option<String>,
+}
+
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+impl std::ops::Deref for Reply {
+    type Target = orbital_core::client::client_core::PendingHostAsk;
+    fn deref(&self) -> &Self::Target {
+        &self.ask
+    }
+}
+
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+impl From<orbital_core::client::client_core::PendingHostAsk> for Reply {
+    fn from(ask: orbital_core::client::client_core::PendingHostAsk) -> Self {
+        Self { ask, relayed_from: None }
+    }
+}
+
+/// Tells the mounted client kernel a host ask finished (`ClientIn::HostAsked`); what it means is the kernel's call (EXEC-IDENTITY-4).
+pub fn report_host_asked(op: &str, succeeded: bool) {
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.core.post(ClientIn::HostAsked { op: op.to_string(), succeeded });
+        }
+    });
+}
+
 /// Settle one of the kernel's asks with this host's answer: base's one route (`host_ask_route`) picks the event and
 /// payload, and the return runs as an ordinary client dispatch.
 #[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
-fn answer_host_ask(
-    ask: orbital_core::client::client_core::PendingHostAsk,
-    answer: Result<Value, HostAskFailure>,
-    version: Signal<u32>,
-) {
+fn answer_host_ask(ask: impl Into<Reply>, answer: HostAnswer, version: Signal<u32>) {
     use orbital_core::client::client_core::{host_ask_route, HostAskOutcome};
+    let Reply { mut ask, relayed_from } = ask.into();
+    let answer = match relayed_from {
+        Some(outer_op) => {
+            let inner = match answer {
+                Err(failure) if failure.kind == "unprovided" => None,
+                other => Some(other),
+            };
+            let wrapped = relay_answer(&ask.op, inner);
+            ask.op = outer_op;
+            Ok(wrapped)
+        }
+        None => answer,
+    };
     if let Err(error) = &answer {
         tracing::error!(op = %ask.op, source_trait = %ask.source_trait, kind = error.kind, message = %error.error, "native host ask failed");
     }
+    let succeeded = answer.is_ok();
+    report_host_asked(&ask.op, succeeded);
     let Some(completion) = ask.completion else {
+        APP.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.core.run_blocking();
+            }
+        });
+        bump(version);
         return;
     };
     let outcome = match answer {
         Ok(ok) => HostAskOutcome::Ok { ok },
+        Err(error) if error.kind == "unprovided" => HostAskOutcome::Unprovided { unprovided: ask.op.clone() },
         Err(error) => HostAskOutcome::Refused { error: error.error, kind: error.kind.to_string() },
     };
     let Some((event, payload)) = host_ask_route(&completion, &outcome) else { return };
-    let begun = APP.with(|cell| {
+    let posted = APP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let state = borrow.as_mut()?;
-        let kernel = state.core.client_kernel.clone()?;
-        match state
-            .core
-            .begin_host_completion(&completion, &event, payload)
-        {
-            Ok(begun) => Some((kernel, begun, state.remote)),
-            Err(error) => {
-                tracing::error!(%error, op = %ask.op, "host-ask return refused");
-                None
-            }
-        }
+        let number = state.core.post_host_completion(&completion, &event, payload)?;
+        Some((number, state.remote))
     });
-    let Some((kernel, begun, remote)) = begun else {
+    let Some((_, remote)) = posted else {
+        tracing::error!(op = %ask.op, "host-ask return refused: no circuit");
         return;
     };
-    bump(version);
     #[cfg(feature = "native-http")]
-    if remote && begun.has_legs() {
-        spawn_server_leg(
-            move || {
-                let result = kernel.settle(&begun);
-                (begun, result)
-            },
-            move |(begun, result)| {
-                APP.with(|cell| {
-                    if let Some(state) = cell.borrow_mut().as_mut() {
-                        state.core.finish_control(&begun, result);
-                    }
-                });
-                bump(version);
-                remote_followups(version);
-            },
-        );
+    if remote {
+        pump(version);
         return;
     }
     #[cfg(not(feature = "native-http"))]
     let _ = remote;
-    let result = kernel.settle(&begun);
     APP.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
-            state.core.finish_control(&begun, result);
+            state.core.run_blocking();
         }
     });
     bump(version);
-    #[cfg(feature = "native-http")]
-    remote_followups(version);
+}
+
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn invalid(error: &str) -> HostAskFailure {
+    HostAskFailure { kind: "invalid", error: error.to_string() }
+}
+
+/// The text of a base64 `data:` URL, which is the bytes the picked file holds; `None` for any other text.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn base64_data_url_body(content: &str) -> Option<&str> {
+    let (head, body) = content.strip_prefix("data:")?.split_once(',')?;
+    if !head.ends_with(";base64") {
+        return None;
+    }
+    let digits = body.trim_end_matches('=');
+    let padding = body.len() - digits.len();
+    (padding <= 2 && digits.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')).then_some(body)
+}
+
+/// `browser/read-file`: the bytes of a picked file value as the standard base64 of its data-URL content, `{ data, name,
+/// size, type }`; the host reads nothing else and does not interpret the content.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn read_file(args: &[Value]) -> Result<Value, HostAskFailure> {
+    let [file] = args else {
+        return Err(invalid("browser/read-file takes one picked file value"));
+    };
+    let Some(file) = file.as_object() else {
+        return Err(invalid("browser/read-file takes one picked file value"));
+    };
+    let text = |field: &str| file.get(field).and_then(Value::as_str).map(str::to_string);
+    let size = file.get("size").map(orbital_core::client::helpers::to_json).filter(serde_json::Value::is_number);
+    let (Some(name), Some(size), Some(kind), Some(content)) = (text("name"), size, text("type"), text("content")) else {
+        return Err(invalid("browser/read-file: the value is not a picked file (name, size, type and content)"));
+    };
+    let Some(data) = base64_data_url_body(&content) else {
+        return Err(HostAskFailure {
+            kind: "unavailable",
+            error: "browser/read-file: the file content is not a base64 data URL, so it holds no bytes".to_string(),
+        });
+    };
+    Ok(orbital_core::client::helpers::from_json(
+        serde_json::json!({ "data": data, "name": name, "size": size, "type": kind }),
+    ))
+}
+
+/// The file types `browser/open-file-picker` knows by extension: the picked file's `type` and what an `accept` token
+/// names. A file whose extension is not here has the browser's default type.
+const FILE_TYPES: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("svg", "image/svg+xml"),
+    ("wav", "audio/wav"),
+    ("mp3", "audio/mpeg"),
+    ("ogg", "audio/ogg"),
+    ("flac", "audio/flac"),
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+    ("pdf", "application/pdf"),
+    ("json", "application/json"),
+    ("zip", "application/zip"),
+    ("txt", "text/plain"),
+    ("csv", "text/csv"),
+    ("md", "text/markdown"),
+    ("html", "text/html"),
+];
+
+/// What `browser/open-file-picker` asked for: more than one file, and the extensions its `accept` names.
+#[derive(Debug)]
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+struct PickerRequest {
+    multiple: bool,
+    extensions: Vec<&'static str>,
+}
+
+/// One picked file as the dialog answered it.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+struct PickedBytes {
+    name: String,
+    size: u64,
+    /// Absent when the file's metadata could not be read.
+    last_modified: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+/// The options of `browser/open-file-picker`, checked as the web host checks them: at most one object of `multiple`
+/// (true or false) and `accept` (one text of types). An `accept` token is an extension (`.png`), an exact type or a
+/// `type/*` family; a token naming nothing this host knows adds no extension,
+/// and an `accept` that names only such tokens is refused rather than widened to every file. `*/*` is every file.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn parse_picker_request(args: &[serde_json::Value]) -> Result<PickerRequest, String> {
+    if args.len() > 1 {
+        return Err("browser/open-file-picker takes at most one options object".to_string());
+    }
+    let options = match args.first() {
+        None | Some(serde_json::Value::Null) => return Ok(PickerRequest { multiple: false, extensions: Vec::new() }),
+        Some(serde_json::Value::Object(options)) => options,
+        Some(_) => return Err("browser/open-file-picker: options is an object { multiple?, accept? }".to_string()),
+    };
+    let multiple = match options.get("multiple") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(multiple)) => *multiple,
+        Some(_) => return Err("browser/open-file-picker: multiple is true or false".to_string()),
+    };
+    let accept = match options.get("accept") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(accept)) => accept.as_str(),
+        Some(_) => return Err("browser/open-file-picker: accept is one text of types, such as \"image/*\"".to_string()),
+    };
+    let mut extensions: Vec<&'static str> = Vec::new();
+    for token in accept.split(',').map(str::trim).filter(|token| !token.is_empty()) {
+        for (extension, kind) in FILE_TYPES {
+            let named = match token.strip_prefix('.') {
+                Some(wanted) => wanted.eq_ignore_ascii_case(extension),
+                None => match token.strip_suffix("/*") {
+                    Some(family) => kind.split('/').next() == Some(family),
+                    None => token.eq_ignore_ascii_case(kind),
+                },
+            };
+            if named && !extensions.contains(extension) {
+                extensions.push(extension);
+            }
+        }
+    }
+    let tokens: Vec<&str> = accept.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
+    if tokens.contains(&"*/*") {
+        extensions.clear();
+    } else if extensions.is_empty() && !tokens.is_empty() {
+        return Err(format!("browser/open-file-picker: this host knows no file type that `{accept}` names"));
+    }
+    Ok(PickerRequest { multiple, extensions })
+}
+
+/// The standard base64 of `bytes`, padded.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn base64_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        for position in 0..4 {
+            if position <= chunk.len() {
+                out.push(char::from(DIGITS[((group >> (18 - 6 * position)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `browser/open-file-picker`'s answer, as the web host answers it: `{ result: { files } }`, each file with its name,
+/// size, type (by extension), last-modified milliseconds and its bytes as a base64 data URL.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn picked_files_answer(files: &[PickedBytes]) -> Value {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|file| {
+            let extension = file.name.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+            let kind = FILE_TYPES
+                .iter()
+                .find(|(known, _)| Some(*known) == extension.as_deref())
+                .map_or("application/octet-stream", |(_, kind)| kind);
+            let mut picked = serde_json::json!({
+                "name": file.name,
+                "size": file.size,
+                "type": kind,
+                "content": format!("data:{kind};base64,{}", base64_encode(&file.bytes)),
+            });
+            if let Some(last_modified) = file.last_modified {
+                picked["lastModified"] = serde_json::json!(last_modified);
+            }
+            picked
+        })
+        .collect();
+    orbital_core::client::helpers::from_json(serde_json::json!({ "result": { "files": files } }))
+}
+
+/// `browser/open-file-picker` on the desktop host: the OS file dialog; closing it answers `cancelled`, as the web does.
+#[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+fn desktop_file_picker_ask(ask: Reply, version: Signal<u32>) {
+    let args: Vec<serde_json::Value> = ask.args.iter().map(orbital_core::client::helpers::to_json).collect();
+    let request = match parse_picker_request(&args) {
+        Ok(request) => request,
+        Err(error) => return answer_host_ask(ask, Err(invalid(&error)), version),
+    };
+    spawn(async move {
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if !request.extensions.is_empty() {
+            dialog = dialog.add_filter("accepted files", &request.extensions);
+        }
+        let handles = if request.multiple { dialog.pick_files().await } else { dialog.pick_file().await.map(|handle| vec![handle]) };
+        let Some(handles) = handles.filter(|handles| !handles.is_empty()) else {
+            let error = HostAskFailure { kind: "cancelled", error: "the file picker was closed".to_string() };
+            return answer_host_ask(ask, Err(error), version);
+        };
+        let mut picked = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let name = handle.file_name();
+            let bytes = handle.read().await;
+            let last_modified = std::fs::metadata(handle.path())
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|since| u64::try_from(since.as_millis()).ok());
+            picked.push(PickedBytes { size: bytes.len() as u64, name, last_modified, bytes });
+        }
+        answer_host_ask(ask, Ok(picked_files_answer(&picked)), version);
+    });
+}
+
+/// The inner ask of a `program/host-ask` relay: a guest's client ask, written as text by the guest's kernel.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn parse_relayed_ask(args: &[Value]) -> Result<(String, Vec<Value>), HostAskFailure> {
+    let [text] = args else {
+        return Err(invalid("program/host-ask takes the ask text a guest wrote"));
+    };
+    let Some(text) = text.as_str() else {
+        return Err(invalid("program/host-ask takes the ask text a guest wrote"));
+    };
+    let not_a_guest_ask = || invalid("program/host-ask: the ask is not one a guest wrote");
+    let serde_json::Value::Object(ask) = serde_json::from_str::<serde_json::Value>(text).map_err(|_| not_a_guest_ask())? else {
+        return Err(not_a_guest_ask());
+    };
+    let Some(op) = ask.get("op").and_then(serde_json::Value::as_str).filter(|op| *op != "program/host-ask") else {
+        return Err(not_a_guest_ask());
+    };
+    let inner_args = match ask.get("args") {
+        Some(serde_json::Value::Array(items)) => items.iter().cloned().map(orbital_core::client::helpers::from_json).collect(),
+        _ => Vec::new(),
+    };
+    Ok((op.to_string(), inner_args))
+}
+
+/// The asks this host answers on the spot, the same answer whether a trait asked directly or a viewer relays a guest's
+/// ask; `None` when the op needs the platform or is not this host's.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn answer_on_the_spot(op: &str, args: &[Value]) -> Option<Result<Value, HostAskFailure>> {
+    if op == "host/ask" {
+        return contract_answer(args);
+    }
+    (op == "browser/read-file").then(|| read_file(args))
+}
+
+/// The platform opener: the system browser on a desktop, `ACTION_VIEW` on Android, `openURL` on iOS.
+#[cfg(all(any(feature = "native", feature = "native-sign-in"), not(target_arch = "wasm32")))]
+fn open_external(address: &str) -> Result<(), String> {
+    webbrowser::open(address).map_err(|error| error.to_string())
+}
+
+#[cfg(not(all(any(feature = "native", feature = "native-sign-in"), not(target_arch = "wasm32"))))]
+fn open_external(_address: &str) -> Result<(), String> {
+    Err("this build has no platform opener".to_string())
+}
+
+/// The text field a contract's payload must carry; a payload without it is `invalid`.
+#[cfg_attr(not(any(feature = "native", feature = "native-sign-in", feature = "native-clipboard")), allow(dead_code))]
+fn contract_text<'a>(args: &'a [Value], field: &str) -> Result<&'a str, HostAskFailure> {
+    args.get(1)
+        .and_then(Value::as_object)
+        .and_then(|fields| fields.get(field))
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(&format!("host/ask: the payload carries no `{field}` text")))
+}
+
+/// The generic `host/ask` (EXEC-DIST-13b) answered by contract name with this host's raw I/O: `OpenExternalUrl` opens the
+/// system browser. A contract this host has no I/O for is `None`, which the caller settles as `unprovided`.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn contract_answer(args: &[Value]) -> Option<Result<Value, HostAskFailure>> {
+    #[cfg(all(any(feature = "native", feature = "native-sign-in"), not(target_arch = "wasm32")))]
+    if args.first().and_then(Value::as_str) == Some("OpenExternalUrl") {
+        return Some(contract_text(args, "url").and_then(|url| match open_external(url) {
+            Ok(()) => Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "opened": true }))),
+            Err(error) => Err(HostAskFailure { kind: "unavailable", error }),
+        }));
+    }
+    #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+    if args.first().and_then(Value::as_str) == Some("ClipboardWrite") {
+        return Some(contract_text(args, "text").and_then(clipboard_write).map(|()| orbital_core::client::helpers::from_json(serde_json::json!({ "written": true }))));
+    }
+    let _ = args;
+    None
+}
+
+/// The text `browser/clipboard-write` carries: its one argument.
+#[cfg_attr(not(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))), allow(dead_code))]
+fn clipboard_write_text(args: &[Value]) -> Result<&str, HostAskFailure> {
+    match args {
+        [text] => text.as_str().ok_or_else(|| invalid("browser/clipboard-write takes the text to write")),
+        _ => Err(invalid("browser/clipboard-write takes the text to write")),
+    }
+}
+
+#[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+fn clipboard_failure(error: arboard::Error) -> HostAskFailure {
+    HostAskFailure { kind: "unavailable", error: error.to_string() }
+}
+
+#[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+fn clipboard_write(text: &str) -> Result<(), HostAskFailure> {
+    arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_string())).map_err(clipboard_failure)
+}
+
+/// `browser/clipboard-read` answers `{ text }` from the system clipboard; `browser/clipboard-write` writes its text
+/// there and answers `{ text }`.
+#[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+fn clipboard_answer(op: &str, args: &[Value]) -> Result<Value, HostAskFailure> {
+    let text = if op == "browser/clipboard-write" {
+        let text = clipboard_write_text(args)?.to_string();
+        clipboard_write(&text)?;
+        text
+    } else {
+        arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()).map_err(clipboard_failure)?
+    };
+    Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "text": text })))
+}
+
+/// Where this host answers an ask, by op name: the one table the host-ask loop reads.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostAskRoute {
+    Relay,
+    OnTheSpot,
+    #[cfg(feature = "native-audio")]
+    Audio,
+    #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+    FilePicker,
+    #[cfg(any(
+        all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))),
+        all(any(target_os = "android", target_os = "ios"), feature = "native-http")
+    ))]
+    Identity,
+    /// A browser or device capability this host has no I/O for: refused as `unavailable`, with this reason.
+    Refused(&'static str),
+    #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+    Clipboard,
+    Unanswered,
+}
+
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn route_of(op: &str) -> HostAskRoute {
+    match op {
+        "program/host-ask" => HostAskRoute::Relay,
+        "host/ask" | "browser/read-file" => HostAskRoute::OnTheSpot,
+        #[cfg(feature = "native-audio")]
+        _ if op.starts_with("audio/") => HostAskRoute::Audio,
+        #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+        "browser/open-file-picker" => HostAskRoute::FilePicker,
+        #[cfg(any(
+            all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))),
+            all(any(target_os = "android", target_os = "ios"), feature = "native-http")
+        ))]
+        "auth/sign-in" | "auth/sign-out" => HostAskRoute::Identity,
+        #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+        "browser/clipboard-read" | "browser/clipboard-write" => HostAskRoute::Clipboard,
+        #[cfg(not(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))))]
+        "browser/clipboard-read" | "browser/clipboard-write" => {
+            HostAskRoute::Refused("this desktop build links no clipboard: add `arboard` under a `native-clipboard` feature")
+        }
+        _ if op.starts_with("browser/tab-") => HostAskRoute::Refused("browser tabs belong to a browser host: the desktop host has none"),
+        "browser/geolocation-current" => HostAskRoute::Refused("the desktop host has no location source"),
+        "browser/camera-capture" => HostAskRoute::Refused("the desktop host has no camera capture"),
+        "browser/push-subscribe" => HostAskRoute::Refused("the desktop host has no push service"),
+        "browser/scan-code" => HostAskRoute::Refused("the desktop host has no code scanner"),
+        "browser/beacon" => HostAskRoute::Refused("the desktop host has no page unload beacon"),
+        "browser/embed" => HostAskRoute::Refused("the desktop host has no embedded browser frame"),
+        "browser/page-facts" => HostAskRoute::Refused("the desktop host has no browser page to read facts from"),
+        "browser/prompt" => HostAskRoute::Refused("the desktop host has no browser prompt dialog"),
+        "auth/consent" => HostAskRoute::Refused("the desktop host has no consent surface: consent is a browser page"),
+        "os/audio-in" => HostAskRoute::Refused("the desktop host has no audio input capture"),
+        "os/video-decode" => HostAskRoute::Refused("the desktop host has no video decoder"),
+        "os/video-feed" => HostAskRoute::Refused("the desktop host has no video feed"),
+        _ => HostAskRoute::Unanswered,
+    }
+}
+
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn unanswered(op: &str) -> HostAskFailure {
+    HostAskFailure {
+        kind: if op == "host/ask" { "unprovided" } else { "unavailable" },
+        error: format!("native host has no action for host-ask `{op}`"),
+    }
+}
+
+/// What `program/host-ask` answers: `{ answer }`, the inner ask's outcome written as text (`{ ok }`, `{ error, kind }`,
+/// or `{ unprovided }` naming an op this host has no action for), which the guest's opener returns into the guest.
+#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
+fn relay_answer(op: &str, inner: Option<Result<Value, HostAskFailure>>) -> Value {
+    let outcome = match inner {
+        Some(Ok(ok)) => serde_json::json!({ "ok": orbital_core::client::helpers::to_json(&ok) }),
+        Some(Err(failure)) => serde_json::json!({ "error": failure.error, "kind": failure.kind }),
+        None => serde_json::json!({ "unprovided": op }),
+    };
+    orbital_core::client::helpers::from_json(serde_json::json!({ "answer": outcome.to_string() }))
+}
+
+/// `program/host-ask`: the inner ask goes through this host's own answer path, unchanged; its answer settles the outer
+/// ask as `{ answer }`. An op this host has no route for is `unprovided`.
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+fn relay_host_ask(ask: Reply, version: Signal<u32>) {
+    let (op, args) = match parse_relayed_ask(&ask.args) {
+        Ok(inner) => inner,
+        Err(error) => return answer_host_ask(ask, Err(error), version),
+    };
+    if route_of(&op) == HostAskRoute::Unanswered {
+        return answer_host_ask(ask, Ok(relay_answer(&op, None)), version);
+    }
+    let Reply { ask, .. } = ask;
+    let outer_op = ask.op.clone();
+    let inner = orbital_core::client::client_core::PendingHostAsk { source_trait: ask.source_trait, op, args, completion: ask.completion };
+    dispatch_host_ask(Reply { ask: inner, relayed_from: Some(outer_op) }, version);
+}
+
+/// Answer one ask by its route: the one table [`route_of`] names, whether a trait asked directly or a viewer relays.
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+fn dispatch_host_ask(ask: Reply, version: Signal<u32>) {
+    match route_of(&ask.op) {
+        HostAskRoute::Relay => relay_host_ask(ask, version),
+        HostAskRoute::OnTheSpot => {
+            let result = answer_on_the_spot(&ask.op, &ask.args).unwrap_or_else(|| Err(unanswered(&ask.op)));
+            answer_host_ask(ask, result, version);
+        }
+        #[cfg(feature = "native-audio")]
+        HostAskRoute::Audio => {
+            let answer = crate::audio::host_ask(ask.source_trait.clone(), ask.op.clone(), ask.args.clone());
+            spawn(async move {
+                let result = answer.await.unwrap_or_else(|_| {
+                    Err(crate::audio::AudioFailure {
+                        kind: "unavailable",
+                        error: "native audio worker stopped before answering".into(),
+                    })
+                });
+                let result = result.map_err(|failure| HostAskFailure { kind: failure.kind, error: failure.error });
+                answer_host_ask(ask, result, version);
+            });
+        }
+        #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+        HostAskRoute::FilePicker => desktop_file_picker_ask(ask, version),
+        #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+        HostAskRoute::Identity => desktop_identity_ask(ask, version),
+        #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
+        HostAskRoute::Identity => mobile_identity_ask(ask, version),
+        #[cfg(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+        HostAskRoute::Clipboard => {
+            let result = clipboard_answer(&ask.op, &ask.args);
+            answer_host_ask(ask, result, version);
+        }
+        HostAskRoute::Refused(reason) => answer_host_ask(ask, Err(HostAskFailure { kind: "unavailable", error: reason.to_string() }), version),
+        HostAskRoute::Unanswered => {
+            let error = unanswered(&ask.op);
+            answer_host_ask(ask, Err(error), version);
+        }
+    }
 }
 
 /// `auth/sign-in { method: google }` and `auth/sign-out` on the desktop host: the browser hand-off and the keychain
 /// (`sign_in::desktop`); the token goes to the transport's bearer slot and never to the program.
 #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
-fn desktop_identity_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+fn desktop_identity_ask(ask: Reply, version: Signal<u32>) {
     use crate::sign_in::desktop;
     let Some(site) = desktop::site().map(str::to_string) else {
         let error = HostAskFailure { kind: "unavailable", error: "this desktop app was started with no --sign-in-site".into() };
         return answer_host_ask(ask, Err(error), version);
     };
-    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.client_kernel.clone())) else {
-        let error = HostAskFailure { kind: "unavailable", error: "no client kernel to sign in".into() };
+    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge())) else {
+        let error = HostAskFailure { kind: "unavailable", error: "no server bridge to sign in".into() };
         return answer_host_ask(ask, Err(error), version);
     };
     if ask.op == "auth/sign-out" {
@@ -495,6 +845,55 @@ fn desktop_identity_ask(ask: orbital_core::client::client_core::PendingHostAsk, 
     );
 }
 
+#[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+std::thread_local! {
+    static PORT_SIGN_IN_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The kernel's port opened the host's own sign-in screen (`ClientCore.sign_in`): run the desktop browser sign-in once,
+/// then tell the port the credential is held (it opens the page the viewer was sent from), and pump.
+#[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+fn desktop_port_sign_in(version: Signal<u32>) {
+    use crate::sign_in::desktop;
+    if PORT_SIGN_IN_OPEN.with(|open| open.replace(true)) {
+        return;
+    }
+    let Some(site) = desktop::site().map(str::to_string) else {
+        PORT_SIGN_IN_OPEN.with(|open| open.set(false));
+        tracing::error!(target: "almadar::client", "sign-in: this desktop app was started with no --sign-in-site");
+        return;
+    };
+    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge())) else {
+        PORT_SIGN_IN_OPEN.with(|open| open.set(false));
+        tracing::error!(target: "almadar::client", "sign-in: no server bridge to sign in");
+        return;
+    };
+    spawn_server_leg(
+        move || desktop::sign_in(&site).map(|signed| (site, signed)),
+        move |result| {
+            PORT_SIGN_IN_OPEN.with(|open| open.set(false));
+            match result {
+                Ok((site, (_viewer, tokens))) => {
+                    kernel.set_bearer(Some(tokens.id_token.clone()));
+                    if let Err(error) = desktop::remember(&site, &tokens.refresh_token) {
+                        tracing::error!(%error, "sign-in: the refresh token was not kept; the next launch signs in again");
+                    }
+                    let flag = desktop::signed_in();
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    desktop::keep_fresh(site, kernel, tokens, flag);
+                    APP.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held });
+                        }
+                    });
+                    pump(version);
+                }
+                Err(error) => tracing::error!(target: "almadar::client", %error, "sign-in: the viewer did not sign in"),
+            }
+        },
+    );
+}
+
 /// A viewer the keychain remembers is signed in again at launch, before the first mount: one renewal, then the bearer
 /// is held and kept fresh. With nothing remembered, or a renewal the provider refuses, the app starts signed out.
 #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
@@ -502,7 +901,7 @@ fn desktop_restore_sign_in() {
     use crate::sign_in::desktop;
     let Some(site) = desktop::site().map(str::to_string) else { return };
     let Some(refresh) = desktop::recall(&site) else { return };
-    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.client_kernel.clone())) else { return };
+    let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge())) else { return };
     match desktop::renew(&site, &refresh) {
         Ok(renewed) => {
             kernel.set_bearer(Some(renewed.tokens.id_token.clone()));
@@ -523,13 +922,13 @@ fn desktop_restore_sign_in() {
 #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
 std::thread_local! {
     /// The `auth/sign-in` or `auth/sign-out` ask waiting on the platform side's answer.
-    static MOBILE_IDENTITY_ASK: RefCell<Option<orbital_core::client::client_core::PendingHostAsk>> = const { RefCell::new(None) };
+    static MOBILE_IDENTITY_ASK: RefCell<Option<Reply>> = const { RefCell::new(None) };
 }
 
 /// `auth/sign-in { method: google }` and `auth/sign-out` on Android and iOS: the template's `OrbitalSignIn` answers through
 /// [`mobile_identity_events`]; a second ask while one waits is refused.
 #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
-fn mobile_identity_ask(ask: orbital_core::client::client_core::PendingHostAsk, version: Signal<u32>) {
+fn mobile_identity_ask(ask: Reply, version: Signal<u32>) {
     if MOBILE_IDENTITY_ASK.with(|cell| cell.borrow().is_some()) {
         let error = HostAskFailure { kind: "unavailable", error: "a sign-in is already in progress".into() };
         return answer_host_ask(ask, Err(error), version);
@@ -556,7 +955,7 @@ fn mobile_identity_events(version: Signal<u32>) {
     if events.is_empty() {
         return;
     }
-    let kernel = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.client_kernel.clone()));
+    let kernel = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge()));
     for event in events {
         match event {
             SignInEvent::Token(token) => {
@@ -598,12 +997,10 @@ fn effective_theme(core: &ClientCore, host_theme: Option<&str>) -> (String, Them
         );
     }
     if let Some(theme) = core.resolved_theme() {
-        if core.schema.theme.is_some() {
-            return (theme.key, theme.mode);
-        }
-        return (format!("wireframe-{}", theme.mode.as_str()), theme.mode);
+        return (theme.key, theme.mode);
     }
-    ("wireframe-light".to_string(), ThemeMode::Light)
+    let mode = ThemeMode::default();
+    (orbital_core::runtime::theme::resolve_theme_default_key(ThemePresets::installed(), mode), mode)
 }
 
 #[component]
@@ -630,7 +1027,6 @@ pub fn App() -> Element {
         .with(|cell| *cell.borrow_mut() = Some(use_callback(move |()| remote_frame(version))));
     let _tick = *version.read();
     // an `external` navigate: the address opens in the system browser and the app page stays
-    #[cfg(all(feature = "native-sign-in", not(target_arch = "wasm32")))]
     use_effect(move || {
         let _tick = *version.read();
         let opens = APP.with(|cell| {
@@ -640,8 +1036,8 @@ pub fn App() -> Element {
                 .unwrap_or_default()
         });
         for address in opens {
-            if let Err(error) = webbrowser::open(&address) {
-                tracing::warn!(target: "almadar::client", address = %address, %error, "external navigate: the system browser did not open");
+            if let Err(error) = open_external(&address) {
+                tracing::error!(target: "almadar::client", address = %address, %error, "external navigate refused: the address did not open");
             }
         }
     });
@@ -655,40 +1051,7 @@ pub fn App() -> Element {
                 .unwrap_or_default()
         });
         for ask in asks {
-            #[cfg(feature = "native-audio")]
-            if ask.op.starts_with("audio/") {
-                let answer = crate::audio::host_ask(
-                    ask.source_trait.clone(),
-                    ask.op.clone(),
-                    ask.args.clone(),
-                );
-                spawn(async move {
-                    let result = answer.await.unwrap_or_else(|_| {
-                        Err(crate::audio::AudioFailure {
-                            kind: "unavailable",
-                            error: "native audio worker stopped before answering".into(),
-                        })
-                    });
-                    let result = result.map_err(|failure| HostAskFailure { kind: failure.kind, error: failure.error });
-                    answer_host_ask(ask, result, version);
-                });
-                continue;
-            }
-            #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
-            if ask.op == "auth/sign-in" || ask.op == "auth/sign-out" {
-                desktop_identity_ask(ask, version);
-                continue;
-            }
-            #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
-            if ask.op == "auth/sign-in" || ask.op == "auth/sign-out" {
-                mobile_identity_ask(ask, version);
-                continue;
-            }
-            let error = HostAskFailure {
-                kind: "unavailable",
-                error: format!("native host has no action for host-ask `{}`", ask.op),
-            };
-            answer_host_ask(ask, Err(error), version);
+            dispatch_host_ask(ask.into(), version);
         }
     });
 
@@ -719,22 +1082,20 @@ pub fn App() -> Element {
             let Some(state) = borrow.as_mut() else {
                 return false;
             };
-            state.core.navigate_to(&path, None);
+            state.core.post(ClientIn::Navigate { path, params: None, crumb: None, replace: None });
             state.remote
         });
         #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
         if remote {
-            remote_mount(version);
+            pump(version);
             return;
         }
         #[cfg(not(all(feature = "native-http", not(target_arch = "wasm32"))))]
         let _ = remote;
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
-                if state.core.needs_page_mount() {
-                    state.core.mount_page_blocking();
-                    state.core.settle(8);
-                }
+                state.core.run_blocking();
+                state.core.settle(8);
             }
         });
         let next = version.peek().wrapping_add(1);
@@ -746,7 +1107,7 @@ pub fn App() -> Element {
             let Some(state) = borrow.as_ref() else {
                 return false;
             };
-            if state.core.client_kernel.is_none() {
+            if state.core.kernel().is_none() {
                 return false;
             }
             let host_theme = THEME.with(|theme| theme.borrow().clone());
@@ -835,7 +1196,7 @@ pub fn App() -> Element {
             viewport_width,
             canvas_theme: core.canvas_theme(),
             theme_mode: Some(theme_mode),
-            toggle_theme: core.client_kernel.as_ref().map(|_| toggle_theme),
+            toggle_theme: core.kernel().map(|_| toggle_theme),
         };
 
         let css_texts = CSS_TEXT.with(|c| c.borrow().clone());
@@ -859,13 +1220,13 @@ pub fn App() -> Element {
                     div { class: "flex min-h-full flex-1 flex-col lg:flex-row",
                         for slot_name in layout_slots.iter() {
                             div { key: "{slot_name}", class: "{slot_wrapper_class(slot_name)}", "data-slot": "{slot_name}",
-                                {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone()))))}
+                                {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| in_trait_scope(sc.source_trait.as_deref(), paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone())))))}
                                 if slot_name == "main" {
                                     if let Some(refusal) = core.circuit_fault_content() {
-                                        {paint_slot_content(registry, &refusal, &view.for_source(refusal.source_trait.clone(), source_sink.call(refusal.source_trait.clone())))}
+                                        {paint_refusal(&refusal)}
                                     }
                                     if let Some(fault) = core.mount_fault_content() {
-                                        {paint_slot_content(registry, &fault, &view.for_source(fault.source_trait.clone(), source_sink.call(fault.source_trait.clone())))}
+                                        {paint_refusal(&fault)}
                                     }
                                 }
                             }
@@ -873,7 +1234,7 @@ pub fn App() -> Element {
                     }
                     for slot_name in overlay_slots.iter() {
                         div { key: "{slot_name}", class: "{slot_wrapper_class(slot_name)}", "data-slot": "{slot_name}",
-                            {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone()))))}
+                            {keyed_slot_entries(slot_name, &painted_slot_contents_at(core, slot_name, now), |sc| in_trait_scope(sc.source_trait.as_deref(), paint_slot_content(registry, sc, &view.for_source(sc.source_trait.clone(), source_sink.call(sc.source_trait.clone())))))}
                         }
                     }
                 }
@@ -902,6 +1263,69 @@ fn paint_slot_content(
     match &content.props {
         Value::String(_) => view.render_node(registry, &content.props),
         props => registry.render_spec(props, content.entity.as_ref(), view),
+    }
+}
+
+/// `content` inside its source trait's presence wrapper: the host reports the trait on or off screen from where the
+/// wrapper's boxes lay out (the web's `TraitScopeProvider`).
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+fn in_trait_scope(source: Option<&str>, content: Element) -> Element {
+    match source {
+        Some(source) => rsx! { PresenceScope { source: source.to_string(), {content} } },
+        None => content,
+    }
+}
+
+#[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+fn in_trait_scope(_source: Option<&str>, content: Element) -> Element {
+    content
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+std::thread_local! {
+    static PRESENCE: RefCell<crate::visibility::PresenceBoxes> = RefCell::new(crate::visibility::PresenceBoxes::new());
+}
+
+/// Record one wrapper's visibility and post every trait whose on-screen state changed (`ClientCore::report_presence`).
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+fn report_presence(source: &str, id: usize, visible: Option<bool>) {
+    let rendered = PRESENCE.with(|cell| crate::visibility::note_presence(&mut cell.borrow_mut(), source, id, visible));
+    APP.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(state) = borrow.as_mut() {
+                state.core.report_presence(&rendered);
+            }
+        }
+    });
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[component]
+fn PresenceScope(source: String, children: Element) -> Element {
+    let (id, snapshot) = crate::visibility::use_visibility();
+    let watched = source.clone();
+    use_effect(move || {
+        let visible = crate::visibility::presence_of(*snapshot.read());
+        report_presence(&watched, id, visible);
+    });
+    let dropped = source.clone();
+    use_drop(move || report_presence(&dropped, id, None));
+    rsx! { div { class: "contents", "data-orbital-visibility": "{id}", {children} } }
+}
+
+/// A refused circuit or mount as the host's own notice: the kernel's title and message, never a pattern component.
+fn paint_refusal(content: &SlotContent) -> Element {
+    let text = |key: &str| {
+        content.props.as_object().and_then(|fields| fields.get(key)).and_then(Value::as_str).unwrap_or("").to_string()
+    };
+    let (title, message, test_id) = (text("title"), text("message"), text("data-testid"));
+    rsx! {
+        div { class: "p-4 text-destructive", role: "alert", "data-testid": "{test_id}",
+            if !title.is_empty() {
+                div { class: "font-semibold", "{title}" }
+            }
+            div { "{message}" }
+        }
     }
 }
 
@@ -968,7 +1392,12 @@ pub fn probe_shared_substrate() {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_layout_row, keyed_slot_entries, slot_paint_rank, slot_wrapper_class};
+    use super::{
+        answer_on_the_spot, clipboard_write_text, route_of, unanswered, HostAskRoute, in_layout_row, keyed_slot_entries, parse_relayed_ask, read_file, relay_answer, slot_paint_rank,
+        slot_wrapper_class,
+    };
+    use orbital_core::client::helpers::{from_json, to_json};
+    use serde_json::json;
     use dioxus::prelude::*;
     use dioxus_core::{Mutations, ScopeId, VirtualDom};
     use orbital_core::client::helpers::SlotContent;
@@ -1015,6 +1444,156 @@ mod tests {
     #[test]
     fn control_the_same_trait_repainting_keeps_its_subtree() {
         assert_eq!(created_after(&["LibraryPageSurface", "LibraryPageSurface"]), 1);
+    }
+
+    fn picked() -> serde_json::Value {
+        json!({ "name": "kick.wav", "size": 4, "type": "audio/wav", "content": "data:audio/wav;base64,AQIDBA==" })
+    }
+
+    fn outcome(result: Result<Value, super::HostAskFailure>) -> (Option<serde_json::Value>, Option<&'static str>) {
+        match result {
+            Ok(value) => (Some(to_json(&value)), None),
+            Err(failure) => (None, Some(failure.kind)),
+        }
+    }
+
+    fn relay_text(op: &str, args: serde_json::Value) -> Vec<Value> {
+        vec![Value::string(json!({ "op": op, "args": args, "completion": { "trait": "Clock", "success": "TICKED" } }).to_string())]
+    }
+
+    #[test]
+    fn browser_read_file_answers_the_base64_content_with_its_name_size_and_type() {
+        let (ok, _) = outcome(read_file(&[from_json(picked())]));
+        assert_eq!(ok, Some(json!({ "data": "AQIDBA==", "name": "kick.wav", "size": 4, "type": "audio/wav" })));
+    }
+
+    #[test]
+    fn control_browser_read_file_refuses_a_value_that_is_not_a_picked_file_as_invalid() {
+        let mut bad_size = picked();
+        bad_size["size"] = json!("big");
+        let mut no_content = picked();
+        no_content.as_object_mut().map(|fields| fields.remove("content"));
+        for args in [vec![], vec![from_json(picked()), from_json(picked())], vec![Value::string("kick.wav")], vec![from_json(no_content)], vec![from_json(bad_size)]] {
+            assert_eq!(outcome(read_file(&args)).1, Some("invalid"));
+        }
+    }
+
+    #[test]
+    fn control_browser_read_file_answers_unavailable_when_the_content_holds_no_bytes() {
+        let mut text = picked();
+        text["content"] = json!("plain text");
+        assert_eq!(outcome(read_file(&[from_json(text)])).1, Some("unavailable"));
+        let mut not_base64 = picked();
+        not_base64["content"] = json!("data:audio/wav;base64,AQ*DBA==");
+        assert_eq!(outcome(read_file(&[from_json(not_base64)])).1, Some("unavailable"));
+    }
+
+    fn picker_options(args: &[serde_json::Value]) -> Result<(bool, Vec<&'static str>), String> {
+        super::parse_picker_request(args).map(|request| (request.multiple, request.extensions))
+    }
+
+    #[test]
+    fn browser_open_file_picker_reads_multiple_and_accept_as_the_web_host_does() {
+        assert_eq!(picker_options(&[]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!(null)]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({})]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({ "multiple": true, "accept": ".wav,.png" })]), Ok((true, vec!["wav", "png"])));
+        assert_eq!(picker_options(&[json!({ "multiple": null, "accept": null })]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({ "accept": "audio/wav, image/png" })]), Ok((false, vec!["wav", "png"])));
+        assert_eq!(picker_options(&[json!({ "accept": "image/*" })]).map(|(_, kinds)| kinds.contains(&"png") && kinds.contains(&"jpg")), Ok(true));
+    }
+
+    #[test]
+    fn control_browser_open_file_picker_refuses_a_malformed_request_as_the_web_host_does() {
+        for args in [vec![json!({}), json!({})], vec![json!("image/*")], vec![json!({ "multiple": "yes" })], vec![json!({ "accept": 3 })]] {
+            assert!(picker_options(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn control_browser_open_file_picker_refuses_an_accept_of_only_unknown_types() {
+        for accept in [".docx", "model/*", "application/x-thing"] {
+            assert!(picker_options(&[json!({ "accept": accept })]).is_err(), "{accept}");
+        }
+        assert_eq!(picker_options(&[json!({ "accept": ".docx,.png" })]), Ok((false, vec!["png"])));
+        assert_eq!(picker_options(&[json!({ "accept": "*/*" })]), Ok((false, vec![])));
+        assert_eq!(picker_options(&[json!({ "accept": "" })]), Ok((false, vec![])));
+    }
+
+    #[test]
+    fn a_picked_file_without_metadata_states_no_last_modified() {
+        let file = super::PickedBytes { name: "a.txt".into(), size: 1, last_modified: None, bytes: vec![1] };
+        let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
+        assert!(ok.is_some_and(|answer| answer["result"]["files"][0].get("lastModified").is_none()));
+    }
+
+    #[test]
+    fn a_contract_payload_without_its_text_is_invalid() {
+        for payload in [json!({}), json!({ "url": 3 })] {
+            let args = [Value::string("OpenExternalUrl"), from_json(payload)];
+            assert_eq!(super::contract_text(&args, "url").map_err(|failure| failure.kind), Err("invalid"));
+        }
+    }
+
+    #[test]
+    fn browser_open_file_picker_answers_the_files_with_base64_data_url_content() {
+        let file = super::PickedBytes { name: "kick.wav".into(), size: 4, last_modified: Some(1700000000000), bytes: vec![1, 2, 3, 4] };
+        let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
+        assert_eq!(
+            ok,
+            Some(json!({ "result": { "files": [{ "name": "kick.wav", "size": 4, "type": "audio/wav", "lastModified": 1700000000000u64, "content": "data:audio/wav;base64,AQIDBA==" }] } }))
+        );
+    }
+
+    #[test]
+    fn a_file_of_an_unknown_extension_has_the_browsers_default_type() {
+        let file = super::PickedBytes { name: "blob.xyz".into(), size: 1, last_modified: None, bytes: vec![255] };
+        let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
+        let content = ok.and_then(|answer| answer["result"]["files"][0]["content"].as_str().map(str::to_string));
+        assert_eq!(content.as_deref(), Some("data:application/octet-stream;base64,/w=="));
+    }
+
+    #[test]
+    fn base64_encoding_pads_every_remainder() {
+        assert_eq!(super::base64_encode(b""), "");
+        assert_eq!(super::base64_encode(b"f"), "Zg==");
+        assert_eq!(super::base64_encode(b"fo"), "Zm8=");
+        assert_eq!(super::base64_encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn a_relay_of_an_answered_ask_writes_the_inner_answer_as_text() {
+        let (op, args) = parse_relayed_ask(&relay_text("browser/read-file", json!([picked()]))).expect("a guest ask");
+        let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
+        assert_eq!(
+            to_json(&answered),
+            json!({ "answer": json!({ "ok": { "data": "AQIDBA==", "name": "kick.wav", "size": 4, "type": "audio/wav" } }).to_string() })
+        );
+    }
+
+    #[test]
+    fn a_relay_of_an_inner_ask_this_host_has_no_action_for_writes_it_as_unprovided() {
+        let (op, args) = parse_relayed_ask(&relay_text("audio/clock", json!([]))).expect("a guest ask");
+        assert!(answer_on_the_spot(&op, &args).is_none());
+        assert_eq!(to_json(&relay_answer(&op, None)), json!({ "answer": json!({ "unprovided": "audio/clock" }).to_string() }));
+    }
+
+    #[test]
+    fn a_relay_writes_an_inner_refusal_as_text_so_the_guest_gets_its_failure_route() {
+        let (op, args) = parse_relayed_ask(&relay_text("browser/read-file", json!([]))).expect("a guest ask");
+        let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
+        let text = to_json(&answered)["answer"].as_str().map(str::to_string).unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("the answer is JSON text");
+        assert_eq!(parsed["kind"], json!("invalid"));
+        assert!(parsed.get("ok").is_none());
+    }
+
+    #[test]
+    fn control_a_malformed_relay_is_invalid_and_a_nested_relay_too() {
+        let nested = relay_text("program/host-ask", json!([]));
+        for args in [vec![Value::string("not json")], nested, vec![], vec![Value::string("[]")], vec![Value::Int(3)], vec![Value::string("{}")]] {
+            assert_eq!(parse_relayed_ask(&args).err().map(|failure| failure.kind), Some("invalid"));
+        }
     }
 
     #[test]
@@ -1080,5 +1659,62 @@ mod tests {
         );
         assert!(in_layout_row("sidebar") && in_layout_row("main") && in_layout_row("content"));
         assert!(!in_layout_row("modal") && !in_layout_row("floating"));
+    }
+
+    #[test]
+    fn a_non_audio_ask_is_routed_to_an_answer_and_an_unknown_one_is_refused() {
+        assert_eq!(route_of("browser/read-file"), HostAskRoute::OnTheSpot);
+        assert_eq!(route_of("host/ask"), HostAskRoute::OnTheSpot);
+        assert_eq!(route_of("program/host-ask"), HostAskRoute::Relay);
+        assert!(matches!(route_of("browser/tab-open"), HostAskRoute::Refused(_)));
+        assert!(matches!(route_of("browser/tab-watch"), HostAskRoute::Refused(_)));
+        for op in ["browser/clipboard-read", "browser/clipboard-write"] {
+            if cfg!(all(feature = "native-clipboard", not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))) {
+                assert_eq!(format!("{:?}", route_of(op)), "Clipboard", "{op} is answered from the system clipboard");
+            } else {
+                assert!(matches!(route_of(op), HostAskRoute::Refused(reason) if !reason.is_empty()), "{op} is refused with a reason");
+            }
+        }
+        for op in ["browser/geolocation-current", "browser/camera-capture", "browser/push-subscribe", "browser/scan-code"] {
+            assert!(matches!(route_of(op), HostAskRoute::Refused(reason) if !reason.is_empty()), "{op} is refused with a reason");
+        }
+        for op in ["browser/beacon", "browser/embed", "browser/page-facts", "browser/prompt", "auth/consent", "os/audio-in", "os/video-decode", "os/video-feed"] {
+            assert!(matches!(route_of(op), HostAskRoute::Refused(reason) if !reason.is_empty()), "{op} is refused with a reason");
+        }
+        assert_eq!(route_of("browser/no-such-ask"), HostAskRoute::Unanswered);
+        let args = [from_json(json!({ "name": "a.txt", "size": 1, "type": "text/plain", "content": "data:text/plain;base64,QQ==" }))];
+        assert!(answer_on_the_spot("browser/read-file", &args).is_some_and(|answer| answer.is_ok()));
+    }
+
+    #[test]
+    fn a_host_ask_contract_is_answered_by_name_and_an_unanswered_one_is_unprovided() {
+        let unknown = [from_json(json!("NoSuchContract")), from_json(json!({}))];
+        assert!(answer_on_the_spot("host/ask", &unknown).is_none(), "a contract this host has no I/O for is not answered");
+        let unprovided = to_json(&relay_answer("host/ask", None));
+        assert_eq!(unprovided["answer"], json!(json!({ "unprovided": "host/ask" }).to_string()));
+        let answered = to_json(&relay_answer("host/ask", Some(Ok(from_json(json!({ "opened": true }))))));
+        assert_eq!(answered["answer"], json!(json!({ "ok": { "opened": true } }).to_string()));
+        assert_eq!(unanswered("host/ask").kind, "unprovided");
+    }
+
+    #[test]
+    fn clipboard_write_takes_exactly_one_text_argument() {
+        assert_eq!(clipboard_write_text(&[from_json(json!("hello"))]).unwrap(), "hello");
+        assert_eq!(clipboard_write_text(&[]).unwrap_err().kind, "invalid");
+        assert_eq!(clipboard_write_text(&[from_json(json!(3))]).unwrap_err().kind, "invalid");
+        assert_eq!(clipboard_write_text(&[from_json(json!("a")), from_json(json!("b"))]).unwrap_err().kind, "invalid");
+    }
+
+    #[cfg(all(feature = "native-audio", feature = "native-http", feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+    #[test]
+    fn every_op_the_desktop_table_answers_has_a_route() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../host-asks.json")).unwrap();
+        for (op, answered) in table["answers"].as_object().unwrap() {
+            if answered == &json!(true) {
+                assert_ne!(route_of(op), HostAskRoute::Unanswered, "{op} is listed as answered but has no route");
+            } else {
+                assert_ne!(route_of(op), HostAskRoute::Unanswered, "{op} is listed as unanswered but is not refused with a reason");
+            }
+        }
     }
 }

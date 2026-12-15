@@ -492,6 +492,21 @@ pub fn emit_key(props: &Value, ctx: &mut RenderContext<'_>, event: &KeyEvent) ->
     true
 }
 
+/// The `onPointerDown` or `onHover` event (named by `prop`) and payload for a pointer at screen cell `(x, y)`;
+/// `None` when the block declares no such event or the pointer is outside `area`.
+pub fn pointer_event(props: &Value, area: Rect, prop: &str, x: u16, y: u16) -> Option<(String, Value)> {
+    let name = get_string(props, prop)?;
+    let (row, col) = pointer_cell(props, area, x, y)?;
+    Some((
+        name,
+        from_json(serde_json::json!({
+            "editorId": get_string_or(props, "editorId", ""),
+            "row": row,
+            "col": col,
+        })),
+    ))
+}
+
 /// Queues the block's `onPointerDown` or `onHover` event (named by `prop`) for a pointer at screen cell `(x, y)`.
 pub fn emit_pointer(
     props: &Value,
@@ -501,19 +516,9 @@ pub fn emit_pointer(
     x: u16,
     y: u16,
 ) -> bool {
-    let Some(name) = get_string(props, prop) else {
+    let Some((name, payload)) = pointer_event(props, area, prop, x, y) else {
         return false;
     };
-    let Some((row, col)) = pointer_cell(props, area, x, y) else {
-        return false;
-    };
-    ctx.queue_event(
-        name,
-        from_json(serde_json::json!({
-            "editorId": get_string_or(props, "editorId", ""),
-            "row": row,
-            "col": col,
-        })),
-    );
+    ctx.queue_event(name, payload);
     true
 }

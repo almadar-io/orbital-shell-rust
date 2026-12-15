@@ -10,11 +10,16 @@ pub const RUN_ENTITY: &str = orbital_core::RUNTIME_SINGLETON;
 
 /// Dispatch the mounts the kernel lists for a host start on `side` (EXEC-ENDPOINT-3); the host chooses none.
 pub fn mount_init(host: &Host, side: ProtocolSide) -> Result<(), HostError> {
+    mount_init_ran(host, side).map(|_| ())
+}
+
+/// [`mount_init`] with what the boot mounts moved.
+pub fn mount_init_ran(host: &Host, side: ProtocolSide) -> Result<orbital_core::runtime::resumable::DispatchOutcomes, HostError> {
     let seeds = host.boot_mounts(side);
-    if !seeds.is_empty() {
-        host.dispatch_mount(None, &seeds, RUN_ENTITY, orbital_core::Value::Null)?;
+    if seeds.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    host.dispatch_mount(None, None, &seeds, RUN_ENTITY, orbital_core::Value::Null)
 }
 
 /// How a run ended.
@@ -26,31 +31,79 @@ pub enum RunEnd {
     Stopped,
 }
 
-/// Keep `host` running while it has an open keyed call (a listener, a watch, a pending answer) or a pending
-/// `[background]` tick, running the due `[background]` ticks every check (EXEC-TICK-6). A message on (or the
-/// hang-up of) `stop` cancels each open call through the `cancel-call` path and ends the run.
-pub fn hold(host: &Host, stop: &std::sync::mpsc::Receiver<()>) -> RunEnd {
-    const CHECK: std::time::Duration = std::time::Duration::from_millis(50);
-    loop {
-        host.tick_pass(host.monotonic_ms(), orbital_core::Calendar::local_now());
-        if host.open_calls().is_empty() && host.kernel().pending_background_ticks().is_empty() && !host.kernel().owner_work_in_flight() {
-            return RunEnd::Idle;
+/// A request to end a run: set once, it rings every bell a [`hold`] sleeps on.
+#[derive(Clone, Default)]
+pub struct Stop(std::sync::Arc<StopState>);
+
+#[derive(Default)]
+struct StopState {
+    stopped: std::sync::atomic::AtomicBool,
+    /// The instant the run stops by itself, when one was set.
+    at: Option<std::time::Instant>,
+    bells: std::sync::Mutex<Vec<std::sync::Arc<orbital_core::HostWake>>>,
+}
+
+impl Stop {
+    /// A stop that also comes by itself `after` from now: a [`hold`] sleeps no later than it.
+    pub fn after(after: std::time::Duration) -> Self {
+        Stop(std::sync::Arc::new(StopState { at: Some(std::time::Instant::now() + after), ..StopState::default() }))
+    }
+
+    /// How long until the stop comes by itself, if it does.
+    fn left(&self) -> Option<std::time::Duration> {
+        self.0.at.map(|at| at.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    pub fn stop(&self) {
+        self.0.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        for bell in self.0.bells.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            bell.ring();
         }
-        match stop.recv_timeout(CHECK) {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                host.cancel_open_calls();
-                return RunEnd::Stopped;
-            }
-        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.stopped.load(std::sync::atomic::Ordering::SeqCst) || self.left().is_some_and(|left| left.is_zero())
+    }
+
+    fn ring_on_stop(&self, bell: std::sync::Arc<orbital_core::HostWake>) {
+        self.0.bells.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(bell);
     }
 }
 
-/// A channel that receives one message when the process gets SIGINT or SIGTERM.
+/// Keep `host` running while it has an open keyed call (a listener, a watch, a pending answer) or a pending
+/// `[background]` tick. The kernel keeps the program's clock and fires each due tick itself (EXEC-TICK-6,
+/// [`orbital_core::runtime::kernel::RuntimeKernel::keep_clock`]); the run only sleeps on the kernel's bell until a ring or
+/// the next instant the kernel names, and looks again. `stop` cancels each open call through the `cancel-call` path and
+/// ends the run.
+pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
+    let kernel = host.kernel();
+    let turn = kernel.program_turn();
+    let bell = kernel.host_wake();
+    stop.ring_on_stop(bell.clone());
+    kernel.keep_clock();
+    loop {
+        let seen = bell.generation();
+        if host.open_calls().is_empty() && turn.pending_background_ticks().is_empty() && !kernel.owner_work_in_flight() {
+            return RunEnd::Idle;
+        }
+        if stop.stopped() {
+            host.cancel_open_calls();
+            return RunEnd::Stopped;
+        }
+        let wake = kernel.next_wake_in_ms(kernel.monotonic_ms()).map(std::time::Duration::from_millis);
+        bell.sleep(seen, match (wake, stop.left()) {
+            (Some(wake), Some(left)) => Some(wake.min(left)),
+            (wake, left) => wake.or(left),
+        });
+    }
+}
+
+/// A [`Stop`] set when the process gets SIGINT or SIGTERM.
 #[cfg(unix)]
-pub fn stop_on_signal() -> anyhow::Result<std::sync::mpsc::Receiver<()>> {
+pub fn stop_on_signal() -> anyhow::Result<Stop> {
     use tokio::signal::unix::{signal, SignalKind};
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let stop = Stop::default();
+    let sender = stop.clone();
     let signals = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
     let (mut interrupt, mut terminate) = signals.block_on(async {
         Ok::<_, std::io::Error>((signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?))
@@ -62,20 +115,21 @@ pub fn stop_on_signal() -> anyhow::Result<std::sync::mpsc::Receiver<()>> {
                 _ = terminate.recv() => {}
             }
         });
-        let _ = sender.send(());
+        sender.stop();
     })?;
-    Ok(receiver)
+    Ok(stop)
 }
 
 #[cfg(not(unix))]
-pub fn stop_on_signal() -> anyhow::Result<std::sync::mpsc::Receiver<()>> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+pub fn stop_on_signal() -> anyhow::Result<Stop> {
+    let stop = Stop::default();
+    let sender = stop.clone();
     let signals = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
     std::thread::Builder::new().name("orb-run-signals".to_string()).spawn(move || {
         let _ = signals.block_on(tokio::signal::ctrl_c());
-        let _ = sender.send(());
+        sender.stop();
     })?;
-    Ok(receiver)
+    Ok(stop)
 }
 
 #[cfg(test)]
@@ -121,7 +175,11 @@ mod tests {
     }
 
     fn state(host: &Host, name: &str) -> Option<String> {
-        host.get_state(name, RUN_ENTITY).map(|s| s.current_state)
+        state_in(host, None, name)
+    }
+
+    fn state_in(host: &Host, session: Option<&str>, name: &str) -> Option<String> {
+        host.get_state(session, name, RUN_ENTITY).map(|s| s.current_state)
     }
 
     #[test]
@@ -186,7 +244,7 @@ mod tests {
         assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
         let start = host.monotonic_ms();
         for step in 0..5 {
-            host.tick_pass(start + step * 20, orbital_core::Calendar::local_now());
+            host.tick_pass(start + step * 20, orbital_core::Calendar::at(host.kernel().clock_now() as i64));
         }
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"), "the tick read the frame INIT wrote");
     }
@@ -197,7 +255,7 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         let start = host.monotonic_ms();
         for step in 0..5 {
-            host.tick_pass(start + step * 20, orbital_core::Calendar::local_now());
+            host.tick_pass(start + step * 20, orbital_core::Calendar::at(host.kernel().clock_now() as i64));
         }
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"), "a boot trait is endpoint-mounted (EXEC-ENDPOINT-3)");
     }
@@ -206,17 +264,51 @@ mod tests {
     fn hold_runs_due_background_ticks_until_none_is_pending() {
         let host = ticking_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
-        let (_keep, stop) = std::sync::mpsc::channel::<()>();
-        assert_eq!(hold(&host, &stop), RunEnd::Idle);
+        assert_eq!(hold(&host, &Stop::default()), RunEnd::Idle);
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"));
+    }
+
+    fn waits_for(host: &Host, state_name: &str, within: std::time::Duration) -> bool {
+        let bell = host.kernel().host_wake();
+        let until = std::time::Instant::now() + within;
+        loop {
+            let seen = bell.generation();
+            if state(host, "Starter").as_deref() == Some(state_name) {
+                return true;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            bell.sleep(seen, Some(left));
+        }
+    }
+
+    // P-058 step 11 port step 2: a served kernel that keeps its clock fires a due `[background]` tick as the program's
+    // message at the instant it names; no host runs a pass or keeps a timer.
+    #[test]
+    fn a_kept_clock_fires_a_due_background_tick_with_no_host_pass() {
+        let host = ticking_host();
+        mount_init(&host, ProtocolSide::Server).unwrap();
+        assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
+        assert!(host.kernel().keep_clock(), "a host whose owners run on scheduler threads has its clock kept");
+        assert!(waits_for(&host, "started", std::time::Duration::from_secs(10)), "the kernel's clock fired the tick");
+    }
+
+    // Control: a kernel whose clock is not kept fires nothing by itself.
+    #[test]
+    fn control_a_clock_not_kept_fires_nothing_by_itself() {
+        let host = ticking_host();
+        mount_init(&host, ProtocolSide::Server).unwrap();
+        assert!(!waits_for(&host, "started", std::time::Duration::from_millis(300)), "no pass ran, so the 10 ms tick never fired");
+        assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
     }
 
     #[test]
     fn control_hold_with_no_pending_tick_and_no_open_call_ends_at_once() {
         let host = host();
         mount_init(&host, ProtocolSide::Server).unwrap();
-        let (_keep, stop) = std::sync::mpsc::channel::<()>();
-        assert_eq!(hold(&host, &stop), RunEnd::Idle);
+        assert_eq!(hold(&host, &Stop::default()), RunEnd::Idle);
     }
 
     /// Two boot traits: `Starter`'s `INIT` emits `GO`, which `Worker` hears; `Worker`'s own `INIT` arm runs only from
@@ -257,7 +349,7 @@ mod tests {
     }
 
     fn inited(host: &Host) -> serde_json::Value {
-        serde_json::to_value(&host.kernel().snapshot_trait("Worker", Some(RUN_ENTITY)).entity).unwrap()["inited"].clone()
+        serde_json::to_value(&host.kernel().program_turn().snapshot_trait("Worker", Some(RUN_ENTITY)).entity).unwrap()["inited"].clone()
     }
 
     #[test]
@@ -339,8 +431,7 @@ mod tests {
         let host = shared_worker_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
-            let _tab = host.kernel().enter_session("tab-1");
-            host.dispatch("Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
+            host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
         }
         assert_eq!(state(&host, "Worker").as_deref(), Some("worked"), "the boot instance heard GO");
     }
@@ -350,9 +441,8 @@ mod tests {
         let host = shared_worker_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
-            let _tab = host.kernel().enter_session("tab-1");
-            host.dispatch("Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
-            assert_eq!(state(&host, "Binder").as_deref(), Some("bound"), "the viewer's own instance stepped");
+            host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "ASK", orbital_core::Value::Null).unwrap();
+            assert_eq!(state_in(&host, Some("tab-1"), "Binder").as_deref(), Some("bound"), "the viewer's own instance stepped");
         }
         assert_ne!(state(&host, "Binder").as_deref(), Some("bound"), "the program session's instance did not step");
     }
@@ -362,8 +452,7 @@ mod tests {
         let host = shared_worker_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
         {
-            let _tab = host.kernel().enter_session("tab-1");
-            host.dispatch("Asker", RUN_ENTITY, "INIT", orbital_core::Value::Null).unwrap();
+            host.dispatch(Some("tab-1"), "Asker", RUN_ENTITY, "INIT", orbital_core::Value::Null).unwrap();
         }
         assert_eq!(state(&host, "Worker").as_deref(), Some("ready"), "an INIT of the route trait reaches no boot trait");
     }

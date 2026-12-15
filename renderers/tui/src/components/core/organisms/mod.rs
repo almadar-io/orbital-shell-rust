@@ -7,6 +7,7 @@ pub mod detail_panel;
 pub mod dock_layout;
 pub mod drawer_slot;
 pub mod flow_canvas;
+pub mod machine_panel;
 pub mod form;
 pub mod form_section;
 pub mod layers_panel;

@@ -12,12 +12,6 @@ pub mod app;
 #[cfg(all(feature = "native-audio", not(target_arch = "wasm32")))]
 pub mod audio;
 pub mod audio_timeline;
-// Generated pattern renderers: scaffold whose unused imports/params vary by
-// atom (a leaf renderer ignores `registry`/`entity`). Scoped here, not
-// crate-wide, so hand-written code keeps its dead-code signal. Mirrors the
-// `pub mod components;` allow in `orbital-client/src/rendering/mod.rs`.
-#[allow(dead_code, unused_variables, unused_imports)]
-pub mod components;
 pub mod i18n;
 pub mod registry;
 pub mod renderer;
@@ -32,7 +26,6 @@ pub mod tw_merge;
 pub(crate) mod timer;
 #[path = "../../../runtime/dioxus/src/shell.rs"]
 pub mod shell;
-pub mod video_overlay;
 /// The mobile native-gpu hosts' sign-in bridge to the templates' `OrbitalSignIn` (platform SDKs + Firebase Auth).
 #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native"))]
 pub mod mobile_sign_in;
@@ -66,12 +59,6 @@ pub(crate) mod canvas_access;
 #[path = "../../../hosts/desktop/dioxus/src/sign_in.rs"]
 pub mod sign_in;
 
-/// Native behavior catalog (desktop counterpart of the archived ui-wasm browser
-/// catalog) — sidebar of every baked behavior + event chips driving the
-/// mounted state machine.
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-#[path = "../../../hosts/desktop/dioxus/src/catalog.rs"]
-pub mod catalog;
 
 // Re-export the shared substrate from one path so generated renderers and `app`
 // reach it through one path (keeps the seam grep-able).

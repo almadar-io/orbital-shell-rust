@@ -119,6 +119,147 @@ fn control_without_a_key_taking_buffer_the_host_shortcuts_stand() {
     assert_eq!(plain.core().current_state, "idle", "no component takes the key");
 }
 
+/// Two traits on one page, each painting a buffer-mode code-block taking keys (`onKey: KEY_<id>`); `orders` are their `focusOrder`s.
+fn two_buffer_app(orders: [Option<u32>; 2]) -> TuiApp {
+    let traits: Vec<serde_json::Value> = ["A", "B"]
+        .iter()
+        .zip(orders)
+        .map(|(id, order)| {
+            let mut block = serde_json::json!({ "type": "code-block", "code": "alpha", "language": "text", "editorId": id, "cursor": { "row": 0, "col": 0 }, "onKey": format!("KEY_{id}") });
+            if let Some(n) = order {
+                block["focusOrder"] = serde_json::json!(n);
+            }
+            serde_json::json!({
+                "name": format!("Buf{id}"), "linkedEntity": "NotesRow",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": format!("KEY_{id}"), "name": format!("KEY_{id}"), "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", block]] }]
+                }
+            })
+        })
+        .collect();
+    let mut notes = orbital("Notes", &serde_json::json!({ "type": "typography", "content": "x" }));
+    notes["traits"] = serde_json::Value::Array(traits);
+    notes["pages"] = serde_json::json!([{ "name": "NotesHome", "path": "/notes", "traits": [{ "ref": "BufA" }, { "ref": "BufB" }] }]);
+    app(vec![notes])
+}
+
+fn queued_events(app: &TuiApp) -> Vec<String> {
+    app.core().pending_events.iter().map(|(event, _, _)| event.clone()).collect()
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn tab_moves_declared_focus_and_keys_reach_only_the_focused_component() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut app = two_buffer_app([Some(2), Some(1)]);
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_A"], "Tab walked order 1 (B) then order 2 (A); the key reached A only");
+
+    let mut back = two_buffer_app([Some(2), Some(1)]);
+    back.handle_key_event(press(KeyCode::BackTab, KeyModifiers::SHIFT));
+    back.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&back), ["KEY_A"], "Shift-Tab from no focus lands on the last declared order (A)");
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn keys_go_nowhere_when_several_take_keys_and_none_declares_focus() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut app = two_buffer_app([None, None]);
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(!app.handle_key_event(press(KeyCode::Char('q'), KeyModifiers::NONE)), "no focus declared: `q` neither quits nor types");
+    assert!(queued_events(&app).is_empty());
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_component_without_an_order_is_not_reachable_by_tab() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut app = two_buffer_app([None, Some(1)]);
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_B"], "only B declares an order, so Tab only ever lands on B");
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_left_press_inside_a_declared_block_focuses_it_and_the_next_key_reaches_only_it() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+    let mut app = two_buffer_app([Some(1), Some(2)]);
+    let text = app.render_to_text(100, 30).unwrap();
+    assert!(!text.is_empty());
+    let areas = app.painted_buffer_areas();
+    assert_eq!(areas.len(), 2);
+    let second = areas[1];
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), second.x, second.y));
+    app.core_mut().pending_events.clear();
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_B"]);
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_left_press_inside_a_block_with_no_order_leaves_focus_unchanged() {
+    use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+    let mut app = two_buffer_app([None, Some(2)]);
+    app.render_to_text(100, 30).unwrap();
+    let areas = app.painted_buffer_areas();
+    app.handle_key_event(press(KeyCode::Tab, KeyModifiers::NONE));
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), areas[0].x, areas[0].y));
+    app.core_mut().pending_events.clear();
+    app.handle_key_event(press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(queued_events(&app), ["KEY_B"], "the press on the unordered block did not take focus from B");
+}
+
+fn pointer_app(prop: &str) -> TuiApp {
+    let mut block = serde_json::json!({ "type": "code-block", "code": "alpha", "language": "text", "editorId": "ed1", "cursor": { "row": 0, "col": 0 } });
+    block[prop] = serde_json::json!("POINT");
+    let mut notes = orbital("Notes", &block);
+    notes["traits"][0]["stateMachine"]["states"] = serde_json::json!([{ "name": "idle", "isInitial": true }, { "name": "pointed" }]);
+    notes["traits"][0]["stateMachine"]["events"] = serde_json::json!([{ "key": "POINT", "name": "POINT", "payloadSchema": [{ "name": "editorId", "type": "string" }, { "name": "row", "type": "number" }, { "name": "col", "type": "number" }] }]);
+    notes["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().push(serde_json::json!({ "from": "idle", "to": "pointed", "event": "POINT" }));
+    app(vec![notes])
+}
+
+fn mouse(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> crossterm::event::MouseEvent {
+    crossterm::event::MouseEvent { kind, column, row, modifiers: crossterm::event::KeyModifiers::NONE }
+}
+
+// G-ORBITAL-SHELL-RUST-035
+#[test]
+fn a_press_and_a_move_over_the_painted_buffer_reach_its_declared_pointer_events() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut pressed = pointer_app("onPointerDown");
+    pressed.render_to_text(100, 20).unwrap();
+    pressed.handle_mouse_event(mouse(MouseEventKind::Moved, 50, 2));
+    pressed.settle_round();
+    assert_eq!(pressed.core().current_state, "idle", "control: a move is not a press");
+    pressed.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 50, 2));
+    pressed.settle_round();
+    assert_eq!(pressed.core().current_state, "pointed", "the press reached onPointerDown");
+
+    let mut hovered = pointer_app("onHover");
+    hovered.render_to_text(100, 20).unwrap();
+    hovered.handle_mouse_event(mouse(MouseEventKind::Moved, 50, 2));
+    hovered.settle_round();
+    assert_eq!(hovered.core().current_state, "pointed", "the move reached onHover");
+}
+
+#[test]
+fn control_a_press_outside_the_painted_buffer_reaches_nothing() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = pointer_app("onPointerDown");
+    app.render_to_text(100, 20).unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 2));
+    app.settle_round();
+    assert_eq!(app.core().current_state, "idle", "the sidebar is not the buffer");
+}
+
 #[test]
 fn control_a_pattern_without_a_terminal_renderer_draws_the_declared_unsupported_answer() {
     let mut app = app(vec![orbital(
@@ -185,11 +326,57 @@ fn terminal_host_refuses_an_unavailable_ask_through_its_declared_failure_route()
         .contains("audio unavailable"));
 }
 
+#[test]
+fn terminal_host_refuses_an_unanswered_host_ask_contract_through_its_failure_route() {
+    use orbital_core::client::client_core::PendingHostAsk;
+    use orbital_core::HostAskCompletion;
+
+    let mut note = orbital(
+        "Notes",
+        &serde_json::json!({ "type": "typography", "content": "ready" }),
+    );
+    note["traits"][0]["stateMachine"]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "from": "idle", "to": "idle", "event": "UNAVAILABLE",
+            "effects": [["render-ui", "main", { "type": "typography", "content": "contract unanswered" }]]
+        }));
+    let mut app = app(vec![note]);
+    app.core_mut().pending_host_asks.push(PendingHostAsk {
+        source_trait: "NotesView".into(),
+        op: "host/ask".into(),
+        args: vec![orbital_core::Value::string("ClipboardWrite")],
+        completion: Some(HostAskCompletion {
+            trait_name: "NotesView".into(),
+            failure: Some("UNAVAILABLE".into()),
+            ..Default::default()
+        }),
+    });
+    app.send_event("INIT", orbital_core::Value::Null);
+    assert!(app.core().pending_host_asks.is_empty());
+    assert!(app
+        .render_to_text(80, 12)
+        .unwrap()
+        .contains("contract unanswered"));
+}
+
+#[test]
+fn terminal_host_refuses_an_external_navigate_visibly() {
+    let mut app = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({ "type": "typography", "content": "ready" }),
+    )]);
+    app.core_mut().pending_external_opens.push("https://docs.test/a".to_string());
+    app.send_event("INIT", orbital_core::Value::Null);
+    assert!(app.core().pending_external_opens.is_empty());
+    assert!(app.render_to_text(120, 12).unwrap().contains("https://docs.test/a"));
+}
+
 mod rows_by_reference {
     use super::*;
     use orbital_core::client::bridge::KernelBridge;
     use orbital_core::client::client_core::ClientCore;
-    use orbital_core::client::client_kernel::ClientKernel;
     use orbital_core::runtime::row_query::{row_set_marker, RowSetRef};
     use serde_json::json;
 
@@ -224,15 +411,16 @@ mod rows_by_reference {
         serde_json::from_value(json!({ "id": id, "title": title, "owner": owner })).unwrap()
     }
 
-    fn app() -> (TuiApp, Arc<ClientKernel>) {
+    fn app() -> TuiApp {
         let schema = schema();
         let server = KernelBridge::new(schema.clone()).unwrap();
         server
             .seed("Ticket", vec![row("t1", "alpha-row", "u1")])
             .unwrap();
         let bridge: Arc<dyn ServerBridge> = Arc::new(server);
-        let kernel = Arc::new(ClientKernel::new(schema.clone(), Some(bridge)).unwrap());
-        kernel
+        let core = ClientCore::new(schema, Some(bridge));
+        core.kernel()
+            .unwrap()
             .seed(
                 "Ticket",
                 vec![
@@ -242,11 +430,7 @@ mod rows_by_reference {
                 ],
             )
             .unwrap();
-        let app = TuiApp::with_core(
-            ClientCore::with_client_kernel(schema, kernel.clone()),
-            Vec::new(),
-        );
-        (app, kernel)
+        TuiApp::with_core(core, Vec::new())
     }
 
     fn list_all(app: &mut TuiApp) {
@@ -265,7 +449,7 @@ mod rows_by_reference {
 
     #[test]
     fn a_marker_paints_the_rows_the_kernel_resolves_and_a_hidden_row_is_omitted() {
-        let (mut app, _) = app();
+        let mut app = app();
         list_all(&mut app);
         let text = app.render_to_text(80, 12).unwrap();
         assert!(
@@ -281,11 +465,13 @@ mod rows_by_reference {
 
     #[test]
     fn a_rows_changed_repaint_re_resolves_the_reference() {
-        let (mut app, kernel) = app();
+        let mut app = app();
         list_all(&mut app);
         assert!(app.render_to_text(80, 12).unwrap().contains("alpha-row"));
         // the server runs the persist; the row it wrote reaches the client's rows before the repaint paints
-        kernel
+        app.core()
+            .kernel()
+            .unwrap()
             .seed("Ticket", vec![row("t1", "renamed", "u1")])
             .unwrap();
         app.send_event("RENAME", orbital_core::Value::Null);
@@ -299,7 +485,7 @@ mod rows_by_reference {
 
     #[test]
     fn control_a_slot_without_a_marker_paints_as_before() {
-        let (mut app, _) = app();
+        let mut app = app();
         app.send_event("OTHER", orbital_core::Value::Null);
         assert!(app.render_to_text(80, 12).unwrap().contains("plain"));
     }
@@ -740,4 +926,89 @@ mod code_block_buffer {
         );
         assert_eq!(sent[3].0, "HOV");
     }
+}
+
+fn dock_text(extra: serde_json::Value) -> String {
+    let mut props = serde_json::json!({
+        "type": "dock-layout",
+        "main": { "type": "typography", "content": "m" },
+        "secondarySidebar": { "type": "typography", "content": "s" }
+    });
+    props.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    app(vec![orbital("Notes", &props)]).render_to_text(100, 20).unwrap()
+}
+
+#[test]
+fn dock_layout_draws_the_secondary_sidebar_as_a_percentage_ratio_with_its_default() {
+    let text = dock_text(serde_json::json!({}));
+    assert!(text.contains("secondary 25%"), "{text}");
+    assert!(!text.contains("280px"), "{text}");
+}
+
+#[test]
+fn dock_layout_draws_a_given_secondary_sidebar_ratio_and_its_minimum_size() {
+    let text = dock_text(serde_json::json!({ "secondarySidebarWidth": 40, "secondarySidebarMinSize": 200 }));
+    assert!(text.contains("secondary 40% min 200px"), "{text}");
+}
+
+#[test]
+fn control_a_collapsed_secondary_sidebar_draws_no_secondary_region() {
+    let text = dock_text(serde_json::json!({ "secondarySidebarCollapsed": true }));
+    assert!(!text.contains("secondary"), "{text}");
+}
+
+#[test]
+fn search_input_draws_each_suggestion_with_its_badge() {
+    let text = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({
+            "type": "search-input",
+            "placeholder": "Find",
+            "suggestions": [
+                { "label": "Ada Lovelace", "value": "ada", "badge": "Person" },
+                { "label": "Backlog", "value": "b", "description": "open items" }
+            ]
+        }),
+    )])
+    .render_to_text(100, 20)
+    .unwrap();
+    assert!(text.contains("Ada Lovelace  [Person]"), "{text}");
+    assert!(text.contains("Backlog  open items"), "{text}");
+}
+
+#[test]
+fn guest_view_paints_its_children_and_machine_panel_lists_its_hops() {
+    let text = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({
+            "type": "guest-view",
+            "guest": "guest-1", "source": "Guest", "deliver": "GUEST_EVENT",
+            "children": [{ "type": "typography", "content": "inside-guest" }]
+        }),
+    )])
+    .render_to_text(100, 20)
+    .unwrap();
+    assert!(text.contains("inside-guest"), "{text}");
+    let panel = app(vec![orbital(
+        "Notes",
+        &serde_json::json!({
+            "type": "machine-panel",
+            "transitions": [{ "traitName": "Door", "from": "closed", "to": "open", "event": "OPEN" }]
+        }),
+    )])
+    .render_to_text(100, 20)
+    .unwrap();
+    assert!(panel.contains("Door: closed -> open on OPEN"), "{panel}");
+}
+
+// G-CROSS-1061: the terminal's pattern table says it paints exactly the installed patterns its registry draws.
+#[test]
+fn the_terminal_pattern_table_paints_exactly_what_its_registry_draws() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/patterns.json")).unwrap();
+    let table: orbital_core::client_hosts::PatternTable = serde_json::from_str(&text).unwrap();
+    let painted: Vec<&str> = table.paints.iter().filter(|(_, paints)| **paints).map(|(name, _)| name.as_str()).collect();
+    let installed = orbital_core::client_hosts::installed_patterns();
+    let registry = PatternRegistry::new();
+    let drawn: Vec<&str> = registry.coverage().into_iter().filter(|name| installed.iter().any(|p| p == name)).collect();
+    assert_eq!(painted, drawn);
 }

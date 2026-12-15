@@ -319,7 +319,9 @@ impl ApplicationHandler<BlitzShellEvent> for DioxusNativeApplication {
                                 overlays.push((id, bounds));
                             }
                             if let Some(id) = visibility_id {
-                                observed.push((id, bounds));
+                                let mut boxes = Vec::new();
+                                laid_out_boxes(&doc.inner, node.id, scale, &mut boxes);
+                                observed.extend(boxes.into_iter().map(|bounds| (id, bounds)));
                             }
                         }
                     }
@@ -343,5 +345,21 @@ impl ApplicationHandler<BlitzShellEvent> for DioxusNativeApplication {
             }
             event => self.inner.user_event(event_loop, event),
         }
+    }
+}
+
+
+/// The boxes `node_id` paints, as `[x, y, width, height]` in physical pixels: its own when it has a size, else (a
+/// layout-neutral `display: contents` wrapper) those of its children, as the web observes a wrapper's children.
+fn laid_out_boxes(doc: &blitz_dom::BaseDocument, node_id: usize, scale: f32, out: &mut Vec<[f32; 4]>) {
+    let Some(node) = doc.get_node(node_id) else { return };
+    let (width, height) = (node.final_layout.size.width, node.final_layout.size.height);
+    if width > 0.0 || height > 0.0 {
+        let position = node.absolute_position(0.0, 0.0);
+        out.push([position.x * scale, position.y * scale, width * scale, height * scale]);
+        return;
+    }
+    for &child in &node.children {
+        laid_out_boxes(doc, child, scale, out);
     }
 }

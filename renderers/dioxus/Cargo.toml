@@ -13,9 +13,6 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-research-drag = []
-research-video = ["native", "dep:wry"]
-research-dock = []
 research-audio = []
 # Native (Blitz) shell: the SAME kernel circuit (`ClientCore` + `KernelBridge`,
 # offline, no HTTP) + renderers, painted through Blitz (Stylo CSS + Taffy +
@@ -59,11 +56,14 @@ native = [
     # renderer uses std threads + ureq, no wasm32 build.
     "dep:orbital-canvas",
     "dep:png",
+    # The platform opener for external navigation (desktop, Android, iOS).
+    "dep:webbrowser",
 ]
 native-a11y = ["native", "dioxus-native/accessibility", "native-http"]
-native-http = ["orbital-core/client-http", "dep:futures-channel"]
+native-http = ["orbital-core/client-http", "dep:futures-channel", "dep:rfd"]
 # The desktop host's loopback sign-in glue (hosts/desktop/dioxus/src/sign_in.rs): browser, keychain, HTTPS.
 native-sign-in = ["native-http", "dep:webbrowser", "dep:keyring", "dep:ureq"]
+native-clipboard = ["dep:arboard"]
 native-audio = ["native", "dep:rodio", "dep:ureq", "dep:dioxus-asset-resolver", "dep:futures-channel"]
 
 [dependencies]
@@ -79,11 +79,6 @@ orbital-canvas = { git = "https://github.com/almadar-io/orbital-canvas", branch 
 # integration (`document::Style`) the Blitz shells use for CSS injection.
 # We never enable `web` or `desktop` here.
 dioxus = { version = "0.7", default-features = false, features = ["minimal", "document"] }
-# Headless primitives (accordion/tabs/select/switch/…) — vendored under
-# vendor/ beside this crate (unpublished upstream). NOT optional: generated
-# renderers in `components/` use them on every target, so it must build on
-# wasm32 too (`web` feature = time/wasm-bindgen, inert on desktop).
-dioxus-primitives = { path = "vendor/dioxus-primitives", default-features = false, features = ["web"] }
 dioxus-sdk-time = "0.7.0"
 serde_json = "1.0"
 getrandom = "0.2"
@@ -147,6 +142,11 @@ png = { version = "0.17", optional = true }
 # The runtime the offscreen capture enters, as the window's launcher does (`offscreen::capture_with`).
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"], optional = true }
 
+# The desktop host's `browser/open-file-picker` dialog (same rfd version and features as the vendored blitz-shell).
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
+arboard = { version = "3", optional = true }
+
 # wasm32 bridge — only built for the browser target even though the `native`
 # feature enables them (desktop builds skip this table).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -162,16 +162,6 @@ name = "orbital-native-preview"
 path = "src/bin/orbital-native-preview.rs"
 required-features = ["native"]
 
-[[bin]]
-name = "orbital-native-catalog"
-path = "src/bin/orbital-native-catalog.rs"
-required-features = ["native"]
-
-[[bin]]
-name = "orbital-native-swapstress"
-path = "src/bin/orbital-native-swapstress.rs"
-required-features = ["native"]
-
 [dev-dependencies]
 pretty_assertions = "1.4"
 # A reactor for the DOM tests whose components wait on `timer::Delay` (dioxus-sdk-time sleeps on Tokio natively).
@@ -183,6 +173,8 @@ android-activity = { version = "0.6.0", features = ["game-activity"], optional =
 blitz-shell = { version = "0.2.3", default-features = false, optional = true }
 jni = "0.21.1"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
-wry = { version = "0.57.1", default-features = false, optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }

@@ -1,12 +1,11 @@
 use super::{PatternRenderer, TuiApp};
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::ExecutableCommand;
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
 use orbital_core::client::client_core::ClientCore;
-use orbital_core::client::client_kernel::ClientKernel;
 use orbital_core::client::http::SyncServerBridge;
 use orbital_core::OrbitalSchema;
 use ratatui::backend::CrosstermBackend;
@@ -42,11 +41,13 @@ pub fn run_with_renderers(
 fn setup_terminal() -> io::Result<()> {
     enable_raw_mode()?;
     io::stdout().execute(EnterAlternateScreen)?;
+    io::stdout().execute(EnableMouseCapture)?;
     Ok(())
 }
 
 fn restore_terminal() -> io::Result<()> {
     disable_raw_mode()?;
+    io::stdout().execute(DisableMouseCapture)?;
     io::stdout().execute(LeaveAlternateScreen)?;
     Ok(())
 }
@@ -62,10 +63,10 @@ fn run_app(
         app.settle_round();
 
         if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.handle_key_event(key) {
-                    break;
-                }
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press && app.handle_key_event(key) => break,
+                Event::Mouse(mouse) => app.handle_mouse_event(mouse),
+                _ => {}
             }
         }
     }
@@ -96,14 +97,7 @@ impl TuiApp {
         renderers: Vec<Box<dyn PatternRenderer>>,
     ) -> anyhow::Result<Self> {
         info!(schema = %schema.name, "Creating TUI app");
-        let core = match bridge {
-            Some(bridge) => {
-                let kernel = ClientKernel::new(schema.clone(), Some(bridge))
-                    .map_err(|e| anyhow::anyhow!("client kernel: {e}"))?;
-                ClientCore::with_client_kernel(schema, Arc::new(kernel))
-            }
-            None => ClientCore::new(schema, None),
-        };
+        let core = ClientCore::new(schema, bridge);
         Ok(Self::with_core(core, renderers))
     }
 }

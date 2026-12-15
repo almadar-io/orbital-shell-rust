@@ -18,7 +18,8 @@ fn schema() -> OrbitalSchema {
             "entity": {
                 "name": "Ticket", "persistence": "persistent",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "owner", "type": "string" }],
-                "read_policy": ["!=", ["object/get", "@entity", "owner"], "u2"]
+                "read_policy": ["!=", ["object/get", "@entity", "owner"], "u2"],
+                "access_waivers": { "update_anyone": true }
             },
             "traits": [{
                 "name": "Tickets", "linkedEntity": "Ticket",
@@ -127,7 +128,7 @@ fn painted_items() -> Option<Vec<String>> {
 // One test: the mounted app is a thread-local cell, so the cases run in sequence on one thread.
 #[test]
 fn server_hosted_rows_paint_resolved_hide_unreadable_rows_and_follow_the_server_after_a_write() {
-    mount(schema(), Arc::new(server())).unwrap();
+    mount(schema(), Arc::new(server()), None).unwrap();
     list_all();
     assert_eq!(
         painted_items(),
@@ -142,7 +143,7 @@ fn server_hosted_rows_paint_resolved_hide_unreadable_rows_and_follow_the_server_
         "a paint after the server's write resolves the unchanged reference afresh"
     );
 
-    mount(schema(), Arc::new(EventsOnly(server()))).unwrap();
+    mount(schema(), Arc::new(EventsOnly(server())), None).unwrap();
     list_all();
     assert_eq!(
         painted_items(),

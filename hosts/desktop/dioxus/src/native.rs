@@ -36,6 +36,23 @@ fn system_reduced_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+#[cfg(target_os = "windows")]
+fn system_reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut animations: i32 = 1;
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut animations as *mut i32).cast(), 0) };
+    read != 0 && animations == 0
+}
+
+#[cfg(target_os = "linux")]
+fn system_reduced_motion() -> bool {
+    std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "false")
+        .unwrap_or(false)
+}
+
 #[cfg(target_os = "android")]
 pub fn set_android_app(app: android_activity::AndroidApp) {
     blitz_shell::set_android_app(app);
@@ -65,6 +82,22 @@ pub fn register_bundled_files(list: &str, read: impl Fn(&str) -> Result<Vec<u8>,
     Ok(bundled.files.len())
 }
 
+/// What a restarted app reads the viewer's identity and locale from. Where the OS keychain is built in (desktop with
+/// `native-sign-in`) the identity lives there and `<home>/.almadar/native/<program>/kept.json` holds only the locale;
+/// elsewhere that file holds the locale too and no identity is kept, so the viewer signs in again after a restart.
+fn kept_keeper(program: &str) -> Option<std::sync::Arc<dyn orbital_core::client::client_kernel::PortKeeper>> {
+    let home = std::env::var_os("HOME")?;
+    let folder: String = program
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let path = std::path::Path::new(&home).join(".almadar").join("native").join(folder).join("kept.json");
+    #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+    return Some(std::sync::Arc::new(crate::sign_in::desktop::KeychainKept::new(program, path)));
+    #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
+    Some(std::sync::Arc::new(orbital_core::client::client_kernel::FileKept::at(path)))
+}
+
 /// Mount a schema and open the native window. Blocks on the winit event loop
 /// until the window closes. `css_texts` are stylesheet contents (already read
 /// from disk by the caller — no path knowledge here); `title` labels the
@@ -76,10 +109,8 @@ pub fn start(
     css_texts: Vec<String>,
     title: &str,
 ) -> Result<(), String> {
-    let (orbitals, traits) = shell::mount_schema(schema)?;
-    if let Some(source) = lazy {
-        shell::with_core(|core| core.set_lazy_source(source))?;
-    }
+    let keep = kept_keeper(&schema.name);
+    let (orbitals, traits) = shell::mount_schema(schema, lazy, keep)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native mount");
     open_window(css_texts, title);
     Ok(())
@@ -95,10 +126,8 @@ pub fn start_server(
     title: &str,
 ) -> Result<(), String> {
     let bridge = Arc::new(orbital_core::client::SyncServerBridge::new(server_url));
-    let (orbitals, traits) = shell::mount_remote(schema, bridge)?;
-    if let Some(source) = lazy {
-        shell::with_core(|core| core.set_lazy_source(source))?;
-    }
+    let keep = kept_keeper(&schema.name);
+    let (orbitals, traits) = shell::mount_remote(schema, bridge, lazy, keep)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native server mount");
     open_window(css_texts, title);
     Ok(())
@@ -108,20 +137,19 @@ pub fn start_server(
 pub fn open_window(css_texts: Vec<String>, title: &str) {
     tracing::info!(target: shell::NS, css_sheets = css_texts.len(), "native window");
     CSS_TEXT.with(|c| *c.borrow_mut() = css_texts);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     set_reduced_motion(system_reduced_motion());
 
     let attrs = dioxus_native::WindowAttributes::default().with_title(title.to_string());
     let cfg = dioxus_native::Config::new()
         .with_window_attributes(attrs)
         .with_font_context(crate::offscreen::embedded_font_context());
-    dioxus_native::set_layout_hook(Some(crate::video_overlay::sync_layout));
     dioxus_native::set_visibility_hook(Some(crate::visibility::sync_layout));
     // Game tick driver: the frame hook (vendored dioxus-native patch,
     // dioxus_application.rs) runs the kernel's tick clock through ClientCore on the vsync
     // cadence so `set`-effect loops advance without waiting on a user event.
     dioxus_native::set_frame_hook(Some(Box::new(|| {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         set_reduced_motion(system_reduced_motion());
         if MOTION_CHANGED.swap(false, Ordering::Relaxed) {
             crate::app::poke_rerender();
@@ -136,7 +164,6 @@ pub fn open_window(css_texts: Vec<String>, title: &str) {
     })));
     dioxus_native::launch_cfg(App, vec![], vec![Box::new(cfg)]);
     dioxus_native::set_frame_hook(None);
-    dioxus_native::set_layout_hook(None);
     dioxus_native::set_visibility_hook(None);
 }
 
