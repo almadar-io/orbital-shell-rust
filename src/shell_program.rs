@@ -149,6 +149,7 @@ mod tests {
             module: OirModule::new("App", "1.0.0"),
             resolved: None,
             lazy: Vec::new(),
+            islands: Vec::new(),
             served: None,
             source_path: None,
             write: Default::default(),
