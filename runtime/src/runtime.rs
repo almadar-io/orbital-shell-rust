@@ -3574,7 +3574,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Main",
-                "entity": { "name": "Row", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "rows",
+                "entity": { "name": "Row", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "rows",
                     "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }],
                     "instances": [{ "id": "r1", "title": "ROW-MARKER-ONE" }, { "id": "r2", "title": "ROW-MARKER-TWO" }] },
                 "traits": []
@@ -3624,7 +3624,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Desk",
-                "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
+                "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test" }, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [
                     { "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "got", "type": "string" }] },
                 "traits": [{
                     "name": "Agent", "linkedEntity": "Note",
@@ -4140,7 +4140,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Clock",
-                "entity": { "name": "Beat", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "beats", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "entity": { "name": "Beat", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "beats", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
                 "traits": [{
                     "name": "Pulse", "linkedEntity": "Beat",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
@@ -4370,7 +4370,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Notes",
-                "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "read_policy": ["=", ["object/get", "@entity", "ownerId"], "@user.id"],
+                "entity": { "name": "Note", "persistence": "persistent", "create_policy": true, "update_policy": true, "delete_policy": true, "read_policy": ["=", ["object/get", "@entity", "ownerId"], "@user.id"],
                     "fields": [{ "name": "id", "type": "string", "primaryKey": true }, { "name": "ownerId", "type": "string" }] },
                 "traits": [{ "name": "NoteBrowse", "linkedEntity": "Note",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "LIST" }] } }],
@@ -5660,7 +5660,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Shelf",
-                "entity": { "name": "Card", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
+                "entity": { "name": "Card", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
                 "traits": [{
                     "name": "Seeder", "linkedEntity": "Card",
                     "listens": if listening { serde_json::json!([{ "event": "$MOUNT", "triggers": "SEED_PAGE" }]) } else { serde_json::json!([]) },
@@ -6271,7 +6271,7 @@ mod tests {
         if keyed {
             pulse["listens"] = serde_json::json!([{ "event": "BEAT_SEEN", "triggers": "INIT", "key": "@payload.key" }]);
         }
-        serde_json::json!({ "name": "Clock", "typeContractVersion": 1, "orbitals": [{ "name": "Clock", "entity": entity, "traits": [pulse] }, { "name": "Logs", "entity": { "name": "Log", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "logs", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] }, "traits": [] }] })
+        serde_json::json!({ "name": "Clock", "typeContractVersion": 1, "orbitals": [{ "name": "Clock", "entity": entity, "traits": [pulse] }, { "name": "Logs", "entity": { "name": "Log", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "logs", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] }, "traits": [] }] })
     }
 
     /// The sorted `n` of every Beat row, and what the guest's next pass reports, after one due tick of `Pulse` over the
@@ -6318,7 +6318,7 @@ mod tests {
     }
 
     fn stored_beats() -> serde_json::Value {
-        serde_json::json!({ "name": "Beat", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "beats", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] })
+        serde_json::json!({ "name": "Beat", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "beats", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] })
     }
 
     // P-058 L4, G-ORBITAL-CORE-371: a guest's kernel keeps its own clock (loose5/9): each due tick goes to the guest
@@ -7984,7 +7984,7 @@ mod tests {
             "orbitals": [{
                 "name": "Desk",
                 "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "answer", "type": "string" }] },
-                "auxiliaryEntities": [{ "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tickets", "store": "Rows", "fields": [{ "name": "id", "type": "string" }] }],
+                "auxiliaryEntities": [{ "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "tickets", "store": "Rows", "fields": [{ "name": "id", "type": "string" }] }],
                 "traits": [{ "name": "Desk", "linkedEntity": "Box", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "events": [{ "key": "SAVE", "name": "Save" }, { "key": "SAVED", "name": "Saved", "payloadSchema": saved }, { "key": "SAVE_FAILED", "name": "SaveFailed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
@@ -8071,7 +8071,7 @@ mod tests {
             ])
         };
         let principal = if stored {
-            serde_json::json!({ "name": "Principal", "identity": true, "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "principals", "store": "Rows", "fields": [{ "name": "id", "type": "string" }] })
+            serde_json::json!({ "name": "Principal", "identity": true, "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "principals", "store": "Rows", "fields": [{ "name": "id", "type": "string" }] })
         } else {
             serde_json::json!({ "name": "Principal", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] })
         };
@@ -8587,7 +8587,7 @@ mod tests {
             "osGrants": { "fs": [{ "glob": "/etc/hosts", "modes": ["read"] }] },
             "orbitals": [
                 { "name": "Tickets", "pages": [],
-                  "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tickets", "store": "Rows",
+                  "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "tickets", "store": "Rows",
                       "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
                   "traits": [{ "name": "Desk", "linkedEntity": "Ticket", "stateMachine": {
                       "states": [{ "name": "idle", "isInitial": true }],
@@ -8621,7 +8621,7 @@ mod tests {
             "osGrants": { "fs": [{ "glob": "/etc/hosts", "modes": ["read"] }] },
             "orbitals": [
                 { "name": "Tickets",
-                  "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tickets", "store": "Rows",
+                  "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "tickets", "store": "Rows",
                       "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
                   "traits": [{ "name": "Desk", "linkedEntity": "Ticket", "stateMachine": {
                       "states": [{ "name": "idle", "isInitial": true }],
@@ -9551,7 +9551,7 @@ mod tests {
         let panel = program["orbitals"][0]["traits"].as_array_mut().unwrap().remove(1);
         program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"][0][1] = serde_json::json!("Rows.Panel.SHOW");
         program["orbitals"][0]["entity"]["persistence"] = serde_json::json!("persistent");
-        program["orbitals"][0]["entity"]["access_waivers"] = serde_json::json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" });
+        program["orbitals"][0]["entity"]["read_policy"] = serde_json::json!(true); program["orbitals"][0]["entity"]["create_policy"] = serde_json::json!(true); program["orbitals"][0]["entity"]["update_policy"] = serde_json::json!(true); program["orbitals"][0]["entity"]["delete_policy"] = serde_json::json!(true);
         program["orbitals"][0]["entity"]["store"] = serde_json::json!("Rows");
         program["orbitals"].as_array_mut().unwrap().push(serde_json::json!({
             "name": "Rows",
@@ -9623,7 +9623,7 @@ mod tests {
                 "pages": [{ "name": "Seed", "path": "", "protocol": "boot", "traits": [{ "ref": "Seeder" }] }]
             }, {
                 "name": "Store",
-                "entity": { "name": "Kind", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "create_policy": ["!=", "@user.role", "anonymous"],
+                "entity": { "name": "Kind", "persistence": "persistent", "read_policy": true, "update_policy": true, "delete_policy": true, "create_policy": ["!=", "@user.role", "anonymous"],
                     "fields": [{ "name": "id", "type": "string", "primaryKey": true }] },
                 "traits": [{
                     "name": "Writer", "linkedEntity": "Kind",
@@ -9999,14 +9999,14 @@ mod tests {
     fn store_bound_program() -> orbital_core::OrbitalSchema {
         serde_json::from_value(serde_json::json!({ "name": "store-seam", "typeContractVersion": 1, "orbitals": [
             { "name": "Tickets", "pages": [],
-              "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows", "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] },
+              "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "store": "Rows", "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] },
               "traits": [{ "name": "Desk", "linkedEntity": "Ticket",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "events": [{ "key": "LOOK", "name": "LOOK" }, { "key": "ADD", "name": "ADD" }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket", { "id": "@payload.id" }]] },
                         { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "Ticket", { "id": "@payload.id", "used": false }]] }] } }] },
             { "name": "Rows", "pages": [],
-              "entity": { "name": "Mirror", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
+              "entity": { "name": "Mirror", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
               "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
                     "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "ROWS_WRITE", "name": "ROWS_WRITE" }],
@@ -10182,7 +10182,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Cards",
-                "entity": { "name": "Card", "persistence": persistence, "access_waivers": if persistence == "persistent" { serde_json::json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }) } else { serde_json::Value::Null }, "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
+                "entity": { "name": "Card", "persistence": persistence, "read_policy": if persistence == "persistent" { serde_json::json!(true) } else { serde_json::Value::Null }, "create_policy": if persistence == "persistent" { serde_json::json!(true) } else { serde_json::Value::Null }, "update_policy": if persistence == "persistent" { serde_json::json!(true) } else { serde_json::Value::Null }, "delete_policy": if persistence == "persistent" { serde_json::json!(true) } else { serde_json::Value::Null }, "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string" }] },
                 "traits": [{
                     "name": "Deck", "linkedEntity": "Card",
                     "stateMachine": {
