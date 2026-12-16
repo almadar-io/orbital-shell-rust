@@ -23,6 +23,7 @@ use anyrender_vello::wgpu;
 use anyrender_vello::{CustomPaintCtx, CustomPaintSource, DeviceHandle, TextureHandle};
 use dioxus::prelude::*;
 use dioxus_native::use_wgpu;
+use orbital_canvas::mappers::kernel_scene::KernelSceneMemo;
 use orbital_canvas::mappers::{learning, scene};
 use orbital_canvas::scene_doc::SceneDoc;
 use orbital_canvas::{SceneHost, SharedDeviceRenderer};
@@ -34,22 +35,9 @@ use web_time::Instant;
 /// Log namespace — mirrors `@almadar/logger`'s `almadar:ui-native-game`.
 const NS: &str = "almadar::ui_native_game";
 
-/// The last scene each pattern converted, with the kernel value and theme it came from and each top-level drawable's
-/// conversion by the kernel allocation it came from (valid while that value is held here).
-type Converted = (Value, Option<serde_json::Value>, SceneDoc, DrawableJson);
-
-type DrawableJson = std::collections::HashMap<usize, Arc<serde_json::Value>>;
-
 thread_local! {
-    static CONVERTED: std::cell::RefCell<std::collections::HashMap<String, Converted>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Whether `a` and `b` are one kernel allocation: a scene the kernel did not re-render is handed over unchanged.
-fn same_allocation(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Object(a), Value::Object(b)) => orbital_core::Shared::ptr_eq(a, b),
-        _ => false,
-    }
+    /// Each pattern's last scene, converted by the canvas's kernel-scene memo (one conversion per kernel allocation).
+    static CONVERTED: std::cell::RefCell<std::collections::HashMap<String, KernelSceneMemo>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 #[cfg(test)]
@@ -70,97 +58,11 @@ fn scene_doc(
     canvas_theme: Option<&serde_json::Value>,
     split: bool,
 ) -> SceneDoc {
-    let reused = CONVERTED.with(|c| {
-        c.borrow()
-            .get(pattern)
-            .filter(|(from, theme, doc, _)| {
-                same_allocation(from, props)
-                    && theme.as_ref() == canvas_theme
-                    && doc.drawables.is_some() == split
-            })
-            .map(|(_, _, doc, _)| doc.clone())
-    });
-    if let Some(doc) = reused {
-        return doc;
-    }
-    let listed = match props.get("drawables") {
-        Some(Value::Array(items)) if split => Some(items),
-        _ => None,
-    };
-    let mode = props.get("mode").and_then(Value::as_str);
-    let Some(listed) = listed.filter(|_| scene::pattern_walks_drawables(Some(pattern), mode))
-    else {
-        let node = Arc::new(scene::host_node(
-            pattern,
-            serde_json::to_value(props).unwrap_or_default(),
-            canvas_theme,
-        ));
-        let doc = SceneDoc::whole(node);
-        CONVERTED.with(|c| {
-            c.borrow_mut().insert(
-                pattern.to_string(),
-                (
-                    props.clone(),
-                    canvas_theme.cloned(),
-                    doc.clone(),
-                    DrawableJson::new(),
-                ),
-            )
-        });
-        return doc;
-    };
     CONVERTED.with(|c| {
-        let mut converted = c.borrow_mut();
-        let mut before = converted
-            .get_mut(pattern)
-            .map(|(_, _, _, kept)| std::mem::take(kept))
-            .unwrap_or_default();
-        let mut now = DrawableJson::with_capacity(listed.len());
-        let drawables = listed
-            .iter()
-            .map(|item| {
-                let at = match item {
-                    Value::Object(fields) => Some(orbital_core::Shared::as_ptr(fields) as usize),
-                    _ => None,
-                };
-                let kept = at.and_then(|at| before.remove(&at));
-                let json = kept.unwrap_or_else(|| {
-                    Arc::new(orbital_canvas::exact_ints::exact_ints(
-                        serde_json::to_value(item).unwrap_or_default(),
-                    ))
-                });
-                if let Some(at) = at {
-                    now.insert(at, Arc::clone(&json));
-                }
-                json
-            })
-            .collect();
-        let frame = match props {
-            Value::Object(fields) => serde_json::Value::Object(
-                fields
-                    .iter()
-                    .filter(|(key, _)| key.as_str() != "drawables")
-                    .map(|(key, field)| {
-                        (
-                            key.to_string(),
-                            serde_json::to_value(field).unwrap_or_default(),
-                        )
-                    })
-                    .collect(),
-            ),
-            _ => serde_json::Value::Object(Default::default()),
-        };
-        let doc = SceneDoc {
-            frame: Arc::new(scene::host_node(pattern, frame, canvas_theme)),
-            drawables: Some(Arc::new(drawables)),
-        };
-        let previous = converted.insert(
-            pattern.to_string(),
-            (props.clone(), canvas_theme.cloned(), doc.clone(), now),
-        );
-        drop(before);
-        drop(previous);
-        doc
+        c.borrow_mut()
+            .entry(pattern.to_string())
+            .or_insert_with(KernelSceneMemo::with_inline_materials)
+            .doc(pattern, props, canvas_theme, split, &mut Arc::default())
     })
 }
 
