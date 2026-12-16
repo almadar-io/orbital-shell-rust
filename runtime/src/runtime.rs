@@ -152,7 +152,7 @@ impl SelfSubstrate {
             let host = Arc::downgrade(&runtime);
             return Some(Box::new(move || {
                 let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
-                match runtime.kernel.program_turn().guest_tick_pass(&guest) {
+                match runtime.kernel.guest_live_pass(&guest) {
                     Ok(orbital_core::runtime::kernel::GuestTicks::Painted(answer)) => StreamPoll::Item(answer),
                     Ok(orbital_core::runtime::kernel::GuestTicks::Idle) => StreamPoll::Waiting,
                     Ok(orbital_core::runtime::kernel::GuestTicks::Closed) => StreamPoll::Ended,
@@ -451,9 +451,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             Some(leg) => host.leg_posted(leg, held)?,
             None => self.posted(),
         };
-        let (owned_trait, owned_row, owned_event, owned_tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
-        let start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart =
-            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_isolated_step(&owned_trait, owned_row.as_deref(), &owned_event, payload, owned_tick.as_deref(), frame));
+        let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
         let outcomes = host.finish_guest_by(start, &posted, None, false, Some((trait_name, event))).map_err(|e| e.to_string())?;
         if let Some(leg) = leg {
             let mut legs = host.legs.lock();
@@ -724,12 +722,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, viewer: Option<&orbital_core::runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
         let target = row.map(|row| (trait_name, row));
-        let (owned_trait, owned_row, owned_event, owned_viewer) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), viewer.cloned());
         host.finish_guest(
-            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| {
-                let _as_viewer = owned_viewer.as_ref().map(|viewer| turn.enter_host_viewer(viewer));
-                turn.start_dispatch(&owned_trait, owned_row.as_deref(), &owned_event, payload, None, None)
-            }),
+            orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned()),
             &self.posted(),
             target,
             (trait_name, event),
@@ -2220,20 +2214,8 @@ impl Host {
         credential: Option<String>,
         as_session: Option<String>,
     ) -> orbital_core::runtime::kernel::viewer_dispatch::DispatchStart {
-        let kernel = Arc::clone(&self.kernel);
-        let (route, raw_body) = (route.clone(), raw_body.to_string());
         let headers: Vec<(String, String)> = headers.into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| {
-            let headers = headers.iter().map(|(name, value)| (name.as_str(), value.as_str()));
-            if let Some(session) = &as_session {
-                match kernel.inbound_session(&route, Some(session.as_str())) {
-                    Some(_) => turn.start_inbound_in_session(&route, headers, &raw_body, credential.as_deref()),
-                    None => turn.start_inbound_as_session(session, &route, headers, &raw_body, credential.as_deref()),
-                }
-            } else {
-                turn.start_inbound(&route, headers, &raw_body, credential.as_deref())
-            }
-        })
+        orbital_core::runtime::kernel::inbound::inbound_start(Arc::clone(&self.kernel), route.clone(), headers, raw_body.to_string(), credential, as_session)
     }
 
     /// [`Self::deliver_inbound`] for a host that serves one caller at a time (the `orb` command runner): a delivery
@@ -2379,9 +2361,8 @@ impl Host {
         log: Option<&DispatchLog>,
     ) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
         let named = Some((trait_name, event_name));
-        let (trait_name, entity_id, event_name, delivery, log) = (trait_name.to_string(), entity_id.to_string(), event_name.to_string(), delivery.cloned(), log.cloned());
         self.post_sent_by(
-            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch(&trait_name, Some(&entity_id), &event_name, payload, delivery.as_ref(), log.as_ref())),
+            orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), Some(entity_id.to_string()), event_name.to_string(), payload, delivery.cloned(), log.cloned(), None),
             posted,
             None,
             orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer,
@@ -2436,9 +2417,8 @@ impl Host {
 
     /// [`Self::dispatch_each_for`] posted, not waited for.
     fn post_each_for(&self, posted: &Posted, traits: &[String], entity_id: &str, event_name: &str, payload: Value) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
-        let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.to_string(), event_name.to_string());
         self.post_sent_by(
-            Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| turn.start_dispatch_each(&traits, Some(&entity_id), &event_name, payload, None, None)),
+            orbital_core::runtime::kernel::viewer_dispatch::each_event_start(traits.to_vec(), Some(entity_id.to_string()), event_name.to_string(), payload),
             posted,
             None,
             orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer,
@@ -2598,6 +2578,7 @@ impl std::fmt::Debug for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orbital_core::runtime::kernel::TurnSteps;
 
     /// What the opener does once it has presented.
     enum Then {
@@ -3797,7 +3778,7 @@ mod tests {
     #[test]
     fn a_live_send_wakes_a_waiting_stream_so_its_item_arrives_at_once() {
         let runtime = idle_feed();
-        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
         live_send(&runtime.kernel, &runtime.live_tx, item);
         let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
         assert_eq!(entity["seen"], "DELTA", "a completion's program-wide emit reached the waiting stream well inside the pump's 5 s fallback: {entity}");
@@ -3809,7 +3790,7 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let mut source = host_live_stream(&runtime, None, None);
         for _ in 0..(LIVE_BROADCAST_CAPACITY + 8) {
-            let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+            let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
             live_send(&runtime.kernel, &runtime.live_tx, item);
         }
         let StreamPoll::Item(first) = source() else { panic!("the lagged reader yields an item") };
@@ -3822,7 +3803,7 @@ mod tests {
         use orbital_core::runtime::os_host::completion::StreamPoll;
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let mut source = host_live_stream(&runtime, None, None);
-        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
         live_send(&runtime.kernel, &runtime.live_tx, item);
         let StreamPoll::Item(first) = source() else { panic!("the reader gets the item") };
         assert_ne!(orbital_core::json_value::value_to_json(&first)["type"], "resync");
