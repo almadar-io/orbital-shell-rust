@@ -9307,6 +9307,55 @@ mod tests {
         assert_eq!(arrived, vec![(0, 1), (1, 2), (2, 3)]);
     }
 
+    fn assigned_notes(before: bool) -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({
+            "name": "Desk",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "collection": "notes", "persistence": "persistent",
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "assignee", "type": "string" }],
+                    "read_policy": ["=", ["object/get", "@entity", "assignee"], "@user.id"] },
+                "traits": [{
+                    "name": "Notes", "linkedEntity": "Note",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "Note", "@payload", { "emit": { "success": "NOTE_ASSIGNED_SAVED" }, "before": before }]] }] }
+                }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Notes" }] }]
+            }]
+        }))
+        .expect("the program parses")
+    }
+
+    fn pushed_save_visible_to(before: bool, viewer: &str) -> bool {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(assigned_notes(before)).unwrap();
+        mount_session(&runtime, "tab-1");
+        let mut live = runtime.subscribe_live();
+        let options = as_signed_in(&runtime, serde_json::json!({ "orbital": "Desk", "targetTrait": "Notes", "event": "ADD", "clientId": "tab-1" }));
+        let args: Vec<Value> = [serde_json::json!("Desk.Notes.ADD"), serde_json::json!({ "assignee": "bob" }), options]
+            .iter()
+            .map(|a| serde_json::from_value(a.clone()).unwrap())
+            .collect();
+        orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).unwrap();
+        let items = items_of(&mut live, "NOTE_ASSIGNED_SAVED");
+        assert_eq!(items.len(), 1, "{items:?}");
+        runtime.live_item_visible_to(&items[0], &serde_json::from_value(serde_json::json!({ "id": viewer })).unwrap())
+    }
+
+    // P5 live updates: a before: true persist's push carries { data, before }; the row a viewer's @read judges is data.
+    #[test]
+    fn a_before_persists_push_reaches_the_viewer_who_may_read_the_written_row() {
+        assert!(pushed_save_visible_to(true, "bob"), "bob is the assignee of the written row");
+        assert!(!pushed_save_visible_to(true, "carol"), "control: carol may read neither row");
+    }
+
+    #[test]
+    fn control_a_plain_persists_push_is_judged_on_its_payload_row() {
+        assert!(pushed_save_visible_to(false, "bob"));
+        assert!(!pushed_save_visible_to(false, "carol"));
+    }
+
     fn items_of(live: &mut broadcast::Receiver<LiveBroadcastItem>, event: &str) -> Vec<LiveBroadcastItem> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut seen = Vec::new();
