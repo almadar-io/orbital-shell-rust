@@ -91,8 +91,7 @@ pub fn boot_embedded(
     program_json: &str,
     env: &BootEnv,
 ) -> anyhow::Result<Arc<Host>> {
-    let schema: orbital_core::OrbitalSchema =
-        serde_json::from_str(program_json).map_err(|e| anyhow::anyhow!("parse the program: {e}"))?;
+    let schema = orbital_core::schema::parse_schema(program_json).map_err(|e| anyhow::anyhow!("parse the program: {e}"))?;
     if schema.lazy_pages.as_ref().is_some_and(|pages| !pages.is_empty()) {
         anyhow::bail!("the embedded program `{}` lists lazy pages, and an embedded program has no folder their files sit beside", schema.name);
     }

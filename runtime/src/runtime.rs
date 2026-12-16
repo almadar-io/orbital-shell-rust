@@ -445,6 +445,20 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             .map_err(|e| e.to_string())
     }
 
+    fn mount_later(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[orbital_core::effects::MountSeed],
+        payload: Value,
+        done: orbital_core::runtime::kernel::guest_hosting::MountDone,
+    ) {
+        let host = &self.host;
+        host.kernel
+            .post_route_mount(&host.kernel.program_turn(), route_mount(route, crumb, seeds, None, payload, None), None, None, host.guest_post(false))
+            .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
+    }
+
     fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>, frame: Option<orbital_core::runtime::kernel::guest_hosting::IsolatedFrame>) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
         let posted = match leg {

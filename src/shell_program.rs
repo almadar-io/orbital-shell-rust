@@ -91,8 +91,7 @@ fn served_program(request: &GenerateRequest) -> Result<String, ShellFailure> {
             format!("serialize the served program: {e}"),
         )
     };
-    let value = serde_json::to_value(served).map_err(serialize)?;
-    serde_json::to_string(&orbital_core::util::canonical_json(&value)).map_err(serialize)
+    orbital_core::json_value::program_document(served).map_err(|e| serialize(<serde_json::Error as serde::ser::Error>::custom(e)))
 }
 
 fn renderer(request: &GenerateRequest) -> Result<RustRenderer, ShellFailure> {
