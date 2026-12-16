@@ -5730,8 +5730,8 @@ mod tests {
         program
     }
 
-    /// `chained_shelf_program(false)` whose `Seeder` is a page trait with an `INIT` of its own, as the catalog composes
-    /// std-mock-page-seed: it is a seed of the mount and its `$MOUNT` listener at once.
+    /// `chained_shelf_program(false)` whose `Seeder` is a page trait with an `INIT` of its own, as a catalog guest composes
+    /// a page trait that is a seed of the mount and its `$MOUNT` listener at once.
     fn page_seeder_shelf_program() -> serde_json::Value {
         let mut program = chained_shelf_program(false);
         let seeder = &mut program["orbitals"][0]["traits"][0]["stateMachine"];
