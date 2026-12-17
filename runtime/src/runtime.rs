@@ -328,10 +328,9 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
         runtime.broadcast_persisted(&response, asker.as_deref());
         let mut pushed = response.clone();
         runtime.kernel.stamp_emitted_sources(&mut pushed);
-        runtime.kernel.seal_outcomes(&mut pushed, &outcomes, None, false);
         stamp_hops(&mut pushed, &outcomes, runtime.kernel.hop_effects());
         let ran = HostRan { orbital: None, trait_name, event, payload, entity_id: &row };
-        push_host_dispatch(&runtime.live_tx, Some(&runtime.kernel), &ran, pushed, asker.as_deref());
+        push_host_dispatch(&runtime.live_tx, Some(&runtime.kernel), &ran, pushed, &outcomes, asker.as_deref());
         let answer: Value = serde_json::to_value(&response)
             .and_then(serde_json::from_value)
             .map_err(|e| failure(format!("program/dispatch: the response does not serialize: {e}")))?;
@@ -1024,18 +1023,19 @@ fn push_host_dispatch(
     kernel: Option<&RuntimeKernel>,
     ran: &HostRan<'_>,
     response: orbital_core::EventResponse,
+    outcomes: &[(String, ProcessEventResult)],
     client_id: Option<&str>,
 ) {
     let orbital = ran.orbital.clone().or_else(|| kernel.and_then(|k| k.orbital_of_trait(ran.trait_name)));
-    let (Some(client_id), Some(orbital)) = (client_id, orbital) else {
-        return;
-    };
     let response = match kernel {
-        Some(kernel) => match kernel.completion_push(ran.trait_name, response) {
+        Some(kernel) => match kernel.sealed_completion_push(ran.trait_name, response, outcomes, client_id.filter(|_| orbital.is_some())) {
             Some(response) => response,
             None => return,
         },
         None => response,
+    };
+    let (Some(client_id), Some(orbital)) = (client_id, orbital) else {
+        return;
     };
     let (response, payload) = match kernel {
         Some(kernel) => (kernel.client_view(response), kernel.browser_completion_payload(ran.trait_name, ran.payload)),
@@ -1515,8 +1515,6 @@ impl Host {
                         let kernel = stamping.upgrade();
                         if let Some(kernel) = &kernel {
                             kernel.stamp_emitted_sources(&mut response);
-                            let _session = client_id.map(|client| kernel.enter_session(client));
-                            kernel.seal_outcomes(&mut response, &outcomes, None, false);
                         }
                         broadcast_persisted(&tx, &response, client_id);
                         if let Some(kernel) = &kernel {
@@ -1526,7 +1524,7 @@ impl Host {
                         }
                         stamp_hops(&mut response, &outcomes, kernel.as_ref().is_some_and(|k| k.hop_effects()));
                         let ran = HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: &site.entity_id };
-                        push_host_dispatch(&tx, kernel.as_deref(), &ran, response, client_id);
+                        push_host_dispatch(&tx, kernel.as_deref(), &ran, response, &outcomes, client_id);
                     }
                     Err(error) => {
                         tracing::warn!(
