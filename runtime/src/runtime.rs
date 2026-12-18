@@ -475,6 +475,22 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         Ok(outcomes)
     }
 
+    fn step_later(
+        &self,
+        trait_name: &str,
+        row: Option<&str>,
+        event: &str,
+        payload: Value,
+        tick: Option<&str>,
+        frame: Option<orbital_core::runtime::kernel::guest_hosting::IsolatedFrame>,
+        done: orbital_core::runtime::kernel::guest_hosting::StepDone,
+    ) {
+        let host = &self.host;
+        let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
+        host.post_sent_by(start, &self.posted(), None, host.guest_post(false), Some((trait_name, event)))
+            .when_ready(move |landed| done(landed.map_err(|e| dispatch_host_error(e).to_string())));
+    }
+
     fn drive_by_lolo(&self) -> Result<(), String> {
         self.host.sink.park_completions();
         let replaced = self.host.lolo_ticks.lock().replace(LoloTicks::default());
@@ -2630,6 +2646,41 @@ mod tests {
         let kernel = Arc::downgrade(&guest.kernel());
         drop(guest);
         assert!(kernel.upgrade().is_none(), "a dropped guest host must free its kernel; strong refs left: {}", kernel.strong_count());
+    }
+
+    fn walking_guest() -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
+        let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
+        let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "walking", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Back",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Walker", "linkedEntity": "Job", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "touched" }],
+                    "transitions": [{ "from": "idle", "to": "touched", "event": "WALK" }] } }],
+                "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }] }] }]
+        }))
+        .expect("schema");
+        guest.register(schema).expect("registers");
+        guest.mount(None, None, &[], Value::Null).expect("mounts");
+        guest
+    }
+
+    fn moves(outcomes: &DispatchOutcomes) -> Vec<(String, String)> {
+        outcomes.iter().map(|(_, r)| (r.previous_state.to_string(), r.new_state.to_string())).collect()
+    }
+
+    // G-ORBITAL-CORE-366: a hosted guest's step answered later runs the same step the blocking form runs, and answers once
+    // its message lands.
+    #[test]
+    fn a_hosted_guests_step_answered_later_moves_as_the_blocking_step_does() {
+        let (sent, landed) = std::sync::mpsc::channel();
+        walking_guest().step_later("Walker", None, "WALK", Value::Null, None, None, Box::new(move |outcomes| drop(sent.send(outcomes))));
+        let later = landed.recv_timeout(std::time::Duration::from_secs(30)).expect("the step answered").expect("the step ran");
+        let blocking = walking_guest().step("Walker", None, "WALK", Value::Null, None, None, None, None).expect("the step ran");
+        assert_eq!(moves(&later), vec![("idle".to_string(), "touched".to_string())]);
+        assert_eq!(moves(&later), moves(&blocking));
     }
 
     struct RecordingGuests {
