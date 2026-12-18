@@ -258,7 +258,7 @@ impl SelfSubstrate {
             "program/resolve-rows" => {
                 return runtime.resolve_rows_answer(posted, args).map_err(|(message, status)| SubstrateFailure {
                     errors: status
-                        .map(|(code, status)| vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)])
+                        .map(|(code, status)| vec![Value::object(ValueMap::from_iter([("code".into(), Value::from(code)), ("message".into(), Value::from(message.clone())), ("status".into(), Value::from(i64::from(status)))]))])
                         .unwrap_or_default(),
                     message,
                 })
@@ -279,7 +279,7 @@ impl SelfSubstrate {
         };
         if let (Some(options), [_, payload, _]) = (request.filter(|options| !options.is_empty()), args) {
             let answer = runtime.request_answer_for(posted, payload, &options).map_err(|(message, code, status)| SubstrateFailure {
-                errors: vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)],
+                errors: vec![Value::object(ValueMap::from_iter([("code".into(), Value::from(code)), ("message".into(), Value::from(message.clone())), ("status".into(), Value::from(i64::from(status)))]))],
                 message,
             })?;
             return Ok(answer);
@@ -366,8 +366,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
                 format!("program/open: this host has no program port to resolve the lazy pages of `{behavior}`"),
             ));
         };
-        let named: Value = serde_json::from_value(serde_json::json!({ "behavior": behavior })).map_err(|e| failure(e.to_string()))?;
-        let options: Value = serde_json::from_value(serde_json::json!({ "lazy": file })).map_err(|e| failure(e.to_string()))?;
+        let named: Value = Value::object(ValueMap::from_iter([("behavior".into(), Value::from(behavior))]));
+        let options: Value = Value::object(ValueMap::from_iter([("lazy".into(), Value::from(file))]));
         let answer = port.run("behavior/resolve", &[named, options])?;
         orbital_core::value_deserialize::from_value(&answer)
             .map_err(|e| failure(format!("behavior/resolve: the lazy program `{file}` of `{behavior}` is not a resolved program: {e}")))
@@ -512,7 +512,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                 }
                 lolo.handed
                     .iter()
-                    .map(|(run, (trait_name, tick))| serde_json::from_value(serde_json::json!({ "run": run, "kind": "tick", "trait": trait_name, "tick": tick })).unwrap_or(Value::Null))
+                    .map(|(run, (trait_name, tick))| Value::object(ValueMap::from_iter([("run".into(), Value::from(run.clone())), ("kind".into(), Value::from("tick")), ("trait".into(), Value::from(trait_name.clone())), ("tick".into(), Value::from(tick.clone()))])))
                     .collect()
             })
             .unwrap_or_default();
@@ -540,7 +540,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn begin_leg(&self, payload: &Value, options: &ValueMap) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
         let failure = |(message, code, status): LegFailure| orbital_core::effects::executor::SubstrateFailure {
-            errors: vec![serde_json::from_value(serde_json::json!({ "code": code, "message": message, "status": status })).unwrap_or(Value::Null)],
+            errors: vec![Value::object(ValueMap::from_iter([("code".into(), Value::from(code)), ("message".into(), Value::from(message.clone())), ("status".into(), Value::from(i64::from(status)))]))],
             message,
         };
         if let Some(run) = options.get("run").and_then(Value::as_str) {
@@ -1992,7 +1992,7 @@ impl Host {
         }
         let response = if flags.wire { self.kernel.client_view(response) } else { response };
         if flags.framed {
-            let (head, body) = self.kernel.framed_answer(&response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
+            let (head, body) = self.kernel.framed_answer(response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
             let mut answer = orbital_core::value_serialize::to_value(&head).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?;
             if let Value::Object(fields) = &mut answer {
                 fields.insert("framed".to_string().into(), Value::bytes(body));
