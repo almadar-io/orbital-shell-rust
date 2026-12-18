@@ -7,7 +7,19 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-SHELL-RUST-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-SHELL-RUST-093`
+Next code: `G-ORBITAL-SHELL-RUST-095`
+
+- **G-ORBITAL-SHELL-RUST-093** [mechanical] — A framed answer's head is encoded twice: `respond_leg` (`runtime/src/runtime.rs`, the `flags.framed` branch) gets `(head, body)` from core's `framed_answer`, which already wrote the head into the body bytes (`js_json_bytes_with_repeats`), then converts the same head to a `Value` again (`value_serialize::to_value(&head)`) to answer beside `framed`. The response clone was removed in core 91ed14ae / shell 4ba9d05; the second encode stays because removing it needs either a head-to-`Value` path in core or a wire change (the answer carrying only `framed`), and `a_framed_wire_request_answers_its_head_and_the_framed_body` pins the head fields beside `framed`. Owner: orbital-shell-rust runtime with core `framed_answer`. Reproduce: a framed `program/dispatch` leg with a large payload, allocation count on `respond_leg`. Prevention rung: none in validate; an allocation pin in the shell tests.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-SHELL-RUST-094** [mechanical] — `Host.legs` entries with no owner session are never reaped: `legs` (`runtime/src/runtime.rs`) takes an `OpenLeg` for each tick, completion, request and plain dispatch a `.lolo` kernel begins, and is emptied only when the kernel finishes the leg or by `drop_ended_legs_of`, which removes legs whose `owner` session has ended (pinned by `a_leg_of_an_ended_session_is_closed_and_a_live_ones_stays`). `Plain` and `Tick` legs have `owner: None`, so if the `.lolo` kernel run that began them is dropped or crashes before finishing, they stay, with their state, outcomes and lineage, until the host stops. No declared end event exists to reap them on. Owner: orbital-shell-rust runtime. Reproduce: begin a plain leg, drop the driving kernel run without finishing it, and `legs` keeps it. Prevention rung: none in validate; a test that a leg is closed when the run that began it ends.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
 
 - **G-ORBITAL-SHELL-RUST-092** [mechanical] — `a_reconnect_mount_carrying_the_frame_rebuilds_it_exactly` (runtime/src/runtime.rs:10666) fails on the 2026-12-18 merged erlang tree: after a reconnect mount carrying `{ topic: "app" }`, the frame is rebuilt but a READ_BACK on the session reads `""` ("the rebuilt session was reset by INIT"). `runtime.rs` is byte-identical to erlang's pre-merge HEAD, and the merge changed no core code on this path, so it is likely red at erlang `e15b4829d` (P-086 B6's ViewRecord and whole-rows changes), unconfirmed. orbital-shell-rust with orbital-core (reconnect mount, frame rebuild). Reproduce: `ALMADAR_ROOT=$HOME/.almadar/worktrees/erlang cargo test -p orbital-shell-rust a_reconnect_mount_carrying_the_frame_rebuilds_it_exactly`. Prevention rung: (3) the verifiers (the shell-rust suite in the merge gate). Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
 
