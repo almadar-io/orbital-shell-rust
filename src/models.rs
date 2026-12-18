@@ -575,13 +575,13 @@ mod tests {
         if with_trait {
             let mut t = OirTrait::new("Chunk");
             let mut listened = OirEvent::new("CHUNK");
-            let mut schema = OirTypeMap::new();
+            let mut schema = OirTypeMap::default();
             schema.insert("text".into(), OirType::String);
             schema.insert("size".into(), OirType::Number);
             listened.payload_schema = Some(schema);
             listened.payload_required_fields = ["text", "size"].into_iter().map(String::from).collect();
             let mut emitted = OirEvent::new("CHUNKED");
-            let mut schema = OirTypeMap::new();
+            let mut schema = OirTypeMap::default();
             schema.insert("count".into(), OirType::Integer);
             emitted.payload_schema = Some(schema);
             emitted.payload_required_fields = ["count"].into_iter().map(String::from).collect();
@@ -714,12 +714,12 @@ mod tests {
     fn a_trait_with_config_knobs_declares_one_typed_config_with_defaults() {
         let mut m = OirModule::new("app", "1.0.0");
         let mut t = OirTrait::new("Game");
-        let mut schema = orbital_core::ir::OirConfigSchema::new();
+        let mut schema = orbital_core::ir::OirConfigSchema::default();
         schema.insert("running".into(), knob(OirType::Boolean));
         schema.insert("pointsPerKill".into(), knob(OirType::Number));
         schema.insert("label".into(), knob(OirType::String));
         t.declared_config_schema = Some(schema);
-        let mut defaults = orbital_core::ir::OirObject::new();
+        let mut defaults = orbital_core::ir::OirObject::default();
         defaults.insert("running".into(), OirValue::Bool(true));
         defaults.insert("pointsPerKill".into(), OirValue::Number(10.0));
         t.declared_config_defaults = Some(defaults);
@@ -733,13 +733,13 @@ mod tests {
     fn a_config_enum_knob_hoists_its_enum_once() {
         let mut m = OirModule::new("app", "1.0.0");
         let mut t = OirTrait::new("Game");
-        let mut schema = orbital_core::ir::OirConfigSchema::new();
+        let mut schema = orbital_core::ir::OirConfigSchema::default();
         schema.insert(
             "mode".into(),
             OirConfigFieldType { field_type: OirType::String, values: Some(vec!["fast".into(), "slow".into()]) },
         );
         t.declared_config_schema = Some(schema);
-        let mut defaults = orbital_core::ir::OirObject::new();
+        let mut defaults = orbital_core::ir::OirObject::default();
         defaults.insert("mode".into(), OirValue::String("fast".into()));
         t.declared_config_defaults = Some(defaults);
         m.traits.push(t);
@@ -763,7 +763,7 @@ mod tests {
 
     fn payload_module(ty: OirType) -> OirModule {
         let mut m = module(true);
-        let mut schema = OirTypeMap::new();
+        let mut schema = OirTypeMap::default();
         schema.insert("reason".into(), ty);
         schema.insert("plain".into(), OirType::String);
         m.traits[0].events[1].payload_schema = Some(schema);
