@@ -5359,7 +5359,7 @@ mod tests {
         let mut declaring = dispatching_program();
         declaring.name = "DeskLocales".to_string();
         declaring.orbitals.clear();
-        declaring.locales = Some(vec!["en".to_string()]);
+        declaring.locales = Some(vec![orbital_core::schema::NonEmptyText::lit("en")]);
         runtime.register_schema(declaring).unwrap();
         let (_, errors) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "xx" })).unwrap_err();
         assert!(dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "locale": "en" })).is_ok(), "control: a declared locale");
