@@ -3965,6 +3965,7 @@ mod tests {
         runtime.kernel.set_cost_meter(Some(Arc::new(StepMeter(std::sync::atomic::AtomicU64::new(0)))));
         let mut plain = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         let mut costed = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"], "cost": true }));
+        assert!(orbital_core::alloc_meter::metering(), "a cost subscriber switches allocation counting on");
         trace_poll(&mut plain);
         trace_poll(&mut costed);
         runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();

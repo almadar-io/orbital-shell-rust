@@ -159,12 +159,16 @@ impl TraceJournal {
             });
         }
         let id = self.next_subscriber.fetch_add(1, Ordering::SeqCst);
+        let cost = options.get("cost").and_then(Value::as_bool).unwrap_or(false);
+        if cost {
+            orbital_core::alloc_meter::set_metering(true);
+        }
         let mut subscribers = self.subscribers.lock();
         let _ = sender.send(wire(serde_json::json!({ "type": "trace-attached", "instance": self.instance, "programVersion": self.version.load(Ordering::SeqCst), "nextSeq": self.seq.load(Ordering::SeqCst) })));
         subscribers.push(Subscription {
             id,
             traits,
-            cost: options.get("cost").and_then(Value::as_bool).unwrap_or(false),
+            cost,
             steps: options.get("steps").and_then(Value::as_bool).unwrap_or(false),
             entity: options
                 .get("seedEntityId")
