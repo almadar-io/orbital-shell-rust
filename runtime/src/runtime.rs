@@ -358,7 +358,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
     }
 
     /// Answered by this host's program port (`behavior/resolve <behavior> { lazy: <file> }`), which resolves the one page.
-    fn lazy_program(&self, behavior: &str, file: &str) -> Result<orbital_core::OrbitalSchema, orbital_core::effects::executor::SubstrateFailure> {
+    fn lazy_program(&self, behavior: &str, file: &str, split_pages: bool) -> Result<orbital_core::OrbitalSchema, orbital_core::effects::executor::SubstrateFailure> {
         let failure = |message: String| orbital_core::effects::executor::SubstrateFailure { message, errors: Vec::new() };
         let Some(SubstratePort(port)) = &self.substrate else {
             return Err(orbital_core::runtime::agent_ports::guest_failure(
@@ -367,7 +367,11 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
             ));
         };
         let named: Value = Value::object(ValueMap::from_iter([("behavior".into(), Value::from(behavior))]));
-        let options: Value = Value::object(ValueMap::from_iter([("lazy".into(), Value::from(file))]));
+        let mut options = ValueMap::from_iter([("lazy".into(), Value::from(file))]);
+        if split_pages {
+            options.insert("splitPages".into(), Value::Bool(true));
+        }
+        let options: Value = Value::object(options);
         let answer = port.run("behavior/resolve", &[named, options])?;
         orbital_core::value_deserialize::from_value(&answer)
             .map_err(|e| failure(format!("behavior/resolve: the lazy program `{file}` of `{behavior}` is not a resolved program: {e}")))
