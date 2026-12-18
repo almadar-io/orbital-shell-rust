@@ -6815,7 +6815,7 @@ mod tests {
         let event = |at: usize| format!("{}_{at}", name.to_uppercase());
         let commit = |at: usize| {
             let (guest, request) = &steps[at];
-            serde_json::json!(["kernel/commit", guest, request, { "key": format!("{name}-{at}"), "emit": { "success": event(at), "failure": "FAILED" } }])
+            serde_json::json!(["kernel/submit", guest, [{ "commit": request }], { "key": format!("{name}-{at}"), "emit": { "success": event(at), "failure": "FAILED" } }])
         };
         let events = (0..steps.len()).map(|at| serde_json::json!({ "key": event(at), "name": event(at) })).collect();
         let transitions = (0..steps.len())
@@ -6828,7 +6828,7 @@ mod tests {
     }
 
     /// The keeper program opened as a `.lolo`-kernel split guest by an opener that runs it through the operators a
-    /// `.lolo` kernel uses: INIT kept with `kernel/commit` (the boot), then a viewer's READ leg (begin, one step in the leg,
+    /// `.lolo` kernel uses: INIT kept with a `kernel/submit` commit (the boot), then a viewer's READ leg (begin, one step in the leg,
     /// finish). The events the leg answers.
     fn keeper_through_the_operators() -> Vec<String> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -6931,7 +6931,7 @@ mod tests {
     }
 
     /// The `(trait, event)` steps of a viewer's mount leg of `/` after BOOT ran in the guest's program session: natively,
-    /// or through the operators a `.lolo` kernel uses (BOOT kept with `kernel/commit`; in the leg, the `$MOUNT` delivery
+    /// or through the operators a `.lolo` kernel uses (BOOT kept with a `kernel/submit` commit; in the leg, the `$MOUNT` delivery
     /// and then the INIT seed, each one committed step).
     fn mount_keeper_steps(lolo: bool) -> Vec<(String, String)> {
         mount_keeper_steps_of(mount_keeper_program(), lolo)
