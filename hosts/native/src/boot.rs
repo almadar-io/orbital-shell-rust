@@ -66,6 +66,7 @@ pub fn boot_app(
     env: &BootEnv,
     trace_by_default: bool,
     unconnected_session_expiry: Option<std::time::Duration>,
+    compile_islands: Option<std::path::PathBuf>,
 ) -> anyhow::Result<Arc<Host>> {
     let runtime = boot(
         schema,
@@ -76,6 +77,7 @@ pub fn boot_app(
         HostConfig {
             substrate: Some(port),
             unconnected_session_expiry,
+            compile_islands,
             step_budget: orbital_core::runtime::config::SERVED_STEP_BUDGET,
             ..HostConfig::default()
         },
@@ -328,7 +330,7 @@ mod composed_tests {
     #[test]
     fn the_composed_boot_drives_its_background_ticks() {
         let ticks = serde_json::json!([{ "name": "beat", "interval": 10, "runsInBackground": true, "effects": [["persist", "create", "Memo", { "n": 1 }]] }]);
-        let host = boot_app(schema_of(persistent_program(ticks)), Path::new("app.orb"), port(), &Default::default(), true, None).unwrap();
+        let host = boot_app(schema_of(persistent_program(ticks)), Path::new("app.orb"), port(), &Default::default(), true, None, None).unwrap();
         let first: orbital_core::Value = serde_json::from_value(serde_json::json!({ "id": "m0", "n": 0 })).unwrap();
         host.persistence().create("Memo", &first).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -391,7 +393,7 @@ mod composed_tests {
         let dir = lazy_files("app", true);
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
-        let host = boot_app(schema, &app, port(), &Default::default(), false, None).unwrap();
+        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None).unwrap();
         host.kernel().program_turn().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
         assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
     }
@@ -401,7 +403,7 @@ mod composed_tests {
         let dir = lazy_files("served", true);
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
-        let host = boot_app(schema, &app, port(), &Default::default(), false, None).unwrap();
+        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None).unwrap();
         assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::SERVED_STEP_BUDGET);
     }
 

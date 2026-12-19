@@ -73,6 +73,9 @@ pub struct HostConfig {
     /// The kernel's unit budget (`KernelConfig::step_budget`): the command-line one unless the caller serves, which sets
     /// `SERVED_STEP_BUDGET`. The guests this host opens get the same.
     pub step_budget: u64,
+    /// The directory the compiled islands of each trait that runs are kept in: `Some` makes this process compile them
+    /// in the background (EXEC-EVAL-14); `None` compiles nothing.
+    pub compile_islands: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for HostConfig {
@@ -87,6 +90,7 @@ impl std::fmt::Debug for HostConfig {
             .field("anchors", &self.anchors)
             .field("unconnected_session_expiry", &self.unconnected_session_expiry)
             .field("step_budget", &self.step_budget)
+            .field("compile_islands", &self.compile_islands)
             .finish()
     }
 }
@@ -845,6 +849,7 @@ impl Default for HostConfig {
             anchors: None,
             unconnected_session_expiry: None,
             step_budget: KernelConfig::default().step_budget,
+            compile_islands: None,
         }
     }
 }
@@ -1395,15 +1400,6 @@ fn host_error(e: KernelError) -> HostError {
     }
 }
 
-/// Compile the program's islands and publish them to every thread that evaluates (EXEC-EVAL-14): a run on a compiled
-/// island answers and charges exactly as the walker, so an island that does not compile only leaves its loop walked.
-fn publish_islands(schema: &orbital_core::OrbitalSchema) {
-    match orbital_core_tier::publish_program(schema) {
-        Ok(count) => tracing::debug!(target: orbital_core::logging::ns::SERVER_DATA, program = %schema.name, islands = count, "published islands"),
-        Err(error) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, program = %schema.name, %error, "islands not published"),
-    }
-}
-
 impl Host {
     /// Create a new runtime with the given persistence adapter
     pub fn new<T>(adapter: Arc<T>) -> Self
@@ -1426,6 +1422,12 @@ impl Host {
         persistence: Arc<dyn PersistenceAdapter>,
         config: HostConfig,
     ) -> Self {
+        if let Some(cache) = &config.compile_islands {
+            static COMPILER: std::sync::Once = std::sync::Once::new();
+            COMPILER.call_once(|| {
+                orbital_core::evaluator::islands::install_compiler(Arc::new(orbital_core_tier::BackgroundCompiler::new(Some(cache.clone()))));
+            });
+        }
         let entity_source: Arc<dyn EntitySource> =
             Arc::new(PersistenceEntitySource::new(persistence.clone()));
         let substrate = Arc::new(SelfSubstrate {
@@ -1666,7 +1668,6 @@ impl Host {
         self.declare_capabilities(&schema);
         self.handles.kv.name_program(&schema);
         self.kernel.set_os_anchors(self.handles.anchors.clone());
-        publish_islands(&schema);
         self.kernel
             .register_schema(schema)
             .map_err(host_error)?;
@@ -2218,7 +2219,6 @@ impl Host {
         let persistence = self.persistence.clone();
         self.kernel.on_lazy_loaded(Arc::new(move |kernel, schema| {
             declare_persistence_capabilities(kernel, persistence.as_ref(), schema);
-            publish_islands(schema);
         }));
     }
 
@@ -2714,8 +2714,10 @@ mod tests {
     #[test]
     fn a_hosted_guests_step_answered_later_moves_as_the_blocking_step_does() {
         let (sent, landed) = std::sync::mpsc::channel();
-        walking_guest().step_later("Walker", None, "WALK", Value::Null, None, None, Box::new(move |outcomes| drop(sent.send(outcomes))));
+        let guest = walking_guest();
+        guest.step_later("Walker", None, "WALK", Value::Null, None, None, Box::new(move |outcomes| drop(sent.send(outcomes))));
         let later = landed.recv_timeout(std::time::Duration::from_secs(30)).expect("the step answered").expect("the step ran");
+        drop(guest);
         let blocking = walking_guest().step("Walker", None, "WALK", Value::Null, None, None, None, None).expect("the step ran");
         assert_eq!(moves(&later), vec![("idle".to_string(), "touched".to_string())]);
         assert_eq!(moves(&later), moves(&blocking));
