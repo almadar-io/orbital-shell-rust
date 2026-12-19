@@ -35,9 +35,10 @@ impl Drop for BackgroundServer {
 }
 
 fn listening(payload: &Value) -> anyhow::Result<(String, u16)> {
-    let address = payload.get_path("host").and_then(Value::as_str)
+    let address = payload.get_path("host");
+    let address = address.as_deref().and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("HTTP1_LISTENING has no host"))?;
-    let port = payload.get_path("port").and_then(Value::as_number)
+    let port = payload.get_path("port").as_deref().and_then(Value::as_number)
         .filter(|port| port.is_finite() && *port >= 1.0 && *port <= f64::from(u16::MAX) && port.fract() == 0.0)
         .ok_or_else(|| anyhow::anyhow!("HTTP1_LISTENING has no bound port"))?;
     Ok((address.to_string(), port as u16))
