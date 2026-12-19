@@ -42,7 +42,7 @@ impl PatternRenderer for BehaviorViewRenderer {
         let traits = data
             .and_then(|v| v.as_object())
             .and_then(|o| o.get("traits"))
-            .and_then(|v| v.as_array())
+            .and_then(|v| v.as_boxed_list())
             .map(|a| a.to_vec())
             .unwrap_or_default();
         let mut lines: Vec<Line> = vec![Line::from(Span::styled(

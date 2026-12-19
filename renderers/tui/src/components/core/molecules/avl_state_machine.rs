@@ -43,12 +43,12 @@ impl PatternRenderer for AvlStateMachineRenderer {
             .to_string();
         let states = tro
             .and_then(|o| o.get("states"))
-            .and_then(|v| v.as_array())
+            .and_then(|v| v.as_boxed_list())
             .map(|a| a.to_vec())
             .unwrap_or_default();
         let transitions = tro
             .and_then(|o| o.get("transitions"))
-            .and_then(|v| v.as_array())
+            .and_then(|v| v.as_boxed_list())
             .map(|a| a.to_vec())
             .unwrap_or_default();
         let active = get_string_or(props, "activeState", "");

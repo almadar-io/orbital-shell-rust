@@ -119,10 +119,12 @@ impl TraceJournal {
         let traits: Vec<String> = match options.get("traits") {
             Some(Value::Array(items))
                 if items
-                    .iter()
-                    .all(|item| item.as_str().is_some_and(|s| !s.is_empty())) =>
+                    .as_boxed()
+                    .is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(|s| !s.is_empty()))) =>
             {
                 items
+                    .as_boxed()
+                    .unwrap_or_default()
                     .iter()
                     .filter_map(Value::as_str)
                     .map(str::to_string)

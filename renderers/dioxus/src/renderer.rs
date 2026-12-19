@@ -127,12 +127,14 @@ impl<'a> DioxusView<'a> {
     }
 
     pub fn render_node(&self, registry: &DioxusPatternRegistry, node: &Value) -> Element {
-        match node {
-            Value::Array(items) => rsx! {
+        if let Some(items) = node.as_list() {
+            return rsx! {
                 for item in items.iter() {
-                    {self.render_node(registry, item)}
+                    {self.render_node(registry, &item)}
                 }
-            },
+            };
+        }
+        match node {
             Value::String(text) => {
                 if let Some(source) = trait_ref_name(text) {
                     if let Some(content) = self.trait_content.get(&source) {

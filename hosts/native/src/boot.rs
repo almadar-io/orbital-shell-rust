@@ -284,8 +284,8 @@ mod composed_tests {
             let name = orbital_core::json_value::value_to_json(&args[1])["appName"].clone();
             let mut orbitals = Vec::new();
             let mut locales = Vec::new();
-            for program in programs {
-                let json = orbital_core::json_value::value_to_json(program);
+            for program in programs.view().iter() {
+                let json = orbital_core::json_value::value_to_json(&program);
                 orbitals.extend(json["orbitals"].as_array().cloned().unwrap_or_default());
                 locales.extend(json["locales"].as_array().cloned().unwrap_or_default());
             }

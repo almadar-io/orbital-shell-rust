@@ -98,8 +98,8 @@ fn painted_items() -> Vec<String> {
             .get("items")
             .cloned()
             .unwrap_or(Value::Null);
-        match items {
-            Value::Array(rows) => rows
+        match items.as_list() {
+            Some(rows) => rows
                 .iter()
                 .map(|r| {
                     r.as_object()
@@ -110,7 +110,7 @@ fn painted_items() -> Vec<String> {
                         .to_string()
                 })
                 .collect(),
-            other => panic!("items is not resolved to rows: {other:?}"),
+            None => panic!("items is not resolved to rows: {items:?}"),
         }
     })
 }

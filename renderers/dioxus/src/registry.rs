@@ -203,10 +203,10 @@ impl DioxusPatternRegistry {
         entity: Option<&Value>,
         view: &DioxusView<'_>,
     ) -> Element {
-        if let Value::Array(items) = spec {
+        if let Some(items) = spec.as_list() {
             return rsx! {
                 for item in items.iter() {
-                    {self.render_spec(item, entity, view)}
+                    {self.render_spec(&item, entity, view)}
                 }
             };
         }

@@ -41,8 +41,8 @@ impl PatternRenderer for VersionDiffRenderer {
             text.push('\n');
             for line in o
                 .and_then(|o| o.get("lines"))
-                .and_then(|v| v.as_array())
-                .cloned()
+                .and_then(|v| v.as_boxed_list())
+                .map(|l| l.to_vec())
                 .unwrap_or_default()
             {
                 let lo = line.as_object();

@@ -57,7 +57,7 @@ impl PatternRenderer for AvlTransitionExplainerRenderer {
             .map(|v| v.to_string());
         let effects = tro
             .and_then(|o| o.get("effects"))
-            .and_then(|v| v.as_array())
+            .and_then(|v| v.as_boxed_list())
             .map(|a| a.to_vec())
             .unwrap_or_default();
         let mut lines: Vec<Line> = vec![Line::from(Span::styled(

@@ -36,7 +36,7 @@ impl PatternRenderer for FlowCanvasRenderer {
             .and_then(|o| o.get("schema"))
             .and_then(|s| s.as_object())
             .and_then(|o| o.get("orbitals"))
-            .and_then(|v| v.as_array())
+            .and_then(|v| v.as_boxed_list())
             .map(|a| a.to_vec())
             .unwrap_or_default();
         let lines: Vec<Line> = orbitals

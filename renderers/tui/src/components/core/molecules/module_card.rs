@@ -42,13 +42,13 @@ impl PatternRenderer for ModuleCardRenderer {
         let field_count = data
             .and_then(|v| v.as_object())
             .and_then(|o| o.get("fields"))
-            .and_then(|v| v.as_array())
+            .and_then(|v| v.as_list())
             .map(|a| a.len())
             .unwrap_or(0);
         let trait_count = data
             .and_then(|v| v.as_object())
             .and_then(|o| o.get("traits"))
-            .and_then(|v| v.as_array())
+            .and_then(|v| v.as_list())
             .map(|a| a.len())
             .unwrap_or(0);
         let lines = vec![

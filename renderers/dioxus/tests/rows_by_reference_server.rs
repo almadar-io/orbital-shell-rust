@@ -101,14 +101,14 @@ fn painted_items() -> Option<Vec<String>> {
         let core = &borrow.as_ref().unwrap().core;
         let contents = painted_slot_contents(core, "main");
         assert_eq!(contents.len(), 1);
-        match contents[0]
+        let items = contents[0]
             .props
             .as_object()
             .unwrap()
             .get("items")
-            .cloned()?
-        {
-            Value::Array(rows) => Some(
+            .cloned()?;
+        match items.as_list() {
+            Some(rows) => Some(
                 rows.iter()
                     .map(|r| {
                         r.as_object()
@@ -120,7 +120,7 @@ fn painted_items() -> Option<Vec<String>> {
                     })
                     .collect(),
             ),
-            other => panic!("items is not resolved to rows: {other:?}"),
+            None => panic!("items is not resolved to rows: {items:?}"),
         }
     })
 }
