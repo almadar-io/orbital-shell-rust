@@ -1395,6 +1395,15 @@ fn host_error(e: KernelError) -> HostError {
     }
 }
 
+/// Compile the program's islands and publish them to every thread that evaluates (EXEC-EVAL-14): a run on a compiled
+/// island answers and charges exactly as the walker, so an island that does not compile only leaves its loop walked.
+fn publish_islands(schema: &orbital_core::OrbitalSchema) {
+    match orbital_core_tier::publish_program(schema) {
+        Ok(count) => tracing::debug!(target: orbital_core::logging::ns::SERVER_DATA, program = %schema.name, islands = count, "published islands"),
+        Err(error) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, program = %schema.name, %error, "islands not published"),
+    }
+}
+
 impl Host {
     /// Create a new runtime with the given persistence adapter
     pub fn new<T>(adapter: Arc<T>) -> Self
@@ -1657,6 +1666,7 @@ impl Host {
         self.declare_capabilities(&schema);
         self.handles.kv.name_program(&schema);
         self.kernel.set_os_anchors(self.handles.anchors.clone());
+        publish_islands(&schema);
         self.kernel
             .register_schema(schema)
             .map_err(host_error)?;
@@ -2207,7 +2217,8 @@ impl Host {
         self.kernel.set_lazy_source(source);
         let persistence = self.persistence.clone();
         self.kernel.on_lazy_loaded(Arc::new(move |kernel, schema| {
-            declare_persistence_capabilities(kernel, persistence.as_ref(), schema)
+            declare_persistence_capabilities(kernel, persistence.as_ref(), schema);
+            publish_islands(schema);
         }));
     }
 
