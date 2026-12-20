@@ -343,7 +343,6 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
         for (name, value) in env {
             host.handles.set_env(name, value.clone());
         }
-        host.tap_completions();
         let host = host.shared();
         let live = Mutex::new(host.subscribe_live());
         Arc::new(GuestOf { host, live })
@@ -824,6 +823,10 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         for (trait_name, tick) in self.host.hold_for_lolo(due) {
             self.host.kernel.send_due_tick(&trait_name, &tick);
         }
+    }
+
+    fn report_completions(&self) {
+        self.host.tap_completions();
     }
 
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
@@ -2726,12 +2729,14 @@ mod tests {
     struct RecordingGuests {
         inner: HostGuests,
         opened: Mutex<Vec<std::sync::Weak<RuntimeKernel>>>,
+        hosts: Mutex<Vec<std::sync::Weak<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>>>,
     }
 
     impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for RecordingGuests {
         fn open(&self, integrations: GuestIntegrations, cwd: Option<&str>, env: &[(String, Option<String>)], program: bool) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
             let host = self.inner.open(integrations, cwd, env, program);
             self.opened.lock().push(Arc::downgrade(&host.kernel()));
+            self.hosts.lock().push(Arc::downgrade(&host));
             host
         }
 
@@ -2884,7 +2889,7 @@ mod tests {
     /// answers the weak handles of every guest kernel opened, after the close settled.
     fn open_then_close(program: serde_json::Value, open: serde_json::Value) -> Vec<std::sync::Weak<RuntimeKernel>> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }, opened: Mutex::new(Vec::new()) });
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }, opened: Mutex::default(), hosts: Mutex::default() });
         runtime.kernel.set_guest_hosting(recording.clone());
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -2939,6 +2944,75 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let opened = recording.opened.lock().clone();
         opened
+    }
+
+    /// Opens a guest, has it ask one keyed file read, lets the answer land with nobody following the guest, and answers how many outcomes the guest's host holds for its opener.
+    fn held_for_the_opener_after_a_late_answer(open: serde_json::Value) -> usize {
+        let guest = serde_json::json!({
+            "name": "Late", "typeContractVersion": 1, "osGrants": { "anchored": { "fs": [{ "anchor": "cwd", "glob": "Cargo.toml", "modes": ["read"] }] } },
+            "orbitals": [{ "name": "Late",
+                "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "boolean", "default": false }] },
+                "traits": [{ "name": "Asker", "linkedEntity": "Doc", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "ASK", "name": "Ask" }, { "key": "GOT", "name": "Got" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "ASK", "effects": [["os/read-file", { "anchor": "cwd", "path": "Cargo.toml" }, { "key": "late", "emit": { "success": "GOT", "failure": "GOT" } }]] },
+                        { "from": "idle", "to": "idle", "event": "GOT", "effects": [["set", "@entity.seen", true]] }] } }],
+                "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }] }] }]
+        });
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }, opened: Mutex::default(), hosts: Mutex::default() });
+        runtime.kernel.set_guest_hosting(recording.clone());
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "failed", "type": "string", "default": "" }, { "name": "open", "type": "boolean", "default": false }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "declared"] }], "anchored": { "fs": [{ "anchor": "cwd", "glob": "Cargo.toml", "modes": ["read"] }] } },
+                "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "OPEN", "name": "Open" }, { "key": "OPENED", "name": "Opened" }, { "key": "FAILED", "name": "Failed" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", open, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.open", true]] },
+                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failed", "@payload.error"]] }] } }] }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut asked = false;
+        loop {
+            let opener = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+            assert!(opener["failed"].as_str().is_none_or(str::is_empty), "the open was refused: {opener}");
+            let host = recording.hosts.lock().first().and_then(std::sync::Weak::upgrade);
+            if let Some(host) = host {
+                let kernel = host.kernel();
+                if !asked && opener["open"] == true {
+                    asked = true;
+                    assert_eq!(host.tick_pass().unwrap().len(), 0, "the open leaves nothing for a later pass");
+                    host.step_later("Asker", None, "ASK", Value::Null, None, None, Box::new(|stepped| assert!(stepped.is_ok(), "the ask ran")));
+                }
+                let row = serde_json::to_value(&kernel.program_turn().snapshot_trait("Asker", None).entity).unwrap();
+                if row["seen"] == true && !kernel.owner_work_in_flight() {
+                    return host.tick_pass().unwrap().len();
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "the late answer never landed: {opener}, asked {asked}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    // G-CROSS-632: `client: false` says the guest's viewers follow its own stream, so its opener never reads what its
+    // late answers moved and the host keeps none of it (EXEC-CONC-16).
+    #[test]
+    fn g_cross_632_a_guest_whose_viewers_are_its_own_holds_no_late_answer_for_its_opener() {
+        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "split": true, "client": false, "declared": true })), 0);
+    }
+
+    #[test]
+    fn control_a_guest_its_opener_paints_holds_a_late_answer_until_the_opener_reads_it() {
+        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "declared": true })), 1, "one level, no split");
+        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "split": true, "declared": true })), 1, "split, its client program handed to the opener");
     }
 
     fn freeable_guest_program() -> serde_json::Value {
