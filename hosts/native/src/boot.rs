@@ -58,7 +58,7 @@ pub fn boot_file_with(
 
 /// A composed app booted with the substrate `port` installed and its ticks driven (`orb serve`, and a cli program's
 /// `orb-run: server` hand-off): the store is the kernel's in-memory store. `unconnected_session_expiry` is the hand-off's
-/// `orb-session-expiry-minutes` (`HostConfig::unconnected_session_expiry`).
+/// `orb-session-expiry-minutes` (`HostConfig::unconnected_session_expiry`). `rows` is the hand-off's planned rows, `[{ entity, rows }]`, written through the kernel's `program/open` row writer before the first `INIT`.
 pub fn boot_app(
     schema: orbital_core::OrbitalSchema,
     schema_path: &Path,
@@ -67,6 +67,7 @@ pub fn boot_app(
     trace_by_default: bool,
     unconnected_session_expiry: Option<std::time::Duration>,
     compile_islands: Option<std::path::PathBuf>,
+    rows: Option<orbital_core::Value>,
 ) -> anyhow::Result<Arc<Host>> {
     let runtime = boot(
         schema,
@@ -82,6 +83,9 @@ pub fn boot_app(
             ..HostConfig::default()
         },
     )?;
+    if let Some(rows) = rows {
+        runtime.kernel().seed_rows_as_open(&rows).map_err(|e| anyhow::anyhow!("seed rows: {e}"))?;
+    }
     release_boot_memory();
     runtime.kernel().keep_clock();
     Ok(runtime)
@@ -330,7 +334,7 @@ mod composed_tests {
     #[test]
     fn the_composed_boot_drives_its_background_ticks() {
         let ticks = serde_json::json!([{ "name": "beat", "interval": 10, "runsInBackground": true, "effects": [["persist", "create", "Memo", { "n": 1 }]] }]);
-        let host = boot_app(schema_of(persistent_program(ticks)), Path::new("app.orb"), port(), &Default::default(), true, None, None).unwrap();
+        let host = boot_app(schema_of(persistent_program(ticks)), Path::new("app.orb"), port(), &Default::default(), true, None, None, None).unwrap();
         let first: orbital_core::Value = serde_json::from_value(serde_json::json!({ "id": "m0", "n": 0 })).unwrap();
         host.persistence().create("Memo", &first).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -342,6 +346,31 @@ mod composed_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    fn memo_rows() -> orbital_core::Value {
+        serde_json::from_value(serde_json::json!([{ "entity": "Memo", "rows": [{ "id": "m1", "n": 1 }, { "id": "m2", "n": 2 }] }])).unwrap()
+    }
+
+    #[test]
+    fn a_composed_boot_with_rows_has_them_in_its_store() {
+        let host = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), port(), &Default::default(), false, None, None, Some(memo_rows())).unwrap();
+        let mut ids: Vec<String> = memos(&host).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        assert_eq!(ids, ["m1", "m2"]);
+    }
+
+    #[test]
+    fn control_a_composed_boot_without_rows_starts_empty() {
+        let host = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), port(), &Default::default(), false, None, None, None).unwrap();
+        assert!(memos(&host).is_empty());
+    }
+
+    #[test]
+    fn edge_rows_naming_an_undeclared_entity_refuse_the_boot() {
+        let rows: orbital_core::Value = serde_json::from_value(serde_json::json!([{ "entity": "Ghost", "rows": [{ "id": "g" }] }])).unwrap();
+        let error = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), port(), &Default::default(), false, None, None, Some(rows)).err().expect("refused");
+        assert!(error.to_string().contains("Ghost"), "{error}");
     }
 
     fn lazy_files(tag: &str, with_lazy_file: bool) -> std::path::PathBuf {
@@ -393,7 +422,7 @@ mod composed_tests {
         let dir = lazy_files("app", true);
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
-        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None).unwrap();
+        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None, None).unwrap();
         host.kernel().program_turn().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
         assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
     }
@@ -403,7 +432,7 @@ mod composed_tests {
         let dir = lazy_files("served", true);
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
-        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None).unwrap();
+        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None, None).unwrap();
         assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::SERVED_STEP_BUDGET);
     }
 
