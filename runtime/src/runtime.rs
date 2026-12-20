@@ -2335,31 +2335,15 @@ impl Host {
         if !drive_ticks {
             return wait.answer(&outcomes, || false, timeout);
         }
-        // The kernel fires the due ticks; this caller only tells the wait to look again each time the kernel rings.
         self.kernel.keep_clock();
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let bell = self.kernel.host_wake();
-        std::thread::scope(|scope| {
-            scope.spawn(|| loop {
-                let seen = bell.generation();
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                lineage.notify();
-                bell.sleep(seen, None);
-            });
-            let kernel = Arc::clone(&self.kernel);
-            // This host serves one caller, so every due tick, mailed message and finite keyed call still open is work the
-            // delivery caused: a retry a timer starts answers as the first try would (EXEC-CONC-10, EXEC-INBOUND-1).
-            let answer = wait.answer(
-                &outcomes,
-                move || kernel.due_ticks_open() || !kernel.program_turn().pending_background_ticks().is_empty() || kernel.owner_work_in_flight() || kernel.work_in_flight(),
-                timeout,
-            );
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            bell.ring();
-            answer
-        })
+        let kernel = Arc::clone(&self.kernel);
+        // This host serves one caller, so every due tick, mailed message and finite keyed call still open is work the
+        // delivery caused: a retry a timer starts answers as the first try would (EXEC-CONC-10, EXEC-INBOUND-1).
+        wait.answer(
+            &outcomes,
+            move || kernel.due_ticks_open() || !kernel.program_turn().pending_background_ticks().is_empty() || kernel.owner_work_in_flight() || kernel.work_in_flight(),
+            timeout,
+        )
     }
 
     /// The trait that handles `event` as an inbound hook in `orbital`, when a client route's request names
