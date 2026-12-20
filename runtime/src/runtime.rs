@@ -5319,7 +5319,7 @@ mod tests {
     #[test]
     fn a_wire_answer_lists_its_hops_without_their_effects_by_default() {
         let runtime = desk();
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         let hop = answer["transitions"].as_array().and_then(|hops| hops.iter().find(|hop| hop["trait"] == "Notes")).cloned().unwrap_or_else(|| panic!("no Notes hop: {answer}"));
         assert_eq!(hop["effects"], serde_json::json!([]), "{hop}");
     }
@@ -5328,7 +5328,7 @@ mod tests {
     fn control_a_wire_answer_carries_hop_effects_when_the_kernel_asks_for_them() {
         let runtime = desk();
         runtime.kernel.set_hop_effects(true);
-        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         let hop = answer["transitions"].as_array().and_then(|hops| hops.iter().find(|hop| hop["trait"] == "Notes")).cloned().unwrap_or_else(|| panic!("no Notes hop: {answer}"));
         assert!(hop["effects"].as_array().is_some_and(|effects| !effects.is_empty()), "{hop}");
     }
