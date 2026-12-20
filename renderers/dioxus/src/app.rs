@@ -23,6 +23,7 @@ fn spawn_server_leg<T: Send + 'static>(
     finish: impl FnOnce(T) + 'static,
 ) {
     let (tx, rx) = futures_channel::oneshot::channel();
+    #[allow(clippy::disallowed_methods)] // a blocking server HTTP leg: host I/O, never a kernel step
     std::thread::spawn(move || {
         let _ = tx.send(job());
     });

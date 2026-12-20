@@ -217,6 +217,7 @@ fn commands() -> Sender<Command> {
     COMMANDS
         .get_or_init(|| {
             let (sender, receiver) = mpsc::channel();
+            #[allow(clippy::disallowed_methods)] // the audio device worker: host I/O, never a kernel step
             std::thread::Builder::new()
                 .name("almadar-native-audio".into())
                 .spawn(move || run_audio(receiver))

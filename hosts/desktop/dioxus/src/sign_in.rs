@@ -342,6 +342,7 @@ pub mod desktop {
         mut tokens: DeviceTokens,
         signed_in: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
+        #[allow(clippy::disallowed_methods)] // the token renewal loop: auth HTTP I/O, never a kernel step
         std::thread::spawn(move || loop {
             let Ok(viewer) = viewer_of(&tokens.id_token) else { return };
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);

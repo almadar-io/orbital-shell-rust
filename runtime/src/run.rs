@@ -108,6 +108,7 @@ pub fn stop_on_signal() -> anyhow::Result<Stop> {
     let (mut interrupt, mut terminate) = signals.block_on(async {
         Ok::<_, std::io::Error>((signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?))
     })?;
+    #[allow(clippy::disallowed_methods)] // the signal waiter: OS signal I/O, never a kernel step
     std::thread::Builder::new().name("orb-run-signals".to_string()).spawn(move || {
         signals.block_on(async {
             tokio::select! {
@@ -125,6 +126,7 @@ pub fn stop_on_signal() -> anyhow::Result<Stop> {
     let stop = Stop::default();
     let sender = stop.clone();
     let signals = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    #[allow(clippy::disallowed_methods)] // the signal waiter: OS signal I/O, never a kernel step
     std::thread::Builder::new().name("orb-run-signals".to_string()).spawn(move || {
         let _ = signals.block_on(tokio::signal::ctrl_c());
         sender.stop();
