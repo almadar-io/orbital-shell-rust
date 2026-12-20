@@ -29,7 +29,7 @@ pub use orbital_core::runtime::{
 };
 use orbital_core::ValueMap;
 use orbital_core::{
-    runtime::{EntitySource, KernelConfig, KernelError, RuntimeKernel},
+    runtime::{config::KernelRole, EntitySource, KernelConfig, KernelError, RuntimeKernel},
     LiveBroadcastItem, RuntimeEnvironment, SharedEventBus, TraitState, Value,
 };
 use parking_lot::{Mutex, RwLock};
@@ -70,9 +70,9 @@ pub struct HostConfig {
     /// How long a session whose live stream never opened may stay quiet before the kernel frees it (EXEC-DIST-9);
     /// `None` never frees one. The guests this host opens get the same.
     pub unconnected_session_expiry: Option<std::time::Duration>,
-    /// The kernel's unit budget (`KernelConfig::step_budget`): the command-line one unless the caller serves, which sets
-    /// `SERVED_STEP_BUDGET`. The guests this host opens get the same.
-    pub step_budget: u64,
+    /// The role this host runs the kernel as; the kernel derives its unit budget from it (`KernelConfig::for_role`).
+    /// The guests this host opens take the same role.
+    pub role: KernelRole,
     /// The directory the compiled islands of each trait that runs are kept in: `Some` makes this process compile them
     /// in the background (EXEC-EVAL-14); `None` compiles nothing.
     pub compile_islands: Option<std::path::PathBuf>,
@@ -89,7 +89,7 @@ impl std::fmt::Debug for HostConfig {
             .field("clock", &self.clock.as_ref().map(|_| "pinned"))
             .field("anchors", &self.anchors)
             .field("unconnected_session_expiry", &self.unconnected_session_expiry)
-            .field("step_budget", &self.step_budget)
+            .field("role", &self.role)
             .field("compile_islands", &self.compile_islands)
             .finish()
     }
@@ -323,7 +323,7 @@ impl SelfSubstrate {
 struct HostGuests {
     substrate: Option<SubstratePort>,
     unconnected_session_expiry: Option<std::time::Duration>,
-    step_budget: u64,
+    role: KernelRole,
 }
 
 impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
@@ -334,7 +334,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
         }
         config.anchors = guest_anchors(cwd, env);
         config.unconnected_session_expiry = self.unconnected_session_expiry;
-        config.step_budget = self.step_budget;
+        config.role = self.role;
         let host = Host::with_config(Arc::new(super::store::DriverAdapter::memory()), config);
         let host = match integrations {
             GuestIntegrations::Live => host,
@@ -851,7 +851,7 @@ impl Default for HostConfig {
             clock: None,
             anchors: None,
             unconnected_session_expiry: None,
-            step_budget: KernelConfig::default().step_budget,
+            role: KernelRole::CommandLine,
             compile_islands: None,
         }
     }
@@ -872,7 +872,7 @@ impl From<HostConfig> for KernelConfig {
             substrate_handler: None,
             clock: config.clock,
             unit: None,
-            step_budget: config.step_budget,
+            step_budget: config.role.step_budget(),
             runtime_rows_in_kernel: config.runtime_rows_in_kernel,
             test_hosts: false,
             load_check: KernelConfig::default().load_check,
@@ -1450,7 +1450,7 @@ impl Host {
         kernel.set_guest_hosting(Arc::new(HostGuests {
             substrate: config.substrate.clone(),
             unconnected_session_expiry: config.unconnected_session_expiry,
-            step_budget: config.step_budget,
+            role: config.role,
         }));
         kernel.set_unconnected_session_expiry(config.unconnected_session_expiry);
         kernel.set_memory_settler(Arc::new(|| {
@@ -2681,7 +2681,7 @@ mod tests {
     #[test]
     fn a_closed_hosted_guest_frees_its_host_and_kernel() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         guest.register(freeable_guest_schema()).expect("registers");
         let kernel = Arc::downgrade(&guest.kernel());
@@ -2691,7 +2691,7 @@ mod tests {
 
     fn walking_guest() -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "walking", "typeContractVersion": 1,
@@ -2889,7 +2889,7 @@ mod tests {
     /// answers the weak handles of every guest kernel opened, after the close settled.
     fn open_then_close(program: serde_json::Value, open: serde_json::Value) -> Vec<std::sync::Weak<RuntimeKernel>> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }, opened: Mutex::default(), hosts: Mutex::default() });
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }, opened: Mutex::default(), hosts: Mutex::default() });
         runtime.kernel.set_guest_hosting(recording.clone());
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -2961,7 +2961,7 @@ mod tests {
                 "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }] }] }]
         });
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }, opened: Mutex::default(), hosts: Mutex::default() });
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }, opened: Mutex::default(), hosts: Mutex::default() });
         runtime.kernel.set_guest_hosting(recording.clone());
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -3029,7 +3029,7 @@ mod tests {
     #[test]
     fn a_guest_host_still_held_keeps_its_kernel() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget };
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         guest.register(freeable_guest_schema()).expect("registers");
         let kernel = Arc::downgrade(&guest.kernel());
@@ -3125,7 +3125,7 @@ mod tests {
 
     fn expiring_guest(expiry: Option<std::time::Duration>) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, &[], false);
         // The guest's kernel keeps its own clock, which wakes at the quiet session's expiry (EXEC-DIST-9).
         guest.kernel().keep_guest_clock(Arc::new(|_due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)>| {}));
         drop(guest.kernel().program_turn().admit_request(Some("tab-a"), true, false).expect("a mount sets a fresh session up"));
@@ -3148,29 +3148,29 @@ mod tests {
 
     fn guest_opened_with_env(env: &[(String, Option<String>)]) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, env, false)
+        HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, env, false)
     }
 
-    fn guest_budget(host_budget: u64) -> u64 {
+    fn guest_budget(role: KernelRole) -> u64 {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let config = HostConfig { step_budget: host_budget, ..HostConfig::default() };
+        let config = HostConfig { role, ..HostConfig::default() };
         let host = Host::with_config(Arc::new(super::super::store::DriverAdapter::memory()), config);
-        assert_eq!(host.kernel().config().step_budget, host_budget, "the host's kernel runs under its config's budget");
-        let guests = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: host.kernel().config().step_budget };
+        assert_eq!(host.kernel().config().step_budget, role.step_budget(), "the host's kernel runs under its role's budget");
+        let guests = HostGuests { substrate: None, unconnected_session_expiry: None, role };
         guests.open(GuestIntegrations::Live, None, &[], false).kernel().config().step_budget
     }
 
     #[test]
     fn a_guest_of_a_served_host_runs_under_the_served_budget() {
         let served = orbital_core::runtime::config::SERVED_STEP_BUDGET;
-        assert_eq!(guest_budget(served), served);
+        assert_eq!(guest_budget(KernelRole::Served), served);
     }
 
     #[test]
     fn control_a_guest_of_a_command_line_host_runs_under_the_command_line_budget() {
         let command_line = orbital_core::runtime::config::COMMAND_LINE_STEP_BUDGET;
-        assert_eq!(HostConfig::default().step_budget, command_line);
-        assert_eq!(guest_budget(command_line), command_line);
+        assert_eq!(HostConfig::default().role, KernelRole::CommandLine);
+        assert_eq!(guest_budget(KernelRole::CommandLine), command_line);
     }
 
     /// A guest's credentials are the env it was opened with over the host's, the one environment its `os/getenv` reads
@@ -3203,7 +3203,7 @@ mod tests {
 
     fn guest_with_a_detached_child() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, i32) {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, &[], false);
         let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Spawner", "typeContractVersion": 1,
             "orbitals": [{
@@ -3343,7 +3343,7 @@ mod tests {
 
     fn opened_keyed_guest() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, Arc<RuntimeKernel>) {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, step_budget: KernelConfig::default().step_budget }.open(GuestIntegrations::Live, None, &[], false);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, &[], false);
         guest.register(keyed_guest_program()).unwrap();
         let kernel = guest.kernel();
         let _ = kernel.start_owners();

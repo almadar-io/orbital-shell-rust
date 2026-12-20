@@ -79,7 +79,7 @@ pub fn boot_app(
             substrate: Some(port),
             unconnected_session_expiry,
             compile_islands,
-            step_budget: orbital_core::runtime::config::SERVED_STEP_BUDGET,
+            role: orbital_core::runtime::config::KernelRole::Served,
             ..HostConfig::default()
         },
     )?;
