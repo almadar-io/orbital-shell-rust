@@ -234,35 +234,8 @@ impl Mixer {
         self.frame as f64 / self.rate as f64
     }
 
-    /// A stop or a ramp for a key no command started fails the whole ask, before anything plays.
-    pub fn check(&self, commands: &[Command]) -> Result<(), Failure> {
-        let mut known: Vec<&str> = self.voices.keys().map(String::as_str).collect();
-        for command in commands {
-            match command {
-                Command::Start { key, .. } => {
-                    if !known.contains(&key.as_str()) {
-                        known.push(key);
-                    }
-                }
-                Command::Stop { key, .. } => {
-                    if !known.contains(&key.as_str()) {
-                        return Err(Failure::invalid(format!("audio/schedule: no voice named {key} was started")));
-                    }
-                    known.retain(|k| k != key);
-                }
-                Command::Ramp { key, .. } => {
-                    if !known.contains(&key.as_str()) {
-                        return Err(Failure::invalid(format!("audio/schedule: no voice named {key} was started")));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Plays exactly the declared commands. `decoded` holds every source the commands start.
+    /// Plays exactly the declared commands; a stop or ramp for a key with no voice is a no-op. `decoded` holds every source the commands start.
     pub fn apply(&mut self, commands: &[Command], decoded: &HashMap<String, Pcm>) -> Result<(), Failure> {
-        self.check(commands)?;
         for command in commands {
             if let Command::Start { source, .. } = command {
                 if !decoded.contains_key(source) {
@@ -468,8 +441,7 @@ mod tests {
         mixer.apply(&[start("a", 0.0, 0.0, None, 1.0, 1.0)], &decoded("s", ones(1.0, 10))).unwrap();
         mixer.apply(&[Command::Stop { key: "a".into(), at: 0.2 }], &HashMap::new()).unwrap();
         assert_eq!(render(&mut mixer, 4), vec![1.0, 1.0, 0.0, 0.0]);
-        let again = mixer.apply(&[Command::Stop { key: "a".into(), at: 0.5 }], &HashMap::new());
-        assert_eq!(again, Err(Failure::invalid("audio/schedule: no voice named a was started")));
+        assert_eq!(mixer.apply(&[Command::Stop { key: "a".into(), at: 0.5 }], &HashMap::new()), Ok(()));
     }
 
     #[test]
@@ -518,16 +490,15 @@ mod tests {
     }
 
     #[test]
-    fn control_a_ramp_or_a_stop_of_an_unknown_key_fails_the_ask_and_plays_nothing() {
+    fn a_ramp_or_a_stop_of_an_unknown_key_is_a_no_op_and_the_rest_of_the_ask_plays() {
         let mut mixer = Mixer::new(10, 1);
         let ramp = mixer.apply(
             &[start("a", 0.0, 0.0, None, 1.0, 1.0), Command::Ramp { key: "b".into(), param: Param::Gain, value: 0.0, at: 0.0, end_at: 1.0, curve: Curve::Linear }],
             &decoded("s", ones(1.0, 10)),
         );
-        assert_eq!(ramp, Err(Failure::invalid("audio/schedule: no voice named b was started")));
-        assert_eq!(render(&mut mixer, 3), vec![0.0, 0.0, 0.0]);
-        let stop = mixer.apply(&[Command::Stop { key: "never".into(), at: 0.0 }], &HashMap::new());
-        assert_eq!(stop, Err(Failure::invalid("audio/schedule: no voice named never was started")));
+        assert_eq!(ramp, Ok(()));
+        assert_eq!(render(&mut mixer, 3), vec![1.0, 1.0, 1.0]);
+        assert_eq!(mixer.apply(&[Command::Stop { key: "never".into(), at: 0.0 }], &HashMap::new()), Ok(()));
     }
 
     #[test]
@@ -539,13 +510,13 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_that_ended_on_its_own_can_still_be_stopped_once_and_a_ramp_of_it_is_a_no_op() {
+    fn a_voice_that_ended_on_its_own_takes_a_stop_and_a_ramp_of_it_is_a_no_op() {
         let mut mixer = Mixer::new(10, 1);
         mixer.apply(&[start("a", 0.0, 0.0, Some(0.2), 1.0, 1.0)], &decoded("s", ones(1.0, 10))).unwrap();
         assert_eq!(render(&mut mixer, 4), vec![1.0, 1.0, 0.0, 0.0]);
         mixer.apply(&[Command::Ramp { key: "a".into(), param: Param::Gain, value: 0.0, at: 0.0, end_at: 1.0, curve: Curve::Linear }], &HashMap::new()).unwrap();
         mixer.apply(&[Command::Stop { key: "a".into(), at: 0.5 }], &HashMap::new()).unwrap();
-        assert!(mixer.apply(&[Command::Stop { key: "a".into(), at: 0.6 }], &HashMap::new()).is_err());
+        assert_eq!(mixer.apply(&[Command::Stop { key: "a".into(), at: 0.6 }], &HashMap::new()), Ok(()));
     }
 
     #[test]

@@ -92,8 +92,8 @@ impl TraceJournal {
         self.enabled() || !self.pending_asks.lock().is_empty()
     }
 
-    pub fn record_ask(&self, request: &IoRequest, answer: &IoAnswer) {
-        let Some(dispatch_id) = orbital_core::runtime::dispatch_trace::answer_dispatch_id() else {
+    pub fn record_ask(&self, dispatch_id: Option<u64>, request: &IoRequest, answer: &IoAnswer) {
+        let Some(dispatch_id) = dispatch_id else {
             return;
         };
         if self.enabled() {

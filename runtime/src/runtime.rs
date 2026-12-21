@@ -771,11 +771,12 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         Ok(())
     }
 
-    fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, viewer: Option<&orbital_core::runtime::kernel::HostViewer>) -> Result<DispatchOutcomes, String> {
+    fn dispatch(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, viewer: Option<&orbital_core::runtime::kernel::HostViewer>, cost: bool) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
         let target = row.map(|row| (trait_name, row));
+        let start = orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned());
         host.finish_guest(
-            orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned()),
+            if cost { orbital_core::runtime::kernel::viewer_dispatch::measured_start(start) } else { start },
             &self.posted(),
             target,
             (trait_name, event),
@@ -1509,11 +1510,11 @@ impl Host {
         let answer: Arc<CompletionAnswerer> = {
             let slot = Arc::downgrade(&host);
             let trace = trace.clone();
-            Arc::new(move |request: &IoRequest| match slot.upgrade() {
+            Arc::new(move |ask: &orbital_core::runtime::kernel::Answering, request: &IoRequest| match slot.upgrade() {
                 Some(host) => {
                     let current = host.read().clone();
-                    let answer = current.answer(request);
-                    trace.record_ask(request, &answer);
+                    let answer = current.answer(ask, request);
+                    trace.record_ask(ask.dispatch_id(), request, &answer);
                     answer
                 }
                 None => IoAnswer::Service(Err("the host has stopped".to_string())),
@@ -1934,7 +1935,7 @@ impl Host {
         let host = self.host.read().clone();
         let scope = self.sink.begin_dispatch_for(None);
         let request = self.kernel.tick_rows_ask(trait_name);
-        let rows = match scope.answer(&|request| host.answer(request), &request) {
+        let rows = match scope.answer(&|request| host.answer(&orbital_core::runtime::kernel::Answering::outside(), request), &request) {
             IoAnswer::Rows(rows) => rows?,
             other => return Err(format!("listing the rows a tick of {trait_name} covers was answered {other:?}")),
         };
@@ -3211,7 +3212,7 @@ mod tests {
         }))
         .unwrap();
         guest.register(schema).unwrap();
-        guest.dispatch("Spawn", None, "GO", Value::Null, None).unwrap();
+        guest.dispatch("Spawn", None, "GO", Value::Null, None, false).unwrap();
         let entity = serde_json::to_value(&guest.kernel().program_turn().snapshot_trait("Spawn", None).entity).unwrap();
         let pid = entity["pid"].as_f64().unwrap_or_else(|| panic!("the guest spawned no child: {entity}")) as i32;
         (guest, pid)
@@ -3310,7 +3311,7 @@ mod tests {
         let (guest, trait_name, row, event, payload) = (Arc::clone(guest), trait_name.to_string(), row.map(str::to_string), event.to_string(), key_payload(key));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(guest.dispatch(&trait_name, row.as_deref(), &event, payload, None));
+            let _ = tx.send(guest.dispatch(&trait_name, row.as_deref(), &event, payload, None, false));
         });
         rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the guest's dispatch ended").expect("the guest's dispatch succeeded")
     }
@@ -6804,7 +6805,7 @@ mod tests {
             assert!(guest.finish_plain(&id).is_err(), "a finished plain leg is closed");
             outcomes
         } else {
-            guest.dispatch("Back", None, "STORE", Value::Null, None).unwrap()
+            guest.dispatch("Back", None, "STORE", Value::Null, None, false).unwrap()
         };
         let moved = outcomes.iter().map(|(t, r)| (t.clone(), r.previous_state.clone(), r.new_state.clone(), r.executed)).collect();
         (moved, serde_json::to_value(&host.kernel.program_turn().snapshot_trait("Back", None).entity).unwrap())
@@ -6823,7 +6824,7 @@ mod tests {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
-        guest.dispatch("Back", Some("row-7"), "STORE", Value::Null, None).unwrap();
+        guest.dispatch("Back", Some("row-7"), "STORE", Value::Null, None, false).unwrap();
         let row = |id: Option<&str>| serde_json::to_value(&host.kernel.program_turn().snapshot_trait("Back", id).entity).unwrap();
         assert_eq!(row(Some("row-7"))["n"], serde_json::json!(1), "STORE ran on row-7");
         assert_ne!(row(None)["n"], serde_json::json!(1), "control: the default row was not stepped");
@@ -6869,7 +6870,7 @@ mod tests {
             guest.in_leg(&id, Box::new(|| guest.step("Keeper", row.as_deref(), "READ", Value::Null, None, Some(&id), None, None).map(|_| Value::Null))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
-            guest.dispatch("Keeper", None, "INIT", Value::Null, None).unwrap();
+            guest.dispatch("Keeper", None, "INIT", Value::Null, None, false).unwrap();
             host.request_answer(&payload, &options).unwrap()
         };
         let answer = orbital_core::json_value::value_to_json(&answer);
@@ -7151,7 +7152,7 @@ mod tests {
                 .unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
-            guest.dispatch("Keeper", None, "INIT", Value::Null, None).unwrap();
+            guest.dispatch("Keeper", None, "INIT", Value::Null, None, false).unwrap();
             host.request_answer(&payload, &options).unwrap()
         };
         let answer = orbital_core::json_value::value_to_json(&answer);

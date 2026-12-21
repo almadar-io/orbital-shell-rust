@@ -669,7 +669,6 @@ fn timeline_ask(
             Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "audio": audio, "wall": wall })))
         }
         PortAsk::Schedule(commands) => {
-            shared.lock().map_err(|_| poisoned())?.check(&commands)?;
             let named = timeline::sources(&commands);
             for source in &named {
                 if decoded.contains_key(source) {
