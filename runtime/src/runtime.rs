@@ -194,7 +194,10 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
             Err(broadcast::error::TryRecvError::Empty) => return StreamPoll::Waiting,
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
                 receiver = receiver.resubscribe();
-                return StreamPoll::Item(runtime.kernel.live_resync_value());
+                return match runtime.kernel.live_resync_value() {
+                    Ok(value) => StreamPoll::Item(value),
+                    Err(error) => StreamPoll::Failed(error.to_string()),
+                };
             }
             Err(broadcast::error::TryRecvError::Closed) => return StreamPoll::Ended,
         };
@@ -203,7 +206,10 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
             turn.session_viewer().is_ok_and(|viewer| runtime.live_item_visible_to(item, &viewer))
         };
         if item.delivered_to(client_id.as_deref(), readable) {
-            return StreamPoll::Item(runtime.kernel.live_stream_value(&item));
+            return match runtime.kernel.live_stream_value(&item) {
+                Ok(value) => StreamPoll::Item(value),
+                Err(error) => StreamPoll::Failed(error.to_string()),
+            };
         }
     })
 }
@@ -218,7 +224,10 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
     Box::new(move || {
         let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
         match stream.next(&runtime.kernel) {
-            Some(frame) => StreamPoll::Item(frame.value(runtime.kernel.clock_now())),
+            Some(frame) => match frame.value(runtime.kernel.clock_now()) {
+                Ok(value) => StreamPoll::Item(value),
+                Err(error) => StreamPoll::Failed(error.to_string()),
+            },
             None => StreamPoll::Waiting,
         }
     })
@@ -807,12 +816,19 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn take_host_dispatches(&self) -> Vec<Value> {
         let mut live = self.live.lock();
         let mut dispatches = Vec::new();
+        let resync = || record([("kind", Value::from("resync")), ("type", Value::from("resync"))]);
         loop {
             match live.try_recv() {
-                Ok(item) => dispatches.extend(item.host_item_value()),
+                Ok(item) => match item.host_item_value() {
+                    Ok(value) => dispatches.extend(value),
+                    Err(error) => {
+                        tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, event = %item.event, %error, "live item not serialized; the client reseeds");
+                        dispatches.push(resync());
+                    }
+                },
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     *live = live.resubscribe();
-                    dispatches.push(record([("kind", Value::from("resync")), ("type", Value::from("resync"))]));
+                    dispatches.push(resync());
                 }
                 Err(_) => break,
             }
@@ -9401,7 +9417,7 @@ mod tests {
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Main", "targetTrait": "Panel", "event": "GO", "clientId": "tab-1" })).unwrap();
         let pushed = items_of(&mut live, "DONE");
         assert_eq!(pushed.len(), 1, "the asking tab is sent the completion: {pushed:?}");
-        let frame = serde_json::to_value(pushed[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(pushed[0].frame_value().unwrap()).unwrap();
         let emitted: Vec<&str> = frame["response"]["emittedEvents"].as_array().map(|e| e.iter().filter_map(|e| e["event"].as_str()).collect()).unwrap_or_default();
         assert!(emitted.contains(&"SHOWN"), "the page trait's emit for the browser rides the push: {frame}");
     }
@@ -9444,7 +9460,7 @@ mod tests {
             let (n, id, framed) = kernel_frames.next_after("tab-2", cursor).unwrap();
             cursor = n;
             assert_eq!(id, format!("twin-{}", index + 1));
-            assert_eq!(framed.frame_value(), item.frame_value());
+            assert_eq!(framed.frame_value().unwrap(), item.frame_value().unwrap());
         }
     }
 
@@ -9563,7 +9579,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Reader");
         assert_eq!(frame["request"]["targetTrait"], "Files");
@@ -9577,7 +9593,7 @@ mod tests {
         let mut seen = Vec::new();
         while std::time::Instant::now() < deadline {
             match stream.next(&runtime.kernel) {
-                Some(frame) => seen.push(serde_json::to_value(frame.value(0.0)).unwrap()),
+                Some(frame) => seen.push(serde_json::to_value(frame.value(0.0).unwrap()).unwrap()),
                 None if seen.iter().any(|f| f["data"]["type"] == "dispatch" || f["type"] == "dispatch") => break,
                 None => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
@@ -9666,7 +9682,7 @@ mod tests {
         assert_eq!(ran(&answer), vec![("Files".to_string(), "idle".to_string(), "READ".to_string())], "control: the request's own answer lists its step: {answer}");
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(ran(&frame["response"]), vec![("Files".to_string(), "idle".to_string(), "READ_DONE".to_string())], "a deferred completion's push lists the steps the host ran: {frame}");
     }
 
@@ -9761,7 +9777,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Desk");
         assert_eq!(frame["request"]["targetTrait"], "Panel");
@@ -10105,7 +10121,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("painted two hops later"), "{frame}");
     }
 
@@ -10120,7 +10136,7 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert!(items[0].delivered_to(Some("tab-1"), |_| false));
         assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
-        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["response"]["states"]["Panel"], "shown", "{frame}");
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("read after the tool"), "the tab is sent what the completion painted: {frame}");
     }
@@ -10139,7 +10155,7 @@ mod tests {
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ", "clientId": "tab-1" })).unwrap();
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         frames_in(&frame["response"])["Files"].clone()
     }
 
@@ -10404,7 +10420,7 @@ mod tests {
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ", "clientId": "tab-1" })).unwrap();
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        let frame = serde_json::to_value(items[0].frame_value()).unwrap();
+        let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert!(frame["request"].get("payload").is_none(), "the completion payload rode the push: {frame}");
         assert!(frame["response"]["emittedEvents"].as_array().is_none_or(|e| e.iter().all(|e| e["event"] != "SEEN")), "SEEN has no client listener: {frame}");
     }
