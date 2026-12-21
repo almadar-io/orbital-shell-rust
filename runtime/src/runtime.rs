@@ -1429,7 +1429,8 @@ impl Host {
         if let Some(cache) = &config.compile_islands {
             static COMPILER: std::sync::Once = std::sync::Once::new();
             COMPILER.call_once(|| {
-                orbital_core::evaluator::islands::install_compiler(Arc::new(orbital_core_tier::BackgroundCompiler::new(Some(cache.clone()))));
+                let compiler = Arc::new(orbital_core_tier::IslandCompiler::new(Some(cache.clone())));
+                orbital_core::evaluator::islands::install_compiler(Arc::new(orbital_core::runtime::kernel::trait_compiler::PooledTraitCompiler::new(compiler)));
             });
         }
         let entity_source: Arc<dyn EntitySource> =
