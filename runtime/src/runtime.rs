@@ -9492,6 +9492,7 @@ mod tests {
                 "name": "Desk",
                 "entity": { "name": "Note", "collection": "notes", "persistence": "persistent",
                     "fields": [{ "name": "id", "type": "string" }, { "name": "assignee", "type": "string" }],
+                    "create_policy": true,
                     "read_policy": ["=", ["object/get", "@entity", "assignee"], "@user.id"] },
                 "traits": [{
                     "name": "Notes", "linkedEntity": "Note",
@@ -9789,8 +9790,16 @@ mod tests {
         let mut live = runtime.subscribe_live();
         mount_session(&runtime, "tab-1");
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Desk", "targetTrait": "Agent", "event": "GO", "clientId": "tab-1" })).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Wait for the asker's completion (it lands on the owner's thread), then take what else arrived with it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut events = Vec::new();
+        while std::time::Instant::now() < deadline && !events.contains(&"DONE".to_string()) {
+            match live.try_recv() {
+                Ok(item) => events.push(item.event),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
         while let Ok(item) = live.try_recv() {
             events.push(item.event);
         }
@@ -10785,6 +10794,24 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(60));
         runtime.tick_pass(1000, orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
         assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()));
+    }
+
+    /// The native twin of `exec_dist_20_a_sessions_end_tells_a_listening_program_trait_the_client_id` (EXEC-DIST-20).
+    #[test]
+    fn a_sessions_end_tells_a_listening_program_trait_the_client_id() {
+        let mut program = serde_json::to_value(session_program(false)).unwrap();
+        program["orbitals"][0]["traits"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Presence", "linkedEntity": "Topic",
+            "listens": [{ "event": "$SESSION_FREED", "triggers": "GONE" }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "GONE", "effects": [["set", "@entity.seen", "@payload.clientId"]] }] } }));
+        program["orbitals"][0]["pages"] = serde_json::json!([{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Presence" }] }]);
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
+        mount_session(&runtime, "tab-a");
+        drop(open_client_stream(&runtime, "tab-a"));
+        owner_work_drained(&runtime);
+        let seen = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Presence", None).entity).unwrap()["seen"].clone();
+        assert_eq!(seen, serde_json::json!("tab-a"));
     }
 
     /// G-CROSS-706 (owner 2026-12-01): a request that is no mount, from a client this host never set a session up for,
