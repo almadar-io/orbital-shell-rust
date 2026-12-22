@@ -463,7 +463,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         // Weak: the reply slot holds this callback, and a parked commit must not keep its host alive.
         let joins = leg.map(|leg| (Arc::downgrade(host), leg.to_string()));
         let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
-        host.post_sent_by(start, &posted, None, host.guest_post(), Some((trait_name, event))).when_ready(move |landed| {
+        host.post_sent_by(start, &posted, None, host.guest_post()).when_ready(move |landed| {
             done(landed.map_err(|e| dispatch_host_error(e).to_string()).and_then(|outcomes| {
                 if let Some((host, leg)) = joins {
                     host.upgrade().ok_or_else(|| format!("no open leg {leg}"))?.join_leg(&leg, &outcomes)?;
@@ -621,7 +621,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let target = row.map(|row| (trait_name, row));
         let start = orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned());
         let start = if cost { orbital_core::runtime::kernel::viewer_dispatch::measured_start(start) } else { start };
-        host.post_sent_by(start, &self.posted(), target, host.guest_post(), Some((trait_name, event)))
+        host.post_sent_by(start, &self.posted(), target, host.guest_post())
             .when_ready(move |landed| done(landed.map_err(|e| dispatch_host_error(e).to_string())));
     }
 
@@ -2034,41 +2034,26 @@ impl Host {
         self.trace.log.lock().iter().cloned().collect()
     }
 
-    /// Post `start` as this thread's dispatch and wait for its end.
-    #[cfg(test)]
-    fn finish(
-        &self,
-        start: impl FnOnce() -> Result<orbital_core::runtime::resumable::Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
-    ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent(Box::new(move |_: &orbital_core::runtime::kernel::Turn<'_>| start()), &Posted::default())
-    }
-
     /// Post a start that owns what it reads (P-058 P5-3, step 11 W9): a viewer's dispatch is a message to its session's
     /// owner, run for `posted`'s tab and route mount while this thread waits; one begun by a thread with no viewer is a
     /// message to the program's mailbox the same way (P-058 L8); where the kernel rules it runs where it is, the kernel
     /// runs it here.
     fn finish_sent(&self, start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart, posted: &Posted) -> Result<DispatchOutcomes, HostError> {
-        self.post_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer, None).wait().map_err(dispatch_host_error)
+        self.post_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().map_err(dispatch_host_error)
     }
 
     /// Posted where `to` names (`RuntimeKernel::post_dispatch`) and not waited for, addressed to the keyed row `target`
-    /// `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b). `named` is the
-    /// `(trait, event)` it starts with, when it starts with one.
+    /// `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b).
     fn post_sent_by(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
         posted: &Posted,
         target: Option<(&str, &str)>,
         to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
-        named: Option<(&str, &str)>,
     ) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
         let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(posted.origin.clone(), posted.mount.clone(), start);
         let dispatch = match target {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
-            None => dispatch,
-        };
-        let dispatch = match named {
-            Some((trait_name, event)) => dispatch.naming(trait_name, event),
             None => dispatch,
         };
         let dispatch = dispatch.in_locale(posted.locale.as_deref());
@@ -2232,7 +2217,7 @@ impl Host {
         let posted = Posted { mount: Some(wait.lineage()), ..posted.in_session(self.kernel.inbound_session(&route, session.as_deref())) };
         let headers = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         let start = self.inbound_start(&route, headers, &body, credential, session);
-        self.post_sent_by(start, &posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer, None).when_ready(move |landed| {
+        self.post_sent_by(start, &posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).when_ready(move |landed| {
             match landed {
                 Err(error) => done(inbound_dispatch_failed(&dispatch_host_error(error))),
                 Ok(outcomes) if RuntimeKernel::inbound_answered(&route, &outcomes) => done(RuntimeKernel::inbound_answer(&route, &outcomes)),
@@ -2281,13 +2266,11 @@ impl Host {
     /// [`Self::dispatch_continuing_for`] posted, not waited for.
     fn post_continuing_for(&self, posted: &Posted, ask: DispatchAsk<'_>) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
         let DispatchAsk { trait_name, entity_id, event_name, payload, delivery, log } = ask;
-        let named = Some((trait_name, event_name));
         self.post_sent_by(
             orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), Some(entity_id.to_string()), event_name.to_string(), payload, delivery.cloned(), log.cloned(), None),
             posted,
             None,
             orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer,
-            named,
         )
     }
 
@@ -2343,7 +2326,6 @@ impl Host {
             posted,
             None,
             orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer,
-            None,
         )
     }
 
@@ -4155,8 +4137,8 @@ mod tests {
         let start = orbital_core::runtime::kernel::viewer_dispatch::event_start("Watch".to_string(), Some("A".to_string()), "NOOP".to_string(), Value::Null, None, None, None);
         let host = Arc::clone(&runtime);
         let delayed = std::thread::spawn(move || {
-            let held = Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| {
-                let progress = start(turn);
+            let held = start.around(move |turn, run| {
+                let progress = run(turn);
                 stepped.send(matches!(&progress, Ok(orbital_core::runtime::resumable::Progress::Done(_)))).unwrap();
                 released.recv_timeout(std::time::Duration::from_secs(30)).expect("the finish is released");
                 progress
