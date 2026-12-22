@@ -330,10 +330,10 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
         if program {
             config.substrate = self.substrate.clone();
         }
-        config.anchors = guest_anchors(cwd, env);
+        config.anchors = Some(guest_anchors(cwd, env));
         config.unconnected_session_expiry = self.unconnected_session_expiry;
         config.role = self.role;
-        let host = Host::with_config(Arc::new(super::store::DriverAdapter::memory()), config);
+        let host = Host::build(Arc::new(super::store::DriverAdapter::memory()), config, OperatorStore::Withheld);
         let host = match integrations {
             GuestIntegrations::Live => host,
             GuestIntegrations::Mock => host.holding_no_credentials(),
@@ -379,12 +379,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
     }
 }
 
-/// The anchors of a guest opened with `cwd` or `env`: the process's, with `cwd` as its start directory and `env` set
-/// over its environment, since an env-anchored grant resolves from them. Neither given keeps the host default.
-fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> Option<orbital_core::runtime::os_host::OsAnchors> {
-    if cwd.is_none() && env.is_empty() {
-        return None;
-    }
+/// A guest's anchors (EXEC-CONC-7): this process's directories, `cwd` as its start directory, and an environment that
+/// holds `env` alone, the kernel's account of what the opener passed and granted by name.
+fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> orbital_core::runtime::os_host::OsAnchors {
     let mut anchors = orbital_core::runtime::os_host::OsAnchors::of_process();
     if let Some(dir) = cwd {
         let home = anchors.home.clone();
@@ -393,8 +390,16 @@ fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> Option<
             _ => std::path::PathBuf::from(dir),
         });
     }
+    anchors.env = Default::default();
     anchors.env = anchors.env.overlaid(env);
-    Some(anchors)
+    anchors
+}
+
+/// Whether a host's credentials read the operator's store: a guest's never do.
+#[derive(Clone, Copy)]
+enum OperatorStore {
+    Layered,
+    Withheld,
 }
 
 /// A guest's host, and its live stream: the dispatches it ran on its own for a viewer wait there for the next tick pass.
@@ -457,18 +462,17 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     }
 
     fn step_later(&self, ask: orbital_core::runtime::kernel::guest_hosting::GuestStepLater<'_>) {
-        let orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, leg, held, frame, done } = ask;
         let host = &self.host;
-        let posted = match leg {
-            Some(leg) => match host.leg_posted(leg, held) {
+        let posted = match ask.leg {
+            Some(leg) => match host.leg_posted(leg, ask.held) {
                 Ok(posted) => posted,
-                Err(error) => return done(Err(error)),
+                Err(error) => return (ask.done)(Err(error)),
             },
             None => self.posted(),
         };
         // Weak: the reply slot holds this callback, and a parked commit must not keep its host alive.
-        let joins = leg.map(|leg| (Arc::downgrade(host), leg.to_string()));
-        let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
+        let joins = ask.leg.map(|leg| (Arc::downgrade(host), leg.to_string()));
+        let (start, done) = ask.into_start();
         host.post_sent_by(start, &posted, None, host.guest_post()).when_ready(move |landed| {
             done(landed.map_err(|e| dispatch_host_error(e).to_string()).and_then(|outcomes| {
                 if let Some((host, leg)) = joins {
@@ -1421,6 +1425,10 @@ impl Host {
         persistence: Arc<dyn PersistenceAdapter>,
         config: HostConfig,
     ) -> Self {
+        Self::build(persistence, config, OperatorStore::Layered)
+    }
+
+    fn build(persistence: Arc<dyn PersistenceAdapter>, config: HostConfig, operator_store: OperatorStore) -> Self {
         if let Some(cache) = &config.compile_islands {
             static COMPILER: std::sync::Once = std::sync::Once::new();
             COMPILER.call_once(|| {
@@ -1463,7 +1471,10 @@ impl Host {
             Some(anchors) => Credentials::from_env(anchors.env.pairs().map(|(name, value)| (name.to_string(), value.to_string())).collect()),
             None => Credentials::from_process_env(),
         };
-        let (secrets, credential_store_failure) = credentials_with_rows(environment, rows);
+        let (secrets, credential_store_failure) = match operator_store {
+            OperatorStore::Layered => credentials_with_rows(environment, rows),
+            OperatorStore::Withheld => (environment, None),
+        };
         let egress_of = Arc::clone(&kernel);
         let clock_of = Arc::clone(&kernel);
         let secrets = Arc::new(secrets.with_grant_transport(Arc::new(
@@ -2578,7 +2589,7 @@ mod tests {
 
     /// One step outside a tick, a held completion and a frame: in `leg`, or in no leg.
     fn stepped(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, trait_name: &str, row: Option<&str>, event: &str, payload: Value, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
-        stepped_answered(guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick: None, leg, held: None, frame: None, done }))
+        stepped_answered(guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick: None, leg, held: None, frame: None, viewer: None, done }))
     }
 
     /// The step `ask` posts, its answer within a bound.
@@ -2614,7 +2625,7 @@ mod tests {
     /// `WALK` to the walking guest's `Walker`, committed later in `leg` when one is named.
     fn walked_later(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Walker", row: None, event: "WALK", payload: Value::Null, tick: None, leg, held: None, frame: None, done: Box::new(move |outcomes| {
+        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Walker", row: None, event: "WALK", payload: Value::Null, tick: None, leg, held: None, frame: None, viewer: None, done: Box::new(move |outcomes| {
             let _ = tx.send(outcomes);
         }) });
         rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the step answers")
@@ -2646,7 +2657,7 @@ mod tests {
     }
 
     fn step_answered_later(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, trait_name: &str, event: &str, done: orbital_core::runtime::kernel::guest_hosting::StepDone) {
-        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row: None, event, payload: Value::Null, tick: None, leg: None, held: None, frame: None, done });
+        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row: None, event, payload: Value::Null, tick: None, leg: None, held: None, frame: None, viewer: None, done });
     }
 
     #[test]
@@ -3153,9 +3164,69 @@ mod tests {
     }
 
     #[test]
-    fn control_a_guest_opened_with_no_env_reads_the_hosts_credentials() {
+    fn a_guest_opened_with_no_env_holds_none_of_the_hosts_credentials() {
+        assert!(std::env::var("HOME").is_ok(), "the test process holds HOME");
         let guest = guest_opened_with_env(&[]);
-        assert_eq!(guest.credential_of("HOME").unwrap(), std::env::var("HOME").ok());
+        assert_eq!(guest.credential_of("HOME").unwrap(), None);
+        assert_eq!(guest.environment_of("HOME"), None);
+    }
+
+    /// A guest opened by a program holding the env grant `PATH`, passing it `grants`: whether it declares and holds `PATH`.
+    fn guest_declared_path(grants: serde_json::Value) -> serde_json::Value {
+        let open = serde_json::json!({ "route": "/", "declared": true, "integrations": "live", "grants": grants });
+        guest_read_opened(guest_with_secrets_and_a_refused_read(), serde_json::json!(["spawn", "declared"]), serde_json::json!(["PATH"]), open, serde_json::json!({ "credentials": "PATH" }))
+    }
+
+    #[test]
+    fn a_guest_declaring_a_name_its_opener_did_not_grant_is_given_no_value() {
+        let seen = guest_declared_path(serde_json::json!({}));
+        assert_eq!(seen["credentials"]["name"], "PATH", "{seen}");
+        assert_eq!(seen["credentials"]["value"], serde_json::Value::Null, "{seen}");
+    }
+
+    #[test]
+    fn control_a_guest_is_given_the_value_of_a_name_its_opener_grants() {
+        let seen = guest_declared_path(serde_json::json!({ "env": ["PATH"] }));
+        assert_eq!(seen["credentials"]["value"], std::env::var("PATH").unwrap().as_str(), "{seen}");
+    }
+
+    #[test]
+    fn control_a_host_program_is_handed_its_declared_names_from_its_environment() {
+        use orbital_core::runtime::secret_source::SecretSource;
+        let host = Host::new(Arc::new(DriverAdapter::memory()));
+        host.register_schema(serde_json::from_value(guest_with_secrets_and_a_refused_read()).unwrap()).unwrap();
+        assert_eq!(host.credentials().secret_of("PATH", None).unwrap(), std::env::var("PATH").ok());
+    }
+
+    const OPERATOR_STORE_CHILD: &str = "ORB_T_OPERATOR_STORE_CHILD";
+
+    /// The master key and store file are process settings, so the body runs in a process of its own.
+    #[test]
+    fn a_guest_never_reads_the_operators_credential_store() {
+        if std::env::var(OPERATOR_STORE_CHILD).is_err() {
+            let file = std::env::temp_dir().join(format!("orb-t-operator-store-{}.json", std::process::id()));
+            let name = std::thread::current().name().unwrap().to_string();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact"])
+                .env(OPERATOR_STORE_CHILD, "1")
+                .env("ALMADAR_CREDENTIAL_MASTER_KEY", "11".repeat(32))
+                .env("ALMADAR_CREDENTIALS_FILE", &file)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_file(&file);
+            assert!(status.success(), "the child process failed");
+            return;
+        }
+        use orbital_core::runtime::credential_store::{EncryptedCredentialStore, FileCredentialRows};
+        use orbital_core::runtime::secret_source::SecretSource;
+        EncryptedCredentialStore::from_env(Arc::new(FileCredentialRows::from_env()))
+            .unwrap()
+            .set("orb-test", "ORB_GUEST_ONLY_CREDENTIAL", "operator-secret", None)
+            .unwrap();
+        let host = Host::new(Arc::new(DriverAdapter::memory()));
+        assert_eq!(host.credentials().secret_of("ORB_GUEST_ONLY_CREDENTIAL", None).unwrap().as_deref(), Some("operator-secret"), "control: the host reads its store");
+        let guest = guest_opened_with_env(&[]);
+        assert_eq!(guest.credential_of("ORB_GUEST_ONLY_CREDENTIAL").unwrap(), None);
     }
 
     fn guest_with_a_detached_child() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, i32) {
@@ -6422,7 +6493,7 @@ mod tests {
                 }
                 let (tx, rx) = std::sync::mpsc::channel();
                 within(&guest, &id, || {
-                    guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Greeter", row: None, event, payload: Value::Null, tick: None, leg: Some(&id), held: None, frame: None, done: Box::new(move |outcomes| {
+                    guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Greeter", row: None, event, payload: Value::Null, tick: None, leg: Some(&id), held: None, frame: None, viewer: None, done: Box::new(move |outcomes| {
                         let _ = tx.send(outcomes);
                     }) });
                     Ok(())
@@ -6865,7 +6936,7 @@ mod tests {
             let rows: Vec<String> = begun["run"]["rows"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
             for row in &rows {
                 let row = (!row.is_empty()).then_some(row.as_str());
-                within(&guest, &id, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Pulse", row, event: "", payload: Value::Null, tick: Some("beat"), leg: Some(&id), held: None, frame: None, done }))).unwrap();
+                within(&guest, &id, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Pulse", row, event: "", payload: Value::Null, tick: Some("beat"), leg: Some(&id), held: None, frame: None, viewer: None, done }))).unwrap();
             }
             guest.finish_leg(&id).map_err(|f| f.message).unwrap();
             reported = guest.tick_pass().unwrap().len();
@@ -7000,7 +7071,7 @@ mod tests {
                         let (handle, trait_name, event) = (run["run"].as_str().unwrap().to_string(), run["trait"].as_str().unwrap().to_string(), run["event"].as_str().unwrap().to_string());
                         let row = run["entityId"].as_str().map(str::to_string);
                         let payload: Value = serde_json::from_value(run["payload"].clone()).unwrap();
-                        within_run(&guest, &id, &handle, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, tick: None, leg: Some(&id), held: Some(&handle), frame: None, done }))).unwrap();
+                        within_run(&guest, &id, &handle, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, tick: None, leg: Some(&id), held: Some(&handle), frame: None, viewer: None, done }))).unwrap();
                     }
                 }
             }
@@ -7853,14 +7924,16 @@ mod tests {
 
     #[test]
     fn a_guest_opened_with_env_has_it_in_the_anchors_its_env_anchored_grants_resolve_from() {
-        let anchors = super::guest_anchors(None, &[("ORB_T_GUEST_HOST".to_string(), Some("store.local".to_string())), ("HOME".to_string(), None)]).expect("env gives anchors");
+        let anchors = super::guest_anchors(None, &[("ORB_T_GUEST_HOST".to_string(), Some("store.local".to_string())), ("HOME".to_string(), None)]);
         assert_eq!(anchors.env.get("ORB_T_GUEST_HOST"), Some("store.local"));
         assert_eq!(anchors.env.get("HOME"), None, "a null value unsets the variable");
     }
 
     #[test]
-    fn control_a_guest_opened_without_cwd_or_env_keeps_the_host_default_anchors() {
-        assert!(super::guest_anchors(None, &[]).is_none());
+    fn a_guest_opened_without_cwd_or_env_starts_with_an_empty_environment() {
+        let anchors = super::guest_anchors(None, &[]);
+        assert_eq!(anchors.env.pairs().count(), 0);
+        assert_eq!(anchors.start, std::env::current_dir().ok());
     }
 
     /// The split program declaring the inbound hook `ping`, answered by Back with `{ status: 200, body: "pong" }`.
@@ -9094,6 +9167,13 @@ mod tests {
 
     /// Opens `guest` live under an opener holding `kernel: { guest: kernel_kinds }`, then answers `program/inputs { guest, ..read }`.
     fn guest_read(guest: serde_json::Value, kernel_kinds: serde_json::Value, read: serde_json::Value) -> serde_json::Value {
+        let env = serde_json::json!(["PATH", "ORB_SURELY_UNSET"]);
+        let open = serde_json::json!({ "route": "/", "declared": true, "integrations": "live", "grants": { "env": env.clone() } });
+        guest_read_opened(guest, kernel_kinds, env, open, read)
+    }
+
+    /// [`guest_read`] under an opener holding the env grant `held`, opening with `open`.
+    fn guest_read_opened(guest: serde_json::Value, kernel_kinds: serde_json::Value, held: serde_json::Value, open: serde_json::Value, read: serde_json::Value) -> serde_json::Value {
         let mut ask = read;
         ask["guest"] = serde_json::json!("@entity.guest");
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -9102,14 +9182,14 @@ mod tests {
             "orbitals": [{
                 "name": "Opener",
                 "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "answer", "type": "string" }] },
-                "osGrants": { "kernel": [{ "target": "guest", "kinds": kernel_kinds }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": kernel_kinds }], "env": held },
                 "traits": [{
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened" }, { "key": "FAILED", "name": "Failed" }, { "key": "INSPECT", "name": "Inspect" }, { "key": "SEEN", "name": "Seen" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", open, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                             { "from": "idle", "to": "idle", "event": "INSPECT", "effects": [["program/inputs", ask, { "emit": { "success": "SEEN", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] },
