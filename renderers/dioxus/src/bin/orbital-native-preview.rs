@@ -151,7 +151,7 @@ fn main() {
             serde_json::from_str(&schema_json).expect("resolved program JSON");
         let orbitals: orbital_core::Value = serde_json::from_value(program["orbitals"].clone()).expect("resolved orbitals");
         let metadata = orbital_core::json_value::value_to_json(&orbital_core::Value::object(
-            orbital_core::effects::runs_on::client_program_metadata(&orbitals),
+            orbital_core::effects::runs_on::client_program_metadata(&orbitals).expect("client metadata"),
         ));
         let root = program.as_object_mut().expect("resolved program object");
         let slot = root

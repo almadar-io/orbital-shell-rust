@@ -140,7 +140,7 @@ pub fn parse_declaration(status: u16, text: &str) -> Result<Option<IssuerDeclara
     if !(200..300).contains(&status) {
         return Err(format!("/__/auth.json answered {status}"));
     }
-    let file: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("/__/auth.json: {e}"))?;
+    let file: serde_json::Value = orbital_core::json_value::from_json_str(text).map_err(|e| format!("/__/auth.json: {e}"))?;
     let field = |name: &str| {
         file.get(name)
             .and_then(serde_json::Value::as_str)
@@ -159,7 +159,7 @@ pub fn issuer_refresh_request(declaration: &IssuerDeclaration, refresh_token: &s
 
 /// Read the issuer's refresh answer. A 401 means the refresh token is revoked, expired or reused: the viewer is signed out.
 pub fn parse_issuer_refresh(status: u16, text: &str) -> Result<Renewed, String> {
-    let answer: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("token refresh: {e}"))?;
+    let answer: serde_json::Value = orbital_core::json_value::from_json_str(text).map_err(|e| format!("token refresh: {e}"))?;
     if !(200..300).contains(&status) {
         let name = answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("unnamed");
         return Err(format!("token refresh refused ({status}): {name}"));
@@ -180,7 +180,7 @@ pub fn viewer_of(id_token: &str) -> Result<Viewer, String> {
         return Err("the ID token is not three segments".into());
     };
     let bytes = orbital_core::codec::base64url_decode(body)?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("the ID token's claims: {e}"))?;
+    let claims: serde_json::Value = orbital_core::json_value::from_json_slice(&bytes).map_err(|e| format!("the ID token's claims: {e}"))?;
     let text = |name: &str| claims.get(name).and_then(serde_json::Value::as_str).map(str::to_string);
     let uid = text("sub").filter(|s| !s.is_empty()).ok_or_else(|| "the ID token names no subject".to_string())?;
     let expires_at_secs = claims.get("exp").and_then(serde_json::Value::as_u64).ok_or_else(|| "the ID token has no exp".to_string())?;
@@ -255,6 +255,14 @@ pub mod desktop {
         keyring::Entry::new(KEYCHAIN_SERVICE, site).map_err(|e| format!("keychain: {e}"))
     }
 
+    /// Deletes a kept credential; one that is already absent is deleted.
+    fn delete(entry: &keyring::Entry) -> Result<(), String> {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("keychain: {e}")),
+        }
+    }
+
     /// Keep the refresh token in the OS keychain under the site.
     pub fn remember(site: &str, refresh_token: &str) -> Result<(), String> {
         entry(site)?.set_password(refresh_token).map_err(|e| format!("keychain: {e}"))
@@ -267,8 +275,8 @@ pub mod desktop {
 
     /// Forget the site's refresh token (sign-out).
     pub fn forget(site: &str) {
-        if let Ok(entry) = entry(site) {
-            let _ = entry.delete_credential();
+        if let Err(error) = entry(site).and_then(|e| delete(&e)) {
+            tracing::error!(target: "almadar::client", account = %site, %error, "kept credential not deleted");
         }
     }
 
@@ -294,7 +302,7 @@ pub mod desktop {
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(e) => Err(format!("keychain: {e}")),
             })?;
-            text.map(|text| serde_json::from_str(&text).map_err(|e| format!("keychain {}: {e}", self.account))).transpose()
+            text.map(|text| orbital_core::json_value::from_json_str(&text).map_err(|e| format!("keychain {}: {e}", self.account))).transpose()
         }
     }
 
@@ -320,12 +328,10 @@ pub mod desktop {
                 Some(identity) => serde_json::to_string(&identity)
                     .map_err(|e| e.to_string())
                     .and_then(|text| entry(&self.account)?.set_password(&text).map_err(|e| format!("keychain: {e}"))),
-                None => entry(&self.account).map(|e| {
-                    let _ = e.delete_credential();
-                }),
+                None => entry(&self.account).and_then(|e| delete(&e)),
             };
             if let Err(error) = written {
-                tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not written");
+                tracing::error!(target: "almadar::client", account = %self.account, %error, "kept identity not written");
             }
         }
 

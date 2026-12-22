@@ -27,7 +27,9 @@ fn app(orbitals: Vec<serde_json::Value>) -> TuiApp {
     )
     .unwrap();
     let bridge: Arc<dyn ServerBridge> = Arc::new(KernelBridge::new(schema.clone()).unwrap());
-    TuiApp::new(schema, Some(bridge), Vec::new()).unwrap()
+    let app = TuiApp::new(schema, Some(bridge), Vec::new()).unwrap();
+    assert_eq!(app.core().status_message, None, "the kernel runs the test's program");
+    app
 }
 
 #[test]
@@ -440,7 +442,7 @@ mod rows_by_reference {
             total: 3,
             query: Default::default(),
         };
-        let data = serde_json::to_value(row_set_marker(&reference)).unwrap();
+        let data = serde_json::to_value(row_set_marker(&reference).expect("a readable reference")).unwrap();
         app.send_event(
             "LISTED",
             serde_json::from_value(json!({ "data": data, "totalCount": 3 })).unwrap(),

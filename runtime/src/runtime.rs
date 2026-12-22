@@ -1811,14 +1811,13 @@ impl Host {
             .filter_map(|(trait_name, tick)| self.kernel.post_fired_tick(&trait_name, &tick, None).1.map(|reply| (trait_name, tick, reply)))
             .collect();
         for (trait_name, tick, reply) in posted_ticks {
-            match Some(reply.wait()) {
-                Some(Ok(outcomes)) => {
+            match reply.wait() {
+                Ok(outcomes) => {
                     let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(&tick));
                     self.broadcast_persisted(&response, None);
                     ran.push(((trait_name.to_string(), tick.to_string()), outcomes));
                 }
-                Some(Err(error)) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
-                None => {}
+                Err(error) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
             }
         }
         ran

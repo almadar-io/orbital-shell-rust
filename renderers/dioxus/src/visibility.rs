@@ -137,8 +137,8 @@ pub fn presence_of(snapshot: Snapshot) -> Option<bool> {
 pub type PresenceBoxes = HashMap<String, HashMap<usize, bool>>;
 
 /// Record wrapper `id` of `source` as `visible` (`None`: it paints nothing now) and answer what `ClientCore::report_presence`
-/// takes: each painting trait, and whether any of its boxes is visible.
-pub fn note_presence(boxes: &mut PresenceBoxes, source: &str, id: usize, visible: Option<bool>) -> HashMap<String, bool> {
+/// takes: every box painted now, by its trait.
+pub fn note_presence<'a>(boxes: &'a mut PresenceBoxes, source: &str, id: usize, visible: Option<bool>) -> Vec<(&'a str, bool)> {
     let own = boxes.entry(source.to_string()).or_default();
     match visible {
         Some(visible) => {
@@ -151,7 +151,7 @@ pub fn note_presence(boxes: &mut PresenceBoxes, source: &str, id: usize, visible
     if own.is_empty() {
         boxes.remove(source);
     }
-    boxes.iter().map(|(name, own)| (name.clone(), own.values().any(|visible| *visible))).collect()
+    boxes.iter().flat_map(|(name, own)| own.values().map(move |visible| (name.as_str(), *visible))).collect()
 }
 
 /// The web's presence margin (`traitPresence.ts`): output within 200px of the viewport counts as on screen.
@@ -215,12 +215,14 @@ mod tests {
     }
 
     #[test]
-    fn a_trait_is_visible_while_any_of_its_wrappers_is_and_gone_when_none_paints() {
+    fn every_painted_wrapper_is_reported_and_gone_when_it_paints_nothing() {
         let mut boxes = PresenceBoxes::new();
-        assert_eq!(note_presence(&mut boxes, "T", 1, Some(false)), HashMap::from([("T".to_string(), false)]));
-        assert_eq!(note_presence(&mut boxes, "T", 2, Some(true)), HashMap::from([("T".to_string(), true)]));
+        assert_eq!(note_presence(&mut boxes, "T", 1, Some(false)), vec![("T", false)]);
+        let mut both = note_presence(&mut boxes, "T", 2, Some(true));
+        both.sort_unstable();
+        assert_eq!(both, vec![("T", false), ("T", true)]);
         note_presence(&mut boxes, "T", 2, None);
-        assert_eq!(note_presence(&mut boxes, "T", 1, None), HashMap::new());
+        assert!(note_presence(&mut boxes, "T", 1, None).is_empty());
     }
 
     #[test]

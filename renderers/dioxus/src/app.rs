@@ -320,7 +320,7 @@ fn answer_host_ask(ask: impl Into<Reply>, answer: HostAnswer, version: Signal<u3
     };
     let outcome = match answer {
         Ok(ok) => HostAskOutcome::Ok { ok },
-        Err(error) if error.kind == "unprovided" => HostAskOutcome::Unprovided { unprovided: ask.op.clone() },
+        Err(error) if error.kind == "unprovided" => HostAskOutcome::for_unanswered(&ask.op),
         Err(error) => HostAskOutcome::Refused { error: error.error, kind: error.kind.to_string() },
     };
     let Some((event, payload)) = host_ask_route(&completion, &outcome) else { return };
@@ -482,24 +482,6 @@ fn parse_picker_request(args: &[serde_json::Value]) -> Result<PickerRequest, Str
     Ok(PickerRequest { multiple, extensions })
 }
 
-/// The standard base64 of `bytes`, padded.
-#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
-fn base64_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let group = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
-        for position in 0..4 {
-            if position <= chunk.len() {
-                out.push(char::from(DIGITS[((group >> (18 - 6 * position)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// `browser/open-file-picker`'s answer, as the web host answers it: `{ result: { files } }`, each file with its name,
 /// size, type (by extension), last-modified milliseconds and its bytes as a base64 data URL.
 #[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
@@ -516,7 +498,7 @@ fn picked_files_answer(files: &[PickedBytes]) -> Value {
                 "name": file.name,
                 "size": file.size,
                 "type": kind,
-                "content": format!("data:{kind};base64,{}", base64_encode(&file.bytes)),
+                "content": format!("data:{kind};base64,{}", orbital_core::codec::base64_encode(&file.bytes)),
             });
             if let Some(last_modified) = file.last_modified {
                 picked["lastModified"] = serde_json::json!(last_modified);
@@ -570,7 +552,7 @@ fn parse_relayed_ask(args: &[Value]) -> Result<(String, Vec<Value>), HostAskFail
         return Err(invalid("program/host-ask takes the ask text a guest wrote"));
     };
     let not_a_guest_ask = || invalid("program/host-ask: the ask is not one a guest wrote");
-    let serde_json::Value::Object(ask) = serde_json::from_str::<serde_json::Value>(text).map_err(|_| not_a_guest_ask())? else {
+    let serde_json::Value::Object(ask) = orbital_core::json_value::from_json_str::<serde_json::Value>(text).map_err(|_| not_a_guest_ask())? else {
         return Err(not_a_guest_ask());
     };
     let Some(op) = ask.get("op").and_then(serde_json::Value::as_str).filter(|op| *op != "program/host-ask") else {
@@ -728,7 +710,7 @@ fn route_of(op: &str) -> HostAskRoute {
 #[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
 fn unanswered(op: &str) -> HostAskFailure {
     HostAskFailure {
-        kind: if op == "host/ask" { "unprovided" } else { "unavailable" },
+        kind: "unprovided",
         error: format!("native host has no action for host-ask `{op}`"),
     }
 }
@@ -1290,13 +1272,16 @@ std::thread_local! {
 /// Record one wrapper's visibility and post every trait whose on-screen state changed (`ClientCore::report_presence`).
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 fn report_presence(source: &str, id: usize, visible: Option<bool>) {
-    let rendered = PRESENCE.with(|cell| crate::visibility::note_presence(&mut cell.borrow_mut(), source, id, visible));
-    APP.with(|cell| {
-        if let Ok(mut borrow) = cell.try_borrow_mut() {
-            if let Some(state) = borrow.as_mut() {
-                state.core.report_presence(&rendered);
+    PRESENCE.with(|presence| {
+        let mut presence = presence.borrow_mut();
+        let boxes = crate::visibility::note_presence(&mut presence, source, id, visible);
+        APP.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(state) = borrow.as_mut() {
+                    state.core.report_presence(&boxes);
+                }
             }
-        }
+        });
     });
 }
 
@@ -1552,14 +1537,6 @@ mod tests {
         let (ok, _) = outcome(Ok(super::picked_files_answer(&[file])));
         let content = ok.and_then(|answer| answer["result"]["files"][0]["content"].as_str().map(str::to_string));
         assert_eq!(content.as_deref(), Some("data:application/octet-stream;base64,/w=="));
-    }
-
-    #[test]
-    fn base64_encoding_pads_every_remainder() {
-        assert_eq!(super::base64_encode(b""), "");
-        assert_eq!(super::base64_encode(b"f"), "Zg==");
-        assert_eq!(super::base64_encode(b"fo"), "Zm8=");
-        assert_eq!(super::base64_encode(b"foo"), "Zm9v");
     }
 
     #[test]

@@ -46,11 +46,20 @@ fn system_reduced_motion() -> bool {
 
 #[cfg(target_os = "linux")]
 fn system_reduced_motion() -> bool {
-    std::process::Command::new("gsettings")
+    match std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "enable-animations"])
         .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "false")
-        .unwrap_or(false)
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "false",
+        Ok(out) => {
+            tracing::warn!(target: shell::NS, status = %out.status, stderr = %String::from_utf8_lossy(&out.stderr), "reduced motion unread");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(target: shell::NS, %error, "reduced motion unread");
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
