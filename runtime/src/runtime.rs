@@ -3392,10 +3392,29 @@ mod tests {
         }
     }
 
+    /// A host whose program declares the traits the live call messages are stamped with.
+    fn talking_host() -> Arc<Host> {
+        let talker = |name: &str| serde_json::json!({ "name": name, "linkedEntity": "Talk", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } });
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let schema = serde_json::from_value(serde_json::json!({
+            "name": "Talking",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Talking",
+                "entity": { "name": "Talk", "persistence": "runtime", "read_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [talker("Conversation"), talker("Opener")],
+                "pages": []
+            }]
+        }))
+        .expect("the program parses");
+        host.register_schema(schema).unwrap();
+        host
+    }
+
     #[test]
     fn a_guest_hosts_live_stream_for_a_viewer_carries_that_viewers_items_and_not_another_viewers() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
-        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let host = talking_host();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
         let mut source = guest.live_source(&options).expect("a guest host streams its viewers' items");
@@ -3408,7 +3427,7 @@ mod tests {
     #[test]
     fn g_cross_853_an_item_made_while_a_viewers_stream_is_closed_arrives_on_the_stream_reopened_after_its_last_frame() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
-        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let host = talking_host();
         let _session_lives = host.kernel.open_session_stream("c1");
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
@@ -3433,7 +3452,7 @@ mod tests {
     #[test]
     fn control_an_item_made_after_a_viewers_session_ended_is_not_held_for_the_reopened_stream() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
-        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let host = talking_host();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         let Value::Object(options) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
         let mut source = guest.live_source(&options).expect("a stream");
@@ -3450,7 +3469,7 @@ mod tests {
 
     #[test]
     fn a_live_stream_naming_a_guest_follows_the_guest_not_the_openers_own_broadcast() {
-        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let runtime = talking_host();
         let options = live_options(serde_json::json!({ "clientId": "c1", "guest": "no-such-guest" }));
         let mut source = runtime.substrate.live_source("program/live", &[options]).expect("program/live has a source");
         runtime.broadcast_live(LiveBroadcastItem::call_message("OPENER_ITEM".to_string(), Value::Null, "Opener".to_string(), Some("c1".to_string())));
@@ -4363,12 +4382,17 @@ mod tests {
         }))
         .expect("the program parses");
         runtime.register_schema(schema).unwrap();
+        // EXEC-TICK-5: a tick of a persistent entity runs once per row, so it needs one to run over.
+        runtime.persistence.create("Note", &serde_json::from_value(serde_json::json!({ "ownerId": "seed" })).unwrap()).unwrap();
         sign_in(&runtime, "tab-own", "u1");
         sign_in(&runtime, "tab-peer", "u2");
-        let mut owner = runtime.kernel.open_live_stream("tab-own", None).expect("the owner's stream opens");
+        let mut owner =runtime.kernel.open_live_stream("tab-own", None).expect("the owner's stream opens");
         let mut peer = runtime.kernel.open_live_stream("tab-peer", None).expect("the peer's stream opens");
+        let mut live = runtime.subscribe_live();
         runtime.tick_pass(0, noon());
         assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
+        // The kernel fills the clients' windows before it releases an item to the broadcast.
+        assert!(!items_of(&mut live, "NOTE_SAVED").is_empty(), "the persisted push is released");
         let saved = |stream: &mut orbital_core::runtime::kernel::LiveStream| loop {
             let frame = stream.next(&runtime.kernel).expect("the viewer is judged").expect("the persisted item arrives");
             if frame.item.event == "NOTE_SAVED" {
