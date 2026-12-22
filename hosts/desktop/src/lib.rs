@@ -119,7 +119,6 @@ fn screenshot(renderer: Renderer, item: &str, schema: &OrbitalSchema, out_dir: &
         surface.drive(|core| {
             core.set_orbital(idx);
             core.init_all_traits_blocking();
-            core.settle(8);
         })?;
         written.push(surface.capture(&out_dir.join(format!("{item}.orbital{idx}")), viewport)?);
     }
@@ -149,11 +148,9 @@ fn screenshot_route(
             core.post(ClientIn::Location { path: route.to_string() });
             core.run_blocking();
         }
-        core.settle(8);
         // The window's frame loop: run frames until nothing ran and nothing awaits (bounded), as the app would paint.
         for _ in 0..FRAME_LIMIT {
             let ran = core.drive_ticks_blocking();
-            core.settle(8);
             if !ran && !core.has_awaiting() {
                 break;
             }

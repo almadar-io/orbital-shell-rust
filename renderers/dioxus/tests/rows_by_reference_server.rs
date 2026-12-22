@@ -76,7 +76,6 @@ impl ServerBridge for EventsOnly {
 fn drive(event: &str, payload: Value) {
     with_core(|core| {
         core.drive_blocking(event, None, payload);
-        core.settle(8);
     })
     .unwrap();
 }

@@ -95,7 +95,6 @@ pub fn mount_circuit(mut core: ClientCore) -> (usize, usize) {
 
     core.start(None);
     core.run_blocking();
-    core.settle(8);
     tracing::info!(
         target: NS,
         state = %core.current_state,
@@ -135,7 +134,6 @@ pub fn drive_event(event: &str, payload_json: &str) -> Result<(), String> {
     APP.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
             state.core.drive_blocking(event, None, payload);
-            state.core.settle(8);
             drove = true;
         }
     });
@@ -191,10 +189,7 @@ pub fn drive_ticks() -> bool {
     let mut fired = false;
     APP.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
-            if state.core.drive_ticks_blocking() {
-                state.core.settle(8);
-                fired = true;
-            }
+            fired = state.core.drive_ticks_blocking();
         }
     });
     fired

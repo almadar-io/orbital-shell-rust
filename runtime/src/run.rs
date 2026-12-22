@@ -82,7 +82,6 @@ pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
 /// [`hold`], with how many times it looked whether the run had ended.
 fn hold_looking(host: &Host, stop: &Stop) -> (RunEnd, u64) {
     let kernel = host.kernel();
-    let turn = kernel.program_turn();
     let bell = kernel.host_wake();
     stop.ring_on_stop(bell.clone());
     if !kernel.keep_clock() {
@@ -92,7 +91,7 @@ fn hold_looking(host: &Host, stop: &Stop) -> (RunEnd, u64) {
     loop {
         looks += 1;
         let seen = bell.generation();
-        if host.open_calls().is_empty() && turn.pending_background_ticks().is_empty() && !kernel.owner_work_in_flight() {
+        if host.open_calls().is_empty() && !kernel.work_owed() {
             return (RunEnd::Idle, looks);
         }
         if stop.stopped() {

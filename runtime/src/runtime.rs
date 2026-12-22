@@ -135,8 +135,8 @@ impl std::fmt::Debug for SubstratePort {
     }
 }
 
-/// The server's substrate host: it answers `program/dispatch` itself (EXEC-AGENT-1: the declared input runs through
-/// this server's input channel in the session of the dispatch that asked, on the asking thread) and hands every other
+/// The server's substrate host: it answers the event-request and inbound forms of `program/dispatch` itself
+/// (EXEC-AGENT-1), in the session of the dispatch that asked, on the asking thread, and hands every other
 /// op to the host `orb` installs ([`HostConfig::substrate`]).
 struct SelfSubstrate {
     runtime: std::sync::OnceLock<std::sync::Weak<Host>>,
@@ -210,30 +210,17 @@ impl SelfSubstrate {
 /// the `client_id` session (the anonymous viewer when none is) may read it, never the stream's own `client_id`'s.
 fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Option<String>) -> orbital_core::runtime::native_host::SubstrateSource {
     use orbital_core::runtime::os_host::completion::StreamPoll;
-    if let Some(client) = client_id.clone() {
+    if let Some(client) = client_id {
         return client_live_stream(runtime, client, since);
     }
-    let mut receiver = runtime.subscribe_live();
+    let mut stream = runtime.kernel.open_anonymous_live_stream();
     let host = Arc::downgrade(runtime);
-    let _stream = client_id.as_deref().map(|session| runtime.kernel.open_session_stream(session));
-    Box::new(move || loop {
-        let _held = &_stream;
+    Box::new(move || {
         let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
-        let item = match receiver.try_recv() {
-            Ok(item) => item,
-            Err(broadcast::error::TryRecvError::Empty) => return StreamPoll::Waiting,
-            Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                receiver = receiver.resubscribe();
-                return StreamPoll::Item(runtime.kernel.live_resync_value());
-            }
-            Err(broadcast::error::TryRecvError::Closed) => return StreamPoll::Ended,
-        };
-        let readable = |item: &LiveBroadcastItem| {
-            let turn = runtime.kernel.host_turn(client_id.as_deref());
-            turn.session_viewer().is_ok_and(|viewer| runtime.live_item_visible_to(item, &viewer))
-        };
-        if item.delivered_to(client_id.as_deref(), readable) {
-            return StreamPoll::Item(runtime.kernel.live_stream_value(&item));
+        match stream.next(&runtime.kernel) {
+            Ok(Some(value)) => StreamPoll::Item(value),
+            Ok(None) => StreamPoll::Waiting,
+            Err(error) => StreamPoll::Failed(error.to_string()),
         }
     })
 }
@@ -248,8 +235,9 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
     Box::new(move || {
         let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
         match stream.next(&runtime.kernel) {
-            Some(frame) => StreamPoll::Item(frame.value(stream.client(), runtime.kernel.clock_now())),
-            None => StreamPoll::Waiting,
+            Ok(Some(frame)) => StreamPoll::Item(frame.value(stream.client(), runtime.kernel.clock_now())),
+            Ok(None) => StreamPoll::Waiting,
+            Err(error) => StreamPoll::Failed(error.to_string()),
         }
     })
 }
@@ -317,31 +305,7 @@ impl SelfSubstrate {
             })?;
             return Ok(answer);
         }
-        let (Some(Value::String(address)), Some(payload)) = (args.first(), args.get(1)) else {
-            return Err(failure("program/dispatch: the host is asked for a qualified address and a payload".to_string()));
-        };
-        let mut parts = address.rsplitn(3, '.');
-        let (Some(event), Some(trait_name)) = (parts.next(), parts.next()) else {
-            return Err(failure(format!("program/dispatch: '{address}' is not a qualified address")));
-        };
-        let row = posted.turn(&runtime.kernel).addressed_dispatch_row(trait_name, event, payload);
-        let outcomes = runtime
-            .dispatch_continuing_for(posted, DispatchAsk { trait_name, entity_id: &row, event_name: event, payload: payload.clone(), delivery: None, log: None })
-            .map_err(|e| failure(e.to_string()))?;
-        let response = orbital_core::EventResponse::from_process_results(&outcomes, trait_name, event);
-        let turn = posted.turn(&runtime.kernel);
-        let asker = turn.thread_session();
-        runtime.broadcast_persisted(&response, asker.as_deref());
-        let mut pushed = response.clone();
-        runtime.kernel.stamp_emitted_sources(&mut pushed);
-        turn.seal_pushed(trait_name, &mut pushed, &outcomes, asker.as_deref());
-        let ran = orbital_core::HostRan { orbital: None, trait_name, event, payload, entity_id: Some(row.as_str()) };
-        if let Some(item) = runtime.kernel.host_dispatch_item(&ran, pushed, asker.as_deref()) {
-            live_send(&runtime.kernel, &runtime.live_tx, item);
-        }
-        serde_json::to_value(&response)
-            .and_then(serde_json::from_value)
-            .map_err(|e| failure(format!("program/dispatch: the response does not serialize: {e}")))
+        Err(failure("program/dispatch: the host is asked for an event request or an inbound delivery".to_string()))
     }
 }
 
@@ -482,7 +446,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     ) {
         let host = &self.host;
         host.kernel
-            .post_route_mount(&host.kernel.program_turn(), route_mount(route, crumb, seeds, None, payload, None), None, None, host.guest_post(false))
+            .post_route_mount(&host.kernel.program_turn(), route_mount(route, crumb, seeds, None, payload, None), None, None, host.guest_post())
             .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
     }
 
@@ -499,7 +463,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         // Weak: the reply slot holds this callback, and a parked commit must not keep its host alive.
         let joins = leg.map(|leg| (Arc::downgrade(host), leg.to_string()));
         let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
-        host.post_sent_by(start, &posted, None, host.guest_post(false), Some((trait_name, event))).when_ready(move |landed| {
+        host.post_sent_by(start, &posted, None, host.guest_post(), Some((trait_name, event))).when_ready(move |landed| {
             done(landed.map_err(|e| dispatch_host_error(e).to_string()).and_then(|outcomes| {
                 if let Some((host, leg)) = joins {
                     host.upgrade().ok_or_else(|| format!("no open leg {leg}"))?.join_leg(&leg, &outcomes)?;
@@ -539,7 +503,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let entity_id = row.unwrap_or(orbital_core::RUNTIME_SINGLETON);
         let states = host.held_states(None, &traits, entity_id);
         let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
-        let run = record([
+        let run = Value::record([
             ("kind", Value::from("discover")),
             ("traits", Value::from(targets.to_vec())),
             ("event", Value::from(event)),
@@ -547,7 +511,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             ("entityId", Value::from(entity_id)),
         ]);
         host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Plain { targets: targets.to_vec(), event: event.to_string() }));
-        Ok(record([("leg", Value::from(leg)), ("run", run), ("states", strings_record(states))]))
+        Ok(Value::record([("leg", Value::from(leg)), ("run", run), ("states", strings_record(states))]))
     }
 
     fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, String, String), String> {
@@ -609,7 +573,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn finish_leg(&self, leg: &str) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
         let failure = |(message, code, status): LegFailure| orbital_core::effects::executor::SubstrateFailure {
-            errors: vec![record([("code", Value::from(code)), ("message", Value::from(message.clone())), ("status", Value::from(i64::from(status)))])],
+            errors: vec![Value::record([("code", Value::from(code)), ("message", Value::from(message.clone())), ("status", Value::from(i64::from(status)))])],
             message,
         };
         let open = self.host.legs.lock().remove(leg).ok_or_else(|| failure(leg_failure(format!("program/dispatch: no open leg {leg}"), Refusal::INVALID_REQUEST)))?;
@@ -618,7 +582,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             LegOf::Request(begun) => self.host.finish_leg(begun, open.outcomes).map_err(failure),
             LegOf::Completion(parked) => {
                 self.host.sink.finish_parked(parked, Ok(open.outcomes));
-                Ok(record([("completed", Value::from(true))]))
+                Ok(Value::record([("completed", Value::from(true))]))
             }
             LegOf::Tick { trait_name, tick } => {
                 let host = &self.host;
@@ -628,7 +592,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
                 if let Some(ran) = host.lolo_ticks.lock().as_mut() {
                     ran.extend(open.outcomes);
                 }
-                Ok(record([("completed", Value::from(true))]))
+                Ok(Value::record([("completed", Value::from(true))]))
             }
             LegOf::Plain { .. } => Err(failure(leg_failure(format!("program/dispatch: leg {leg} is a plain dispatch; finish it with plain: true"), Refusal::INVALID_REQUEST))),
         }
@@ -657,7 +621,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         let target = row.map(|row| (trait_name, row));
         let start = orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned());
         let start = if cost { orbital_core::runtime::kernel::viewer_dispatch::measured_start(start) } else { start };
-        host.post_sent_by(start, &self.posted(), target, host.guest_post(false), Some((trait_name, event)))
+        host.post_sent_by(start, &self.posted(), target, host.guest_post(), Some((trait_name, event)))
             .when_ready(move |landed| done(landed.map_err(|e| dispatch_host_error(e).to_string())));
     }
 
@@ -771,10 +735,6 @@ fn unknown_orbital(named: &str) -> LegFailure {
     (format!("program/dispatch: no orbital declares {named}"), "ORBITAL_NOT_FOUND", 404)
 }
 
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::object(ValueMap::from_iter(fields.into_iter().map(|(key, value)| (key.into(), value))))
-}
-
 fn strings_record(held: impl IntoIterator<Item = (String, String)>) -> Value {
     Value::object(ValueMap::from_iter(held.into_iter().map(|(key, state)| (key.into(), Value::from(state)))))
 }
@@ -797,7 +757,7 @@ fn leg_answered(options: Option<&ValueMap>, answered: Result<Value, LegFailure>)
 
 fn leg_refused((message, code, status): LegFailure) -> orbital_core::effects::executor::SubstrateFailure {
     orbital_core::effects::executor::SubstrateFailure {
-        errors: vec![record([("code", Value::from(code)), ("message", Value::from(message.clone())), ("status", Value::from(i64::from(status)))])],
+        errors: vec![Value::record([("code", Value::from(code)), ("message", Value::from(message.clone())), ("status", Value::from(i64::from(status)))])],
         message,
     }
 }
@@ -857,7 +817,7 @@ impl LegAsk {
     }
 }
 
-use orbital_core::runtime::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
+use orbital_core::runtime::kernel::request::{LegRecord, LegSource, Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
 
 /// A leg begun: the kernel's opened request (what its dispatch runs: [`Host::run_leg`] runs it natively, a `.lolo`
 /// kernel may step the guest instead, and [`Host::finish_leg`] answers it) and how the answer is shaped.
@@ -1147,19 +1107,13 @@ impl EntitySource for PersistenceEntitySource {
             guard: None,
         };
         match self.adapter.write_where(&update) {
-            Some(Ok(RowWriteOutcome::Updated { row, .. })) => return Ok(row),
-            Some(Ok(RowWriteOutcome::Failed { message })) => return Err(message),
-            Some(Err(e)) => return Err(e),
-            Some(Ok(RowWriteOutcome::NotFound)) => {}
-            Some(Ok(other)) => return Err(format!("update of {entity_type}:{id} answered {other:?}")),
-            None => {
-                if self.adapter.find(entity_type, id)?.is_some() {
-                    self.adapter.update(entity_type, id, data)?;
-                    return self.adapter.read(entity_type, id);
-                }
-            }
+            Some(Ok(RowWriteOutcome::Updated { row, .. })) => Ok(row),
+            Some(Ok(RowWriteOutcome::NotFound)) => Err(format!("Entity not found: {entity_type}:{id}")),
+            Some(Ok(RowWriteOutcome::Failed { message })) => Err(message),
+            Some(Ok(other)) => Err(format!("update of {entity_type}:{id} answered {other:?}")),
+            Some(Err(e)) => Err(e),
+            None => Err(format!("the store has no conditional write: {entity_type}:{id} was not updated")),
         }
-        Err(format!("Entity not found: {entity_type}:{id}"))
     }
 
     fn query_page(&self, entity_type: &str, query: &RowQuery) -> QueryAnswer<RowPage> {
@@ -1291,7 +1245,7 @@ impl OpenLeg {
 }
 
 impl Host {
-    /// The traits of the orbital that declares `trait_name`: the states a held run's leg is handed.
+    /// The traits of the orbital that declares `trait_name`: the states a plain leg is handed.
     fn traits_beside(&self, trait_name: &str) -> Result<Vec<String>, LegFailure> {
         let orbital = self.kernel.orbital_of_trait(trait_name).ok_or_else(|| unknown_orbital(trait_name))?;
         self.kernel.get_orbital(&orbital).map(|detail| detail.traits).ok_or_else(|| unknown_orbital(&orbital))
@@ -1313,7 +1267,7 @@ impl Host {
         let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
         let mut runs = Vec::with_capacity(taken.len());
         for (run, mut parked) in taken {
-            runs.push(record([
+            runs.push(Value::record([
                 ("run", Value::from(run.clone())),
                 ("trait", Value::from(parked.site.trait_name.clone())),
                 ("event", Value::from(parked.event.clone())),
@@ -1325,7 +1279,7 @@ impl Host {
         }
         drop(legs);
         drop(tickets);
-        Ok(record([("runs", Value::from(runs))]))
+        Ok(Value::record([("runs", Value::from(runs))]))
     }
 }
 
@@ -1346,112 +1300,41 @@ fn drop_ended_legs_of(host: &Host) {
 fn begin_held_run(host: &Arc<Host>, run: &str) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
     let failure = leg_refused;
     let taken = host.sink.take_held(run).ok_or_else(|| failure(leg_failure(format!("program/dispatch: no held completion {run}"), Refusal::INVALID_REQUEST)))?;
-    let parked = match taken {
-        TakenRun::Completion(parked) => parked,
-        TakenRun::Tick { trait_name, tick } => {
-            let rows = match host.tick_rows_listed(&trait_name) {
-                Ok(rows) => rows,
-                Err(message) => {
-                    host.kernel.tick_handed_back(&trait_name, &tick);
-                    return Err(failure(leg_failure(format!("program/dispatch: tick {tick} of {trait_name}: {message}"), Refusal::EVENT_PROCESSING_ERROR)));
-                }
-            };
-            let traits = match host.traits_beside(&trait_name) {
-                Ok(traits) => traits,
-                Err(refused) => {
-                    host.kernel.tick_handed_back(&trait_name, &tick);
-                    return Err(failure(refused));
-                }
-            };
-            let mut states: std::collections::BTreeMap<String, String> = host.held_states(None, &traits, orbital_core::RUNTIME_SINGLETON).into_iter().collect();
-            for row in rows.iter().filter(|row| row.entity_id.as_deref() == Some(row.state_entity.as_str())) {
-                let held = host.held_states(None, std::slice::from_ref(&trait_name), &row.state_entity);
-                if let Some(state) = held.get(&trait_name) {
-                    states.insert(format!("{trait_name}#{}", row.state_entity), state.clone());
-                }
+    let (record, begun) = match taken {
+        TakenRun::Completion(parked) => match host.kernel.leg_record(LegSource::Completion(&parked)) {
+            Ok(record) => (record, LegOf::Completion(Box::new(parked))),
+            Err(refused) => {
+                host.sink.finish_parked(&parked, Err(DispatchError::Kernel(KernelError::Internal(refused.message.clone()))));
+                return Err(failure(refused.into_parts()));
             }
-            let described = record([
-                ("kind", Value::from("tick")),
-                ("trait", Value::from(trait_name.clone())),
-                ("tick", Value::from(tick.clone())),
-                ("rows", Value::from(rows.iter().map(|row| row.entity_id.clone().unwrap_or_default()).collect::<Vec<String>>())),
-                ("entityId", Value::from(orbital_core::RUNTIME_SINGLETON)),
-            ]);
-            let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
-            host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Tick { trait_name, tick }));
-            return Ok(record([("leg", Value::from(leg)), ("run", described), ("states", strings_record(states))]));
+        },
+        TakenRun::Tick { trait_name, tick } => {
+            let listed = host.tick_rows_listed(&trait_name);
+            let record = host.kernel.leg_record(LegSource::Tick { trait_name: &trait_name, tick: &tick, listed }).map_err(|e| failure(e.into_parts()))?;
+            (record, LegOf::Tick { trait_name, tick })
         }
     };
-    let traits = match host.traits_beside(&parked.site.trait_name) {
-        Ok(traits) => traits,
-        Err(refused) => {
-            host.sink.finish_parked(&parked, Err(DispatchError::Kernel(KernelError::Internal(refused.0.clone()))));
-            return Err(failure(refused));
-        }
-    };
-    let states = host.held_states_for(&Posted { of: Some(PostedFor::Parked(Arc::clone(&parked.requester))), ..Posted::default() }, &traits, &parked.site.entity_id);
-    let described = record([
-        ("kind", Value::from("completion")),
-        ("trait", Value::from(parked.site.trait_name.clone())),
-        ("event", Value::from(parked.event.clone())),
-        ("payload", parked.payload.clone()),
-        ("entityId", Value::from(parked.site.entity_id.clone())),
-        ("failure", Value::from(parked.site.emit.failure.clone().filter(|failure| !parked.failed && *failure != parked.event))),
-        ("key", Value::from(orbital_core::runtime::resumable::program_call_key(&parked.key))),
-    ]);
+    Ok(open_leg(host, record, begun))
+}
+
+fn open_leg(host: &Host, record: LegRecord, begun: LegOf) -> Value {
     let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
-    host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Completion(Box::new(parked))));
-    Ok(record([("leg", Value::from(leg)), ("run", described), ("states", strings_record(states))]))
+    host.legs.lock().insert(leg.clone(), OpenLeg::new(begun));
+    Value::record([("leg", Value::from(leg)), ("run", record.run), ("states", record.states)])
 }
 
 /// The `.lolo` leg of an opened events request, or its answer when nothing is left to run.
 fn open_request_leg(host: &Arc<Host>, started: LegStart) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
     let failure = leg_refused;
     let begun = match started {
-        LegStart::Answered(answered) => return Ok(record([("answered", answered)])),
+        LegStart::Answered(answered) => return Ok(Value::record([("answered", answered)])),
         LegStart::Begun(begun) => begun,
     };
-    if begun.session().is_none() {
-        return Err(failure(leg_failure("program/dispatch: a .lolo leg names its client (clientId)".to_string(), Refusal::INVALID_REQUEST)));
-    }
-    let request = &begun.request;
-    let run = match &begun.plan {
-        RequestPlan::Targeted { delivery: Some(_), .. } | RequestPlan::Targeted { log: Some(_), .. } => {
-            return Err(failure(("program/dispatch: a leg continuing a delivered dispatch does not run on the .lolo kernel yet".to_string(), "UNSUPPORTED", 400)))
-        }
-        RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => record([
-            ("kind", Value::from("targeted")),
-            ("trait", Value::from(trait_name.clone())),
-            ("event", Value::from(request.event.clone())),
-            ("payload", begun.payload.clone()),
-            ("entityId", Value::from(begun.entity_id.clone())),
-        ]),
-        RequestPlan::Mount { unseeded, owed, .. } => {
-            let left = host.kernel.mount_seeds_left_to_browser(owed);
-            record([
-                ("kind", Value::from("mount")),
-                ("seeds", Value::from(unseeded.iter().filter(|seed| !left.contains(&seed.r#trait)).map(|seed| record([("trait", Value::from(seed.r#trait.clone())), ("event", Value::from(seed.event.as_str()))])).collect::<Vec<Value>>())),
-                ("route", Value::from(request.route.clone())),
-                ("payload", begun.payload.clone()),
-                ("entityId", Value::from(begun.entity_id.clone())),
-            ])
-        }
-        RequestPlan::Discover { handlers, .. } => record([
-            ("kind", Value::from("discover")),
-            ("traits", Value::from(handlers.clone())),
-            ("event", Value::from(request.event.clone())),
-            ("payload", begun.payload.clone()),
-            ("entityId", Value::from(begun.entity_id.clone())),
-        ]),
-    };
-    let traits = host.get_orbital(&begun.orbital).map(|detail| detail.traits).ok_or_else(|| failure(unknown_orbital(&begun.orbital)))?;
-    let states = {
+    let record = {
         let _scope = host.enter_leg(&begun).map_err(failure)?;
-        host.held_states_for(&Posted::default().in_session(begun.runs_in()), &traits, &begun.entity_id)
+        host.kernel.leg_record(LegSource::Request(&begun)).map_err(|e| failure(e.into_parts()))?
     };
-    let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
-    host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Request(begun)));
-    Ok(record([("leg", Value::from(leg)), ("run", run), ("states", strings_record(states))]))
+    Ok(open_leg(host, record, LegOf::Request(begun)))
 }
 
 /// What a `.lolo` leg answers: a viewer's events request, or a completion the guest's sink held for the kernel.
@@ -1637,19 +1520,10 @@ impl Host {
                     match result
                 {
                     Ok(outcomes) => {
-                        let mut response = orbital_core::EventResponse::from_process_results(
-                            &outcomes,
-                            &site.trait_name,
-                            event,
-                        );
-                        let kernel = stamping.upgrade();
-                        if let Some(kernel) = &kernel {
-                            kernel.stamp_emitted_sources(&mut response);
-                            let turn = kernel.host_turn(client_id);
-                            turn.seal_pushed(&site.trait_name, &mut response, &outcomes, client_id);
+                        if let Some(kernel) = stamping.upgrade() {
                             let ran = orbital_core::HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: Some(&site.entity_id) };
-                            for item in kernel.live_items_of_completion(&ran, response, client_id) {
-                                live_send(kernel, &tx, item);
+                            for item in kernel.completion_publish(&ran, &outcomes, client_id) {
+                                live_send(&kernel, &tx, item);
                             }
                         }
                     }
@@ -1967,15 +1841,14 @@ impl Host {
     }
 
     /// The rows one firing of a tick of `trait_name` covers, listed through this host as a tick's run lists them.
-    fn tick_rows_listed(&self, trait_name: &str) -> Result<Vec<orbital_core::runtime::TickRow>, String> {
+    fn tick_rows_listed(&self, trait_name: &str) -> Result<Vec<Arc<Value>>, String> {
         let host = self.host.read().clone();
         let scope = self.sink.begin_dispatch_for(None);
         let request = self.kernel.tick_rows_ask(trait_name);
-        let rows = match scope.answer(&|request| host.answer(&orbital_core::runtime::kernel::Answering::outside(), request), &request) {
-            IoAnswer::Rows(rows) => rows?,
-            other => return Err(format!("listing the rows a tick of {trait_name} covers was answered {other:?}")),
-        };
-        Ok(self.kernel.tick_rows(trait_name, orbital_core::RUNTIME_SINGLETON, &rows))
+        match scope.answer(&|request| host.answer(&orbital_core::runtime::kernel::Answering::outside(), request), &request) {
+            IoAnswer::Rows(rows) => rows,
+            other => Err(format!("listing the rows a tick of {trait_name} covers was answered {other:?}")),
+        }
     }
 
     /// A begun leg's dispatch, run natively.
@@ -2126,13 +1999,6 @@ impl Host {
         Arc::clone(&self.secrets)
     }
 
-    /// Whether `viewer` may read the row a live item carries: the `@read` policy of the entity the emitting trait is bound
-    /// to, through the kernel's one row-access owner (the JS twin: `isRowVisibleToViewer`). An item whose entity does not
-    /// resolve, or whose entity declares no policy, is visible to everyone.
-    pub fn live_item_visible_to(&self, item: &LiveBroadcastItem, viewer: &Value) -> bool {
-        self.kernel.live_item_visible_to(item, viewer)
-    }
-
     /// Record every dispatch's transitions, guards, effects and asks with their answers (`GET /api/trace`).
     pub fn set_trace(&self, on: bool) {
         self.trace.on.store(on, Ordering::SeqCst);
@@ -2210,8 +2076,8 @@ impl Host {
     }
 
     /// Where this guest's host posts: judged by the guest's own owners, calling back into its opener when it has one.
-    fn guest_post(&self, program_only: bool) -> orbital_core::runtime::kernel::viewer_dispatch::PostTo {
-        orbital_core::runtime::kernel::viewer_dispatch::PostTo::Guest { calls_back: self.substrate.host.is_some(), program_only }
+    fn guest_post(&self) -> orbital_core::runtime::kernel::viewer_dispatch::PostTo {
+        orbital_core::runtime::kernel::viewer_dispatch::PostTo::Guest { calls_back: self.substrate.host.is_some() }
     }
 
     /// Tell the kernel what the adapter's push-down honours, for each inline entity the schema declares.
@@ -2345,7 +2211,7 @@ impl Host {
         // delivery caused: a retry a timer starts answers as the first try would (EXEC-CONC-10, EXEC-INBOUND-1).
         wait.answer(
             &outcomes,
-            move || kernel.due_ticks_open() || !kernel.program_turn().pending_background_ticks().is_empty() || kernel.owner_work_in_flight() || kernel.work_in_flight(),
+            move || kernel.work_owed(),
             timeout,
         )
     }
@@ -2779,7 +2645,7 @@ mod tests {
             ValueMap::from_iter([
                 ("inbound".into(), Value::from("hook")),
                 ("body".into(), Value::from("")),
-                ("headers".into(), record([("x-signature", header)])),
+                ("headers".into(), Value::record([("x-signature", header)])),
             ])
         };
         let Err(refused) = InboundAsk::read(&ask(Value::from(7_i64))) else { panic!("a non-string header was dropped, not refused") };
@@ -2894,8 +2760,8 @@ mod tests {
         runtime.dispatch(None, "Asker", "default", "GO", Value::Null).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         if finish {
-            let args = args_of(&[serde_json::json!("WorkOrbital.Work.FINISH"), serde_json::json!({ "key": "k1" })]);
-            orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
+            let payload = args_of(&[serde_json::json!({ "key": "k1" })]).remove(0);
+            runtime.dispatch(None, "Work", "default", "FINISH", payload).unwrap();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -2935,53 +2801,6 @@ mod tests {
     fn edge_a_call_whose_answer_never_comes_fails_when_its_wait_ends() {
         let failed = wait_then_finish(serde_json::json!({ "match": "key", "timeoutMs": 400, "events": ["ANSWERED"] }), false).unwrap_err();
         assert!(failed.contains("no ANSWERED for key k1 within 400 ms"), "{failed}");
-    }
-
-    fn keyed_slot_host() -> Arc<Host> {
-        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let program: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
-            "name": "App", "typeContractVersion": 1,
-            "orbitals": [
-                { "name": "CallerOrbital", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                  "traits": [{ "name": "Caller", "linkedEntity": "Call", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "SEND", { "key": "@payload.key", "n": "@payload.n" }]] }] } }] },
-                { "name": "SlotOrbital", "entity": { "name": "Slot", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "val", "type": "number", "default": 0 }] },
-                  "traits": [{ "name": "PerKey", "linkedEntity": "Slot",
-                      "listens": [{ "event": "SEND", "triggers": "SEND", "source": { "kind": "orbital", "orbital": "CallerOrbital", "trait": "Caller" }, "key": "@payload.key" }],
-                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                          { "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.val", "@payload.n"]] }] } }] }
-            ]
-        }))
-        .unwrap();
-        runtime.register_schema(program).unwrap();
-        runtime
-    }
-
-    fn val_of(runtime: &Host, row: &str) -> serde_json::Value {
-        serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("PerKey", Some(row)).entity).unwrap()["val"].clone()
-    }
-
-    #[test]
-    fn an_addressed_program_dispatch_to_a_keyed_input_steps_the_row_its_per_listen_names() {
-        let runtime = keyed_slot_host();
-        let args: Vec<Value> = [serde_json::json!("SlotOrbital.PerKey.SEND"), serde_json::json!({ "key": "A", "n": 3 })]
-            .iter()
-            .map(|a| serde_json::from_value(a.clone()).unwrap())
-            .collect();
-        orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
-        assert_eq!(val_of(&runtime, "A"), serde_json::json!(3));
-        assert_ne!(val_of(&runtime, orbital_core::RUNTIME_SINGLETON), serde_json::json!(3), "the default row is untouched");
-    }
-
-    #[test]
-    fn control_an_addressed_program_dispatch_to_an_input_with_no_per_listen_stays_on_the_singleton() {
-        let runtime = keyed_slot_host();
-        let args: Vec<Value> = [serde_json::json!("CallerOrbital.Caller.GO"), serde_json::json!({ "key": "B", "n": 5 })]
-            .iter()
-            .map(|a| serde_json::from_value(a.clone()).unwrap())
-            .collect();
-        orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
-        assert_eq!(val_of(&runtime, "B"), serde_json::json!(5), "GO's own emit still reaches the keyed row through the listen");
     }
 
     /// Opens `program` through the served host's `program/open` with `open` options, closes it with `program/close`, and
@@ -3994,7 +3813,7 @@ mod tests {
         assert_eq!(state, "done", "a refused dispatch is still an answer a model can be told");
         let answer: serde_json::Value = serde_json::from_str(&got).unwrap();
         assert_eq!(answer["ok"], false, "{answer}");
-        assert!(answer["error"].as_str().unwrap_or_default().starts_with("guard failed"), "{answer}");
+        assert_eq!(answer["error"], "guard-rejected", "{answer}");
         assert!(runtime.persistence.list("Note").unwrap().iter().all(|row| serde_json::to_value(row).unwrap()["title"] != "from the agent"));
     }
 
@@ -4460,6 +4279,46 @@ mod tests {
         orbital_core::Calendar { minute: 0, hour: 12, day: 1, month: 1, weekday: 1, minute_key: 1 }
     }
 
+    /// The peers' `NOTE_SAVED` item of a background tick's persist, whose contract declares `title` as `title_type`.
+    fn peer_item_of_a_saving_tick(title_type: &str) -> LiveBroadcastItem {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Clock",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Clock",
+                "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+                "traits": [{
+                    "name": "Pulse", "linkedEntity": "Note",
+                    "emits": [{ "event": "NOTE_SAVED", "payloadSchema": [{ "name": "title", "type": title_type }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
+                    "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["persist", "create", "Note", { "title": "the-claims" }, { "emit": { "success": "NOTE_SAVED" } }]] }]
+                }]
+            }]
+        }))
+        .expect("the program parses");
+        runtime.register_schema(schema).unwrap();
+        runtime.persistence.create("Note", &serde_json::from_value(serde_json::json!({ "title": "seed" })).unwrap()).unwrap();
+        let mut live = runtime.subscribe_live();
+        runtime.tick_pass(0, noon());
+        assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
+        items_of(&mut live, "NOTE_SAVED").into_iter().next().expect("the persisted push")
+    }
+
+    #[test]
+    fn a_persisted_push_hands_a_peer_no_sealed_field() {
+        let item = peer_item_of_a_saving_tick("Verified");
+        let sealed = item.payload.as_ref().and_then(|payload| payload.get("title")).and_then(|title| title.get("sealed")).and_then(Value::as_str);
+        assert_eq!(sealed, Some("Verified"), "{item:?}");
+    }
+
+    #[test]
+    fn control_a_persisted_push_hands_a_peer_an_unsealed_field_as_written() {
+        let item = peer_item_of_a_saving_tick("string");
+        let title = item.payload.as_ref().and_then(|payload| payload.get("title")).and_then(Value::as_str);
+        assert_eq!(title, Some("the-claims"), "{item:?}");
+    }
+
     #[test]
     fn a_tick_pass_runs_the_due_background_tick_and_never_a_client_mounted_one() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -4534,23 +4393,26 @@ mod tests {
         server.mount_client("tab-1", "Clock", vec!["Pulse".to_string()]);
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Clock", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Pulse", "event": "INIT" }] })).unwrap() else { panic!() };
         host.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap_or_else(|f| panic!("the mount leg begins: {}", f.0));
+        assert_eq!(due(2000), host.tick_pass(2000, noon()), "the first pass after a mount only captures the client's tick");
         assert_eq!(
-            due(2000),
+            due(3000),
             [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())],
             "control: a mounted trait's client tick is the server's too"
         );
-        assert_eq!(host.tick_pass(2000, noon()), [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())], "the native host records the client's mount as the embedded server does (EXEC-TICK-6)");
+        assert_eq!(host.tick_pass(3000, noon()), [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())], "the native host records the client's mount as the embedded server does (EXEC-TICK-6)");
         server.tick_pause();
         assert!(server.tick_paused() && due(9000).is_empty());
         server.tick_resume();
         assert!(!server.tick_paused());
     }
 
-    /// A store with no conditional writes whose `update` fails with the disk's error and whose creates are counted.
+    /// A store whose updates fail with the disk's error when `fail_update`, with a conditional write only when
+    /// `conditional`, and whose creates are counted.
     struct DiskFailsOnUpdate {
         rows: DriverAdapter,
         creates: std::sync::atomic::AtomicUsize,
         fail_update: bool,
+        conditional: bool,
     }
 
     impl orbital_core::effects::executor::PersistenceHandler for DiskFailsOnUpdate {
@@ -4575,6 +4437,15 @@ mod tests {
         }
         fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
             self.rows.list(entity_type)
+        }
+        fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
+            if !self.conditional {
+                return None;
+            }
+            if self.fail_update {
+                return Some(Err("I/O error: disk full".to_string()));
+            }
+            self.rows.write_where(op)
         }
     }
 
@@ -4601,13 +4472,13 @@ mod tests {
         use orbital_core::runtime::entity_source::EntitySource as _;
         use orbital_core::effects::executor::PersistenceHandler as _;
         let row = |n: f64| -> Value { serde_json::from_value(serde_json::json!({ "id": "r1", "n": n })).unwrap() };
-        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: true });
+        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: true, conditional: true });
         store.rows.create("Beat", &row(1.0)).unwrap();
         let source = PersistenceEntitySource::new(store.clone());
         let failed = source.write("Beat", "r1", &row(2.0)).expect_err("the disk's error is the write's");
         assert!(failed.contains("disk full"), "{failed}");
         assert_eq!(store.creates.load(Ordering::SeqCst), 0, "a failed update must not become a create");
-        let control = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false });
+        let control = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false, conditional: true });
         let source = PersistenceEntitySource::new(control.clone());
         control.rows.create("Beat", &row(1.0)).unwrap();
         source.write("Beat", "r1", &row(4.0)).expect("control: a write to a present row updates it");
@@ -4619,7 +4490,7 @@ mod tests {
         use orbital_core::runtime::entity_source::EntitySource as _;
         use orbital_core::effects::executor::PersistenceHandler as _;
         let row = |n: f64| -> Value { serde_json::from_value(serde_json::json!({ "id": "fresh", "n": n })).unwrap() };
-        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false });
+        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false, conditional: true });
         let source = PersistenceEntitySource::new(store.clone());
         let missing = source.write("Beat", "fresh", &row(3.0)).expect_err("an absent row is not updated");
         assert_eq!(missing, "Entity not found: Beat:fresh");
@@ -4632,11 +4503,26 @@ mod tests {
         use orbital_core::runtime::entity_source::EntitySource as _;
         use orbital_core::effects::executor::PersistenceHandler as _;
         let row = |n: f64| -> Value { serde_json::from_value(serde_json::json!({ "id": "r1", "n": n })).unwrap() };
-        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false });
+        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false, conditional: true });
         store.rows.create("Beat", &row(1.0)).unwrap();
         let source = PersistenceEntitySource::new(store.clone());
         let written = source.write("Beat", "r1", &row(5.0)).expect("a present row updates");
         assert_eq!(serde_json::to_value(&written).unwrap()["n"], 5.0);
+        assert_eq!(store.creates.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_update_on_a_store_with_no_conditional_write_fails_and_leaves_the_row() {
+        use orbital_core::runtime::entity_source::EntitySource as _;
+        use orbital_core::effects::executor::PersistenceHandler as _;
+        let row = |n: f64| -> Value { serde_json::from_value(serde_json::json!({ "id": "r1", "n": n })).unwrap() };
+        let store = Arc::new(DiskFailsOnUpdate { rows: DriverAdapter::memory(), creates: Default::default(), fail_update: false, conditional: false });
+        store.rows.create("Beat", &row(1.0)).unwrap();
+        let source = PersistenceEntitySource::new(store.clone());
+        let failed = source.write("Beat", "r1", &row(2.0)).expect_err("no second, non-atomic write path");
+        assert!(failed.contains("no conditional write"), "{failed}");
+        let kept = store.rows.find("Beat", "r1").unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&kept).unwrap()["n"], 1.0);
         assert_eq!(store.creates.load(Ordering::SeqCst), 0);
     }
 
@@ -9887,56 +9773,6 @@ mod tests {
         assert_eq!(arrived, vec![(0, 1), (1, 2), (2, 3)]);
     }
 
-    fn assigned_notes(before: bool) -> orbital_core::OrbitalSchema {
-        serde_json::from_value(serde_json::json!({
-            "name": "Desk",
-            "typeContractVersion": 1,
-            "orbitals": [{
-                "name": "Desk",
-                "entity": { "name": "Note", "collection": "notes", "persistence": "persistent",
-                    "fields": [{ "name": "id", "type": "string" }, { "name": "assignee", "type": "string" }],
-                    "create_policy": true,
-                    "read_policy": ["=", ["object/get", "@entity", "assignee"], "@user.id"] },
-                "traits": [{
-                    "name": "Notes", "linkedEntity": "Note",
-                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                        { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "Note", "@payload", { "emit": { "success": "NOTE_ASSIGNED_SAVED" }, "before": before }]] }] }
-                }],
-                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Notes" }] }]
-            }]
-        }))
-        .expect("the program parses")
-    }
-
-    fn pushed_save_visible_to(before: bool, viewer: &str) -> bool {
-        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        runtime.register_schema(assigned_notes(before)).unwrap();
-        mount_session(&runtime, "tab-1");
-        let mut live = runtime.subscribe_live();
-        let options = as_signed_in(&runtime, serde_json::json!({ "orbital": "Desk", "targetTrait": "Notes", "event": "ADD", "clientId": "tab-1" }));
-        let args: Vec<Value> = [serde_json::json!("Desk.Notes.ADD"), serde_json::json!({ "assignee": "bob" }), options]
-            .iter()
-            .map(|a| serde_json::from_value(a.clone()).unwrap())
-            .collect();
-        orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).unwrap();
-        let items = items_of(&mut live, "NOTE_ASSIGNED_SAVED");
-        assert_eq!(items.len(), 1, "{items:?}");
-        runtime.live_item_visible_to(&items[0], &serde_json::from_value(serde_json::json!({ "id": viewer })).unwrap())
-    }
-
-    // P5 live updates: a before: true persist's push carries { data, before }; the row a viewer's @read judges is data.
-    #[test]
-    fn a_before_persists_push_reaches_the_viewer_who_may_read_the_written_row() {
-        assert!(pushed_save_visible_to(true, "bob"), "bob is the assignee of the written row");
-        assert!(!pushed_save_visible_to(true, "carol"), "control: carol may read neither row");
-    }
-
-    #[test]
-    fn control_a_plain_persists_push_is_judged_on_its_payload_row() {
-        assert!(pushed_save_visible_to(false, "bob"));
-        assert!(!pushed_save_visible_to(false, "carol"));
-    }
-
     fn items_of(live: &mut broadcast::Receiver<LiveBroadcastItem>, event: &str) -> Vec<LiveBroadcastItem> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut seen = Vec::new();
@@ -9977,7 +9813,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut seen = Vec::new();
         while std::time::Instant::now() < deadline {
-            match stream.next(&runtime.kernel) {
+            match stream.next(&runtime.kernel).expect("the viewer is read") {
                 Some(frame) => seen.push(serde_json::to_value(frame.value(stream.client(), 0.0)).unwrap()),
                 None if seen.iter().any(|f| f["data"]["type"] == "dispatch" || f["type"] == "dispatch") => break,
                 None => std::thread::sleep(std::time::Duration::from_millis(20)),

@@ -46,49 +46,39 @@ fn bump(mut version: Signal<u32>) {
 
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 fn pump(version: Signal<u32>) {
-    for _ in 0..8 {
-        let (calls, bridge, painted, queued, sign_in) = APP.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let Some(state) = borrow.as_mut() else {
-                return (Vec::new(), None, false, false, None);
-            };
-            let calls = state.core.run();
-            let sign_in = state.core.sign_in.take();
-            let events = std::mem::take(&mut state.core.pending_events);
-            let queued = !events.is_empty();
-            for (event, origin, payload) in events {
-                state.core.post_control(&event, origin.as_deref(), payload);
-            }
-            (calls, state.core.bridge(), state.core.take_painted(), queued, sign_in)
-        });
-        if painted {
-            bump(version);
-        }
-        if let Some(return_to) = sign_in {
-            tracing::info!(target: "almadar::client", ?return_to, "the program opened the host's sign-in screen");
-            #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
-            desktop_port_sign_in(version);
-            #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
-            tracing::error!(target: "almadar::client", "this host has no sign-in");
-        }
-        if let Some(bridge) = bridge {
-            for call in calls {
-                let bridge = bridge.clone();
-                spawn_server_leg(
-                    move || call.call(bridge.as_ref()),
-                    move |answer| {
-                        APP.with(|cell| {
-                            if let Some(state) = cell.borrow_mut().as_mut() {
-                                state.core.answer(answer);
-                            }
-                        });
-                        pump(version);
-                    },
-                );
-            }
-        }
-        if !queued {
-            break;
+    let (calls, bridge, painted, sign_in) = APP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return (Vec::new(), None, false, None);
+        };
+        let calls = state.core.run();
+        let sign_in = state.core.sign_in.take();
+        (calls, state.core.bridge(), state.core.take_painted(), sign_in)
+    });
+    if painted {
+        bump(version);
+    }
+    if let Some(return_to) = sign_in {
+        tracing::info!(target: "almadar::client", ?return_to, "the program opened the host's sign-in screen");
+        #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
+        desktop_port_sign_in(version);
+        #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
+        tracing::error!(target: "almadar::client", "this host has no sign-in");
+    }
+    if let Some(bridge) = bridge {
+        for call in calls {
+            let bridge = bridge.clone();
+            spawn_server_leg(
+                move || call.call(bridge.as_ref()),
+                move |answer| {
+                    APP.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.core.answer(answer);
+                        }
+                    });
+                    pump(version);
+                },
+            );
         }
     }
 }
@@ -300,7 +290,7 @@ fn answer_host_ask(ask: impl Into<Reply>, answer: HostAnswer, version: Signal<u3
             };
             let wrapped = relay_answer(&ask.op, inner);
             ask.op = outer_op;
-            Ok(wrapped)
+            wrapped
         }
         None => answer,
     };
@@ -552,17 +542,11 @@ fn parse_relayed_ask(args: &[Value]) -> Result<(String, Vec<Value>), HostAskFail
         return Err(invalid("program/host-ask takes the ask text a guest wrote"));
     };
     let not_a_guest_ask = || invalid("program/host-ask: the ask is not one a guest wrote");
-    let serde_json::Value::Object(ask) = orbital_core::json_value::from_json_str::<serde_json::Value>(text).map_err(|_| not_a_guest_ask())? else {
+    let ask: orbital_core::host_ask::RelayedAsk = orbital_core::json_value::from_json_str(text).map_err(|_| not_a_guest_ask())?;
+    if ask.op == "program/host-ask" {
         return Err(not_a_guest_ask());
-    };
-    let Some(op) = ask.get("op").and_then(serde_json::Value::as_str).filter(|op| *op != "program/host-ask") else {
-        return Err(not_a_guest_ask());
-    };
-    let inner_args = match ask.get("args") {
-        Some(serde_json::Value::Array(items)) => items.iter().cloned().map(orbital_core::client::helpers::from_json).collect(),
-        _ => Vec::new(),
-    };
-    Ok((op.to_string(), inner_args))
+    }
+    Ok((ask.op, ask.args))
 }
 
 /// The asks this host answers on the spot, the same answer whether a trait asked directly or a viewer relays a guest's
@@ -718,13 +702,15 @@ fn unanswered(op: &str) -> HostAskFailure {
 /// What `program/host-ask` answers: `{ answer }`, the inner ask's outcome written as text (`{ ok }`, `{ error, kind }`,
 /// or `{ unprovided }` naming an op this host has no action for), which the guest's opener returns into the guest.
 #[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
-fn relay_answer(op: &str, inner: Option<Result<Value, HostAskFailure>>) -> Value {
+fn relay_answer(op: &str, inner: Option<Result<Value, HostAskFailure>>) -> Result<Value, HostAskFailure> {
+    use orbital_core::client::client_core::HostAskOutcome;
     let outcome = match inner {
-        Some(Ok(ok)) => serde_json::json!({ "ok": orbital_core::client::helpers::to_json(&ok) }),
-        Some(Err(failure)) => serde_json::json!({ "error": failure.error, "kind": failure.kind }),
-        None => serde_json::json!({ "unprovided": op }),
+        Some(Ok(ok)) => HostAskOutcome::Ok { ok },
+        Some(Err(failure)) => HostAskOutcome::Refused { error: failure.error, kind: failure.kind.to_string() },
+        None => HostAskOutcome::for_unanswered(op),
     };
-    orbital_core::client::helpers::from_json(serde_json::json!({ "answer": outcome.to_string() }))
+    let text = serde_json::to_string(&outcome).map_err(|e| invalid(&format!("program/host-ask: the answer is not JSON: {e}")))?;
+    Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "answer": text })))
 }
 
 /// `program/host-ask`: the inner ask goes through this host's own answer path, unchanged; its answer settles the outer
@@ -736,7 +722,7 @@ fn relay_host_ask(ask: Reply, version: Signal<u32>) {
         Err(error) => return answer_host_ask(ask, Err(error), version),
     };
     if route_of(&op) == HostAskRoute::Unanswered {
-        return answer_host_ask(ask, Ok(relay_answer(&op, None)), version);
+        return answer_host_ask(ask, relay_answer(&op, None), version);
     }
     let Reply { ask, .. } = ask;
     let outer_op = ask.op.clone();
@@ -866,7 +852,7 @@ fn desktop_port_sign_in(version: Signal<u32>) {
                     desktop::keep_fresh(site, kernel, tokens, flag);
                     APP.with(|cell| {
                         if let Some(state) = cell.borrow_mut().as_mut() {
-                            state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held });
+                            state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held, subject: None });
                         }
                     });
                     pump(version);
@@ -896,7 +882,7 @@ fn desktop_restore_sign_in() {
             desktop::keep_fresh(site, kernel, renewed.tokens, flag);
             APP.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
-                    state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held });
+                    state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held, subject: None });
                 }
             });
         }
@@ -1057,7 +1043,6 @@ pub fn App() -> Element {
                     state
                         .core
                         .dispatch_control(&event, source.as_deref(), payload);
-                    state.core.settle(8);
                 }
             });
             let next = version.peek().wrapping_add(1);
@@ -1083,7 +1068,6 @@ pub fn App() -> Element {
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
                 state.core.run_blocking();
-                state.core.settle(8);
             }
         });
         let next = version.peek().wrapping_add(1);
@@ -1547,7 +1531,7 @@ mod tests {
     #[test]
     fn a_relay_of_an_answered_ask_writes_the_inner_answer_as_text() {
         let (op, args) = parse_relayed_ask(&relay_text("browser/read-file", json!([picked()]))).expect("a guest ask");
-        let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
+        let answered = relay_answer(&op, answer_on_the_spot(&op, &args)).expect("a relayed answer");
         assert_eq!(
             to_json(&answered),
             json!({ "answer": json!({ "ok": { "data": "AQIDBA==", "name": "kick.wav", "size": 4, "type": "audio/wav" } }).to_string() })
@@ -1558,17 +1542,25 @@ mod tests {
     fn a_relay_of_an_inner_ask_this_host_has_no_action_for_writes_it_as_unprovided() {
         let (op, args) = parse_relayed_ask(&relay_text("audio/clock", json!([]))).expect("a guest ask");
         assert!(answer_on_the_spot(&op, &args).is_none());
-        assert_eq!(to_json(&relay_answer(&op, None)), json!({ "answer": json!({ "unprovided": "audio/clock" }).to_string() }));
+        assert_eq!(to_json(&relay_answer(&op, None).expect("a relayed answer")), json!({ "answer": json!({ "unprovided": "audio/clock" }).to_string() }));
     }
 
     #[test]
     fn a_relay_writes_an_inner_refusal_as_text_so_the_guest_gets_its_failure_route() {
         let (op, args) = parse_relayed_ask(&relay_text("browser/read-file", json!([]))).expect("a guest ask");
-        let answered = relay_answer(&op, answer_on_the_spot(&op, &args));
+        let answered = relay_answer(&op, answer_on_the_spot(&op, &args)).expect("a relayed answer");
         let text = to_json(&answered)["answer"].as_str().map(str::to_string).unwrap_or_default();
         let parsed: serde_json::Value = serde_json::from_str(&text).expect("the answer is JSON text");
         assert_eq!(parsed["kind"], json!("invalid"));
         assert!(parsed.get("ok").is_none());
+    }
+
+    #[test]
+    fn a_relayed_ask_with_non_array_args_is_refused() {
+        let args = relay_text("audio/clock", json!({ "at": 1 }));
+        assert_eq!(parse_relayed_ask(&args).err().map(|failure| failure.kind), Some("invalid"));
+        let (op, inner) = parse_relayed_ask(&relay_text("audio/clock", json!([1]))).expect("control: array args are an ask");
+        assert_eq!((op.as_str(), inner.len()), ("audio/clock", 1));
     }
 
     #[test]
@@ -1673,9 +1665,9 @@ mod tests {
     fn a_host_ask_contract_is_answered_by_name_and_an_unanswered_one_is_unprovided() {
         let unknown = [from_json(json!("NoSuchContract")), from_json(json!({}))];
         assert!(answer_on_the_spot("host/ask", &unknown).is_none(), "a contract this host has no I/O for is not answered");
-        let unprovided = to_json(&relay_answer("host/ask", None));
+        let unprovided = to_json(&relay_answer("host/ask", None).expect("a relayed answer"));
         assert_eq!(unprovided["answer"], json!(json!({ "unprovided": "host/ask" }).to_string()));
-        let answered = to_json(&relay_answer("host/ask", Some(Ok(from_json(json!({ "opened": true }))))));
+        let answered = to_json(&relay_answer("host/ask", Some(Ok(from_json(json!({ "opened": true }))))).expect("a relayed answer"));
         assert_eq!(answered["answer"], json!(json!({ "ok": { "opened": true } }).to_string()));
         assert_eq!(unanswered("host/ask").kind, "unprovided");
     }
