@@ -18,6 +18,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, error};
 
@@ -149,6 +151,8 @@ pub struct TuiApp {
     scroll_offset: u16,
     /// The boxes last reported to the core, so only a change posts.
     reported_presence: Vec<(String, bool)>,
+    /// Set by the core's hook when an answer landed; the loop's next round drains it.
+    landed: Arc<AtomicBool>,
 }
 
 /// Per drawn block of rows: its trait, and whether it falls inside the `height` terminal rows that start at `offset`.
@@ -171,7 +175,11 @@ impl TuiApp {
         for renderer in renderers {
             pattern_registry.register(renderer);
         }
+        let landed = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&landed);
+        core.on_landed(Arc::new(move || told.store(true, Ordering::Release)));
         let mut app = Self {
+            landed,
             core,
             request_history: Vec::new(),
             pattern_registry,
@@ -298,6 +306,9 @@ impl TuiApp {
 
     /// Drive one round of queued follow-up events (each as the trait that emitted it).
     pub fn settle_round(&mut self) {
+        if self.landed.swap(false, Ordering::AcqRel) {
+            self.core.run_blocking();
+        }
         for (event, origin, payload) in std::mem::take(&mut self.core.pending_events) {
             self.timed(&event, |core| {
                 core.drive_blocking(&event, origin.as_deref(), payload)

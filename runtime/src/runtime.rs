@@ -379,8 +379,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
     }
 }
 
-/// A guest's anchors (EXEC-CONC-7): this process's directories, `cwd` as its start directory, and an environment that
-/// holds `env` alone, the kernel's account of what the opener passed and granted by name.
+/// A guest's anchors (EXEC-CONC-7): this process's directories, `cwd` as its start directory, an environment that
+/// holds `env` alone, the kernel's account of what the opener passed and granted by name, and commands looked up on
+/// this process's boot `PATH`.
 fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> orbital_core::runtime::os_host::OsAnchors {
     let mut anchors = orbital_core::runtime::os_host::OsAnchors::of_process();
     if let Some(dir) = cwd {
@@ -390,6 +391,7 @@ fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> orbital
             _ => std::path::PathBuf::from(dir),
         });
     }
+    anchors.tools = anchors.guest_tools();
     anchors.env = Default::default();
     anchors.env = anchors.env.overlaid(env);
     anchors
@@ -453,11 +455,14 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         crumb: Option<&str>,
         seeds: &[orbital_core::effects::MountSeed],
         payload: Value,
+        viewer: Option<&orbital_core::runtime::kernel::HostViewer>,
         done: orbital_core::runtime::kernel::guest_hosting::MountDone,
     ) {
         let host = &self.host;
+        let mut mount = route_mount(route, crumb, seeds, None, payload, None);
+        mount.viewer = viewer.cloned();
         host.kernel
-            .post_route_mount(&host.kernel.program_turn(), route_mount(route, crumb, seeds, None, payload, None), None, None, host.guest_post())
+            .post_route_mount(&host.kernel.program_turn(), mount, None, None, host.guest_post())
             .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
     }
 
@@ -855,19 +860,15 @@ struct LocaleEntry {
 }
 
 impl LegBegun {
-    /// `None` for an input request, which names no locale.
-    fn locale_entry(&self) -> Option<LocaleEntry> {
-        match self.plan {
-            RequestPlan::Input { .. } => None,
-            _ => Some(LocaleEntry { session: self.runs_in().map(str::to_string), locale: self.request.locale.clone() }),
-        }
+    fn locale_entry(&self) -> LocaleEntry {
+        LocaleEntry { session: self.runs_in().map(str::to_string), locale: self.locale().map(str::to_string) }
     }
 }
 
 impl LegOf {
     fn locale_entry(&self) -> Option<LocaleEntry> {
         match self {
-            LegOf::Request(begun) => begun.locale_entry(),
+            LegOf::Request(begun) => Some(begun.locale_entry()),
             LegOf::Completion(_) | LegOf::Plain { .. } | LegOf::Tick { .. } => None,
         }
     }
@@ -914,14 +915,6 @@ impl Posted {
     }
 }
 
-/// The locale a begun leg's dispatches run in; an input request names none (as [`Host::enter_leg`] enters none).
-fn leg_locale(begun: &LegBegun) -> Option<String> {
-    match begun.plan {
-        RequestPlan::Input { .. } => None,
-        _ => begun.request.locale.clone(),
-    }
-}
-
 /// A dispatch's failure as this host reports it.
 fn dispatch_host_error(error: DispatchError) -> HostError {
     match error {
@@ -938,6 +931,7 @@ fn route_mount(route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::
         seeds: seeds.to_vec(),
         entity_id: entity_id.map(str::to_string),
         payload,
+        viewer: None,
     }
 }
 
@@ -987,14 +981,6 @@ fn inbound_dispatch_failed(error: &HostError) -> orbital_core::runtime::inbound:
     let refusal = error.refusal();
     let body = serde_json::json!({ "error": error.to_string(), "code": refusal.code, "kind": error.kind().as_str() });
     orbital_core::runtime::inbound::InboundAnswer { status: refusal.status, body: body.to_string(), stderr: None, headers: None, exit: None }
-}
-
-/// A dispatch's stream items in execution order: each outcome's effect results in declaration order, a client effect or
-/// an emitted event each, then the whole response (`complete`), as orbital-server's `?stream` route replays them.
-fn stream_items(outcomes: &[(String, ProcessEventResult)], response: &orbital_core::EventResponse) -> Vec<orbital_core::StreamItem> {
-    let mut items = orbital_core::StreamItem::of_outcomes(outcomes);
-    items.push(orbital_core::StreamItem::complete(response.clone()));
-    items
 }
 
 /// The most dispatches the trace keeps; the oldest drop first.
@@ -1839,7 +1825,7 @@ impl Host {
 
     /// The locale a begun leg's dispatch and answer run in; its session rides the leg's own `Posted`.
     pub fn enter_leg(&self, begun: &LegBegun) -> Result<LegScope, LegFailure> {
-        self.enter_locale_entry(begun.locale_entry())
+        self.enter_locale_entry(Some(begun.locale_entry()))
     }
 
     fn enter_locale_entry(&self, entry: Option<LocaleEntry>) -> Result<LegScope, LegFailure> {
@@ -1860,7 +1846,7 @@ impl Host {
                 let requester = open.adopted.get(run).ok_or_else(|| format!("leg {leg} holds no completion {run}"))?;
                 (requester.client_id.clone(), Some(PostedFor::Parked(Arc::clone(requester))), None)
             }
-            (None, LegOf::Request(begun)) => (begun.request.client_id.clone(), begun.runs_in().map(|session| PostedFor::Session(Arc::from(session))), leg_locale(begun)),
+            (None, LegOf::Request(begun)) => (begun.request.client_id.clone(), begun.runs_in().map(|session| PostedFor::Session(Arc::from(session))), begun.locale().map(str::to_string)),
             (None, LegOf::Completion(parked)) => (parked.requester.client_id.clone(), Some(PostedFor::Parked(Arc::clone(&parked.requester))), None),
             (None, LegOf::Plain { .. } | LegOf::Tick { .. }) => (None, None, None),
         };
@@ -1894,7 +1880,7 @@ impl Host {
     /// [`Self::run_leg_for`] up to its dispatch: posted, not waited for.
     fn post_leg_for(&self, outer: &Posted, begun: &LegBegun) -> LegPost {
         let RequestRun { request, entity_id, payload, plan, .. } = &begun.open;
-        let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: leg_locale(begun).or_else(|| outer.locale.clone()), ..outer.in_session(begun.runs_in()) };
+        let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: begun.locale().map(str::to_string).or_else(|| outer.locale.clone()), ..outer.in_session(begun.runs_in()) };
         match plan {
             RequestPlan::Input { trait_name } => LegPost::Posted(self.post_continuing_for(posted, DispatchAsk { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: None, log: None })),
             RequestPlan::Targeted { trait_name, delivery } => {
@@ -1965,17 +1951,14 @@ impl Host {
         if let Some(delta) = response.frames.as_ref() {
             self.live_tx.send_all(self.kernel.live_direct_answered(delta));
         }
+        let stream = flags.stream.then(|| self.kernel.request_stream_items(outcomes, &response, client, flags.wire));
         let response = if flags.wire {
             self.kernel.client_view_for(response, client).map_err(|e| leg_failure(e.to_string(), e.refusal()))?
         } else {
             response
         };
-        let items = if flags.stream {
-            let mut items = stream_items(outcomes, &response);
-            self.kernel.redact_stream_items(&mut items);
-            if flags.wire {
-                self.kernel.strip_stream_items(&mut items, client);
-            }
+        let items = if let Some(mut items) = stream {
+            items.push(orbital_core::StreamItem::complete(response.clone()));
             Some(orbital_core::value_serialize::to_value(&items).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?)
         } else {
             None
@@ -2589,7 +2572,7 @@ mod tests {
 
     /// One step outside a tick, a held completion and a frame: in `leg`, or in no leg.
     fn stepped(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, trait_name: &str, row: Option<&str>, event: &str, payload: Value, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
-        stepped_answered(guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick: None, leg, held: None, frame: None, viewer: None, done }))
+        stepped_answered(guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick: None, leg, held: None, frame: None, asker: orbital_core::runtime::kernel::guest_hosting::StepAsker::Leg, done }))
     }
 
     /// The step `ask` posts, its answer within a bound.
@@ -2625,7 +2608,7 @@ mod tests {
     /// `WALK` to the walking guest's `Walker`, committed later in `leg` when one is named.
     fn walked_later(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Walker", row: None, event: "WALK", payload: Value::Null, tick: None, leg, held: None, frame: None, viewer: None, done: Box::new(move |outcomes| {
+        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Walker", row: None, event: "WALK", payload: Value::Null, tick: None, leg, held: None, frame: None, asker: orbital_core::runtime::kernel::guest_hosting::StepAsker::Leg, done: Box::new(move |outcomes| {
             let _ = tx.send(outcomes);
         }) });
         rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the step answers")
@@ -2657,7 +2640,7 @@ mod tests {
     }
 
     fn step_answered_later(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, trait_name: &str, event: &str, done: orbital_core::runtime::kernel::guest_hosting::StepDone) {
-        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row: None, event, payload: Value::Null, tick: None, leg: None, held: None, frame: None, viewer: None, done });
+        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row: None, event, payload: Value::Null, tick: None, leg: None, held: None, frame: None, asker: orbital_core::runtime::kernel::guest_hosting::StepAsker::Program, done });
     }
 
     #[test]
@@ -2686,7 +2669,7 @@ mod tests {
     }
 
     fn mounted(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::effects::MountSeed]) -> Result<DispatchOutcomes, String> {
-        landed(guest, |done| guest.mount_later(route, crumb, seeds, Value::Null, done))
+        landed(guest, |done| guest.mount_later(route, crumb, seeds, Value::Null, None, done))
     }
 
     fn settled(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, leg: &str) -> Result<Value, String> {
@@ -3982,6 +3965,7 @@ mod tests {
             origin_client_id: None,
             target: orbital_core::effects::LiveTarget::Peers,
             dispatch: None,
+            ran_as_ref: None,
         });
     }
 
@@ -4412,6 +4396,48 @@ mod tests {
 
     fn noon() -> orbital_core::Calendar {
         orbital_core::Calendar { minute: 0, hour: 12, day: 1, month: 1, weekday: 1, minute_key: 1 }
+    }
+
+    /// Whether a peer's live window is sent the relayed firing of a background tick over an entity declaring `access`.
+    fn a_peer_is_sent_the_relayed_tick(access: serde_json::Value) -> bool {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let mut entity = serde_json::json!({ "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] });
+        entity.as_object_mut().unwrap().extend(access.as_object().unwrap().clone());
+        let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Clock",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Clock",
+                "entity": entity,
+                "traits": [{
+                    "name": "Pulse", "linkedEntity": "Note",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                    "ticks": [{ "name": "beat", "interval": 3600000, "runsInBackground": true, "effects": [["log", "beat"]] }]
+                }]
+            }]
+        }))
+        .expect("the program parses");
+        runtime.register_schema(schema).unwrap();
+        assert!(runtime.kernel.keep_clock(), "the kernel's clock closes the relay window");
+        mount_session(&runtime, "tab-peer");
+        let mut peer = runtime.kernel.open_live_stream("tab-peer", None).expect("the peer's stream opens");
+        let mut live = runtime.subscribe_live();
+        runtime.kernel.send_due_tick("Pulse", "beat");
+        let event = orbital_core::tick_event_key("beat");
+        assert!(!items_of(&mut live, &event).is_empty(), "the window's close releases the firing");
+        // The kernel fills the clients' windows before it releases an item to the broadcast.
+        std::iter::from_fn(|| peer.next(&runtime.kernel).expect("the viewer is judged")).any(|frame| frame.item.event == event)
+    }
+
+    // EXEC-TICK-7: a tick the server fires reaches a peer with no host deciding to relay it.
+    #[test]
+    fn a_background_server_tick_reaches_a_peer_at_the_relay_window() {
+        assert!(a_peer_is_sent_the_relayed_tick(serde_json::json!({ "read_policy": true })));
+    }
+
+    #[test]
+    fn control_a_read_server_emitters_relayed_tick_is_withheld_from_a_peer() {
+        assert!(!a_peer_is_sent_the_relayed_tick(serde_json::json!({ "access_waivers": { "read_server": "server only" } })));
     }
 
     /// The peers' `NOTE_SAVED` item of a background tick's persist, whose contract declares `title` as `title_type`.
@@ -5686,6 +5712,18 @@ mod tests {
         assert_eq!(noted["source"]["orbital"], "Desk", "a client hears a name-only `Notes.NOTED` listen only from its own orbital (EXEC-QUEUE-6): {noted}");
     }
 
+    /// Twin of the node host's `a browser-asked input no route page places is refused` (G-CROSS-959).
+    #[test]
+    fn a_browser_asked_input_that_no_route_page_places_is_refused() {
+        let runtime = desk();
+        let ask = |client: bool| dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": client, "input": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
+        let refused = ask(true);
+        assert_eq!(refused["rejections"][0]["code"], "not-client-sendable", "{refused}");
+        assert!(note_titles(&runtime).is_empty(), "nothing was run");
+        let admitted = ask(false);
+        assert_eq!(admitted["success"], true, "control, a server-asked input: {admitted}");
+    }
+
     #[test]
     fn an_input_request_admits_only_a_declared_external_input() {
         let runtime = desk();
@@ -5693,6 +5731,89 @@ mod tests {
         assert_eq!(refused["rejections"][0]["code"], "not-an-external-input", "{refused}");
         let admitted = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "input": true, "orbital": "Desk", "targetTrait": "Notes", "event": "ADD_NOTE", "viewer": { "id": "u1" } })).unwrap();
         assert_eq!(admitted["success"], true, "control: {admitted}");
+    }
+
+    /// `Watcher`'s `GO` runs and `Shut`'s is guarded out; `SAY` is an input wording the locale; `Teller` tells two
+    /// `Secret` rows, `ana`'s and `bo`'s.
+    fn relaying_program() -> orbital_core::OrbitalSchema {
+        serde_json::from_value(serde_json::json!({
+            "name": "relaying", "typeContractVersion": 1, "locales": ["en", "ar"],
+            "messages": { "en": { "App:hello": "Hello" }, "ar": { "App:hello": "Marhaba" } },
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Board", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Watcher", "linkedEntity": "Board", "emits": [{ "event": "GO" }, { "event": "SAID", "payloadSchema": [{ "name": "text", "type": "string" }] }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "GO", "name": "Go" }, { "key": "SAY", "name": "Say", "input": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "GO", "guard": ["=", 1, 1] },
+                            { "from": "idle", "to": "idle", "event": "SAY", "effects": [["emit", "SAID", { "text": ["i18n/t", "App:hello"] }]] }] } },
+                    { "name": "Shut", "linkedEntity": "Board", "emits": [{ "event": "GO" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "GO", "name": "Go" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "guard": ["=", 1, 2] }] } }]
+            }, {
+                "name": "Vault",
+                "entity": { "name": "Secret", "persistence": "runtime", "read_policy": ["=", "@entity.owner", "@user.id"], "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
+                "traits": [{ "name": "Teller", "linkedEntity": "Secret",
+                    "emits": [{ "event": "TOLD", "payloadSchema": [{ "name": "one", "type": "object", "entity": "Secret" }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "TELL", "name": "Tell" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "TELL", "effects": [
+                            ["emit", "TOLD", { "one": { "id": "row-bo", "owner": "bo" } }],
+                            ["emit", "TOLD", { "one": { "id": "row-ana", "owner": "ana" } }]] }] } }]
+            }]
+        }))
+        .expect("the program parses")
+    }
+
+    fn leg_answer(host: &Host, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let Value::Object(options) = serde_json::from_value::<Value>(request).unwrap() else { panic!("an options object") };
+        host.request_answer(&Value::Null, &options)
+            .map(|answer| orbital_core::json_value::value_to_json(&answer))
+            .map_err(|(message, _, _)| message)
+    }
+
+    #[test]
+    fn a_tick_stamped_request_reaches_a_peer_only_when_admitted_and_its_step_ran() {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(relaying_program()).unwrap();
+        assert!(host.kernel.keep_clock(), "the kernel's clock closes the relay window");
+        for tab in ["tab-refused", "tab-guard", "tab-ran"] {
+            mount_session(&host, tab);
+        }
+        let mut live = host.subscribe_live();
+        let post = |target: &str, tab: &str, locale: &str| {
+            leg_answer(&host, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": target, "event": "GO", "tick": "beat", "clientId": tab, "locale": locale }))
+        };
+        assert!(post("Watcher", "tab-refused", "xx").is_err(), "refused before admission");
+        post("Shut", "tab-guard", "en").expect("a guard rejection is an answer");
+        post("Watcher", "tab-ran", "en").expect("the step runs");
+        let origins: Vec<Option<String>> = items_of(&mut live, "GO").into_iter().map(|item| item.origin_client_id).collect();
+        assert_eq!(origins, [Some("tab-ran".to_string())]);
+    }
+
+    #[test]
+    fn a_non_wire_stream_withholds_a_row_the_asker_may_not_read() {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(relaying_program()).unwrap();
+        sign_in(&host, "tab-ana", "ana");
+        let answer = leg_answer(&host, serde_json::json!({ "client": false, "stream": true, "orbital": "Vault", "targetTrait": "Teller", "event": "TELL", "clientId": "tab-ana" })).expect("the leg answers");
+        let items: Vec<&serde_json::Value> = answer["items"].as_array().expect("a stream").iter().filter(|item| item["type"] != "complete").collect();
+        let told = serde_json::to_string(&items).unwrap();
+        assert!(told.contains("row-ana"), "control: a row the asker may read: {told}");
+        assert!(!told.contains("row-bo"), "{told}");
+    }
+
+    #[test]
+    fn an_input_request_runs_in_the_locale_it_names() {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(relaying_program()).unwrap();
+        let said = |locale: &str| {
+            let answer = leg_answer(&host, serde_json::json!({ "input": true, "client": false, "orbital": "Desk", "targetTrait": "Watcher", "event": "SAY", "locale": locale })).expect("the input runs");
+            answer["emittedEvents"].as_array().and_then(|emitted| emitted.iter().find(|e| e["event"] == "SAID")).map(|e| e["payload"]["text"].clone())
+        };
+        assert_eq!(said("ar"), Some(serde_json::json!("Marhaba")));
+        assert_eq!(said("en"), Some(serde_json::json!("Hello")), "control");
     }
 
     #[test]
@@ -6493,7 +6614,7 @@ mod tests {
                 }
                 let (tx, rx) = std::sync::mpsc::channel();
                 within(&guest, &id, || {
-                    guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Greeter", row: None, event, payload: Value::Null, tick: None, leg: Some(&id), held: None, frame: None, viewer: None, done: Box::new(move |outcomes| {
+                    guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Greeter", row: None, event, payload: Value::Null, tick: None, leg: Some(&id), held: None, frame: None, asker: orbital_core::runtime::kernel::guest_hosting::StepAsker::Leg, done: Box::new(move |outcomes| {
                         let _ = tx.send(outcomes);
                     }) });
                     Ok(())
@@ -6936,7 +7057,7 @@ mod tests {
             let rows: Vec<String> = begun["run"]["rows"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
             for row in &rows {
                 let row = (!row.is_empty()).then_some(row.as_str());
-                within(&guest, &id, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Pulse", row, event: "", payload: Value::Null, tick: Some("beat"), leg: Some(&id), held: None, frame: None, viewer: None, done }))).unwrap();
+                within(&guest, &id, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Pulse", row, event: "", payload: Value::Null, tick: Some("beat"), leg: Some(&id), held: None, frame: None, asker: orbital_core::runtime::kernel::guest_hosting::StepAsker::Leg, done }))).unwrap();
             }
             guest.finish_leg(&id).map_err(|f| f.message).unwrap();
             reported = guest.tick_pass().unwrap().len();
@@ -7071,7 +7192,7 @@ mod tests {
                         let (handle, trait_name, event) = (run["run"].as_str().unwrap().to_string(), run["trait"].as_str().unwrap().to_string(), run["event"].as_str().unwrap().to_string());
                         let row = run["entityId"].as_str().map(str::to_string);
                         let payload: Value = serde_json::from_value(run["payload"].clone()).unwrap();
-                        within_run(&guest, &id, &handle, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, tick: None, leg: Some(&id), held: Some(&handle), frame: None, viewer: None, done }))).unwrap();
+                        within_run(&guest, &id, &handle, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, tick: None, leg: Some(&id), held: Some(&handle), frame: None, asker: orbital_core::runtime::kernel::guest_hosting::StepAsker::Leg, done }))).unwrap();
                     }
                 }
             }
@@ -7435,6 +7556,119 @@ mod tests {
     #[test]
     fn a_lolo_kernels_leg_reads_what_its_committed_boot_wrote() {
         assert_eq!(keeper_through_the_operators(), keeper_leg_emits(false), "the .lolo path through the operators answers as native");
+    }
+
+    /// A boot trait that emits `ana`'s private note, then creates one, which the anonymous viewer may not.
+    fn gated_writer_program() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Gate", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Gate",
+                "entity": { "name": "Note", "persistence": "runtime",
+                    "read_policy": ["or", ["=", "@entity.ownerId", "@user.id"], ["=", "@entity.open", true]],
+                    "create_policy": ["!=", "@user.id", "anonymous"],
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }, { "name": "open", "type": "boolean" }] },
+                "auxiliaryEntities": [{ "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
+                "traits": [{ "name": "Writer", "linkedEntity": "Note",
+                    "emits": [{ "event": "TOLD", "scope": "external", "payloadSchema": [{ "name": "row", "type": "Note" }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "WRITE", "effects": [
+                            ["emit", "TOLD", { "row": { "id": "a", "ownerId": "ana", "open": false } }],
+                            ["persist", "create", "Note", { "id": "w", "ownerId": "@user.id", "open": true }, { "emit": { "success": "WROTE", "failure": "DENIED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "WROTE", "effects": [] },
+                        { "from": "idle", "to": "idle", "event": "DENIED", "effects": [] }] } }],
+                "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }]
+            }]
+        })
+    }
+
+    /// A plain leg of `WRITE` as a `.lolo` kernel runs it, asked by the session `tab-g` signed in as `viewer`: begin, one
+    /// committed step, finish. The events the finish answers.
+    fn plain_write_through_the_operators(viewer: Option<&str>) -> Vec<serde_json::Value> {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let (write, write_events, write_transitions) = committed_chain(
+            "write",
+            &[("@entity.guest", serde_json::json!({ "trait": "Writer", "from": "idle", "event": "WRITE", "payload": {}, "leg": "@payload.value.leg", "entityId": "@payload.value.run.entityId" }))],
+            serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "plain": true, "leg": "@entity.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]),
+        );
+        let mut transitions = vec![
+            serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+            serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"],
+                ["program/dispatch", "Gate.Writer.WRITE", {}, { "guest": "@entity.guest", "lolo": "begin", "plain": true, "emit": { "success": "BEGUN", "failure": "FAILED" } }]] }),
+            serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], write] }),
+            serde_json::json!({ "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] }),
+            serde_json::json!({ "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failures", ["array/concat", "@entity.failures", [["json/stringify", "@payload"]]]]] })];
+        transitions.extend(write_transitions);
+        let mut events = vec![serde_json::json!({ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }),
+            serde_json::json!({ "key": "OPENED", "name": "Opened" }), serde_json::json!({ "key": "BEGUN", "name": "Begun" }), serde_json::json!({ "key": "FINISHED", "name": "Finished" }), serde_json::json!({ "key": "FAILED", "name": "Failed" })];
+        events.extend(write_events);
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "leg", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": events,
+                    "transitions": transitions
+                } }]
+            }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        match viewer {
+            Some(viewer) => sign_in(&runtime, "tab-g", viewer),
+            None => mount_session(&runtime, "tab-g"),
+        }
+        let args: Vec<Value> = [
+            serde_json::json!("Opener.Opener.OPEN"),
+            serde_json::json!({ "program": gated_writer_program() }),
+            serde_json::json!({ "wire": true, "client": false, "orbital": "Opener", "targetTrait": "Opener", "event": "OPEN", "clientId": "tab-g" }),
+        ]
+        .iter()
+        .map(|a| serde_json::from_value(a.clone()).unwrap())
+        .collect();
+        orbital_core::effects::executor::SubstrateHandler::run(runtime.substrate.as_ref(), "program/dispatch", &args).map_err(|f| f.message).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let entity = loop {
+            let entity = {
+                let turn = runtime.kernel.host_turn(Some("tab-g"));
+                serde_json::to_value(&turn.snapshot_trait("Opener", Some(orbital_core::RUNTIME_SINGLETON)).entity).unwrap()
+            };
+            let done = entity["answer"].as_str().is_some_and(|a| !a.is_empty()) || entity["failures"].as_array().is_some_and(|f| !f.is_empty());
+            if done || std::time::Instant::now() > deadline {
+                break entity;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(entity["failures"].as_array().is_none_or(|f| f.is_empty()), "{entity}");
+        let answer: serde_json::Value = serde_json::from_str(entity["answer"].as_str().unwrap_or_else(|| panic!("the leg answered: {entity}"))).unwrap();
+        answer["emitted"].as_array().cloned().unwrap_or_else(|| panic!("the finish answers events: {answer}"))
+    }
+
+    fn emitted_names(emitted: &[serde_json::Value]) -> Vec<&str> {
+        emitted.iter().filter_map(|e| e["event"].as_str()).collect()
+    }
+
+    fn told_owner(emitted: &[serde_json::Value]) -> Option<&str> {
+        emitted.iter().find(|e| e["event"] == "TOLD").and_then(|e| e["payload"]["row"]["ownerId"].as_str())
+    }
+
+    #[test]
+    fn a_signed_out_visitors_plain_leg_is_refused_the_write_and_is_not_answered_the_private_row() {
+        let emitted = plain_write_through_the_operators(None);
+        let names = emitted_names(&emitted);
+        assert!(names.contains(&"DENIED") && !names.contains(&"WROTE"), "{emitted:?}");
+        assert!(names.contains(&"TOLD") && told_owner(&emitted).is_none(), "{emitted:?}");
+    }
+
+    #[test]
+    fn control_a_signed_in_visitors_plain_leg_writes_and_is_answered_its_own_row() {
+        let emitted = plain_write_through_the_operators(Some("ana"));
+        let names = emitted_names(&emitted);
+        assert!(names.contains(&"WROTE") && !names.contains(&"DENIED"), "{emitted:?}");
+        assert_eq!(told_owner(&emitted), Some("ana"), "{emitted:?}");
     }
 
     /// The keeper with its words written by BOOT, and READ heard on every route mount (`$MOUNT`).
@@ -8454,9 +8688,14 @@ mod tests {
     }
 
     fn guest_reading_env(opener_env: serde_json::Value, env: serde_json::Value) -> String {
+        guest_getenv("ORB_GUEST_ENV_PROBE", opener_env, serde_json::json!({ "route": "/", "declared": true, "integrations": "live", "env": env }))
+    }
+
+    /// What a guest declaring the variable `name` renders for its `os/getenv`, opened with `open`.
+    fn guest_getenv(name: &str, opener_env: serde_json::Value, open: serde_json::Value) -> String {
         let guest = serde_json::json!({
             "name": "EnvGuest", "typeContractVersion": 1,
-            "osGrants": { "env": ["ORB_GUEST_ENV_PROBE"] },
+            "osGrants": { "env": [name] },
             "orbitals": [{
                 "name": "Envs",
                 "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -8466,7 +8705,7 @@ mod tests {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "INIT", "name": "Init" }, { "key": "READ_OK", "name": "Ok", "payloadSchema": [{ "name": "value", "type": "object", "properties": [{ "name": "value", "type": "string" }] }] }, { "key": "READ_NO", "name": "No", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["os/getenv", "ORB_GUEST_ENV_PROBE", { "emit": { "success": "READ_OK", "failure": "READ_NO" } }]] },
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["os/getenv", name, { "emit": { "success": "READ_OK", "failure": "READ_NO" } }]] },
                             { "from": "idle", "to": "idle", "event": "READ_OK", "effects": [["render-ui", "main", { "type": "typography", "content": ["str/concat", "env=", ["default", "@payload.value.value", "unset"]] }]] },
                             { "from": "idle", "to": "idle", "event": "READ_NO", "effects": [["render-ui", "main", { "type": "typography", "content": ["str/concat", "no ", "@payload.error"] }]] }
                         ]
@@ -8488,7 +8727,7 @@ mod tests {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live", "env": env }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", open, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value.rendered"]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
                         ]
@@ -8501,6 +8740,22 @@ mod tests {
         runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
         let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn guest_getenv_path(grants: serde_json::Value) -> String {
+        guest_getenv("PATH", serde_json::json!(["PATH"]), serde_json::json!({ "route": "/", "declared": true, "integrations": "live", "grants": grants }))
+    }
+
+    #[test]
+    fn a_guest_declaring_a_variable_its_opener_did_not_grant_reads_it_as_unset() {
+        let answer = guest_getenv_path(serde_json::json!({}));
+        assert!(answer.contains("env=unset"), "{answer}");
+    }
+
+    #[test]
+    fn control_a_guest_reads_a_variable_its_opener_grants() {
+        let answer = guest_getenv_path(serde_json::json!({ "env": ["PATH"] }));
+        assert!(answer.contains(&format!("env={}", std::env::var("PATH").unwrap())), "{answer}");
     }
 
     #[test]
@@ -9747,7 +10002,7 @@ mod tests {
                 "entity": { "name": "Tile", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{
                     "name": "Tiles", "linkedEntity": "Tile",
-                    "emits": [{ "event": "PONG" }],
+                    "emits": [{ "event": "PONG", "scope": "external" }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "PING", "name": "Ping" }, { "key": "PONG", "name": "Pong" }],

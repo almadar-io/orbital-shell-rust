@@ -32,6 +32,64 @@ fn app(orbitals: Vec<serde_json::Value>) -> TuiApp {
     app
 }
 
+type Told = Arc<dyn Fn() + Send + Sync>;
+
+/// The real in-process bridge, keeping the hook its host registered and counting the drains the host asks of it.
+struct Landing {
+    inner: KernelBridge,
+    told: std::sync::Mutex<Option<Told>>,
+    settled: std::sync::atomic::AtomicUsize,
+}
+
+impl ServerBridge for Landing {
+    fn send_event_with_options(
+        &self,
+        orbital: &str,
+        event: &str,
+        entity_id: Option<&str>,
+        trait_name: Option<&str>,
+        payload: orbital_core::Value,
+    ) -> Result<orbital_core::EventResponse, orbital_core::client::http::BridgeError> {
+        self.inner.send_event_with_options(orbital, event, entity_id, trait_name, payload)
+    }
+
+    fn send_request(
+        &self,
+        orbital: &str,
+        request: &orbital_core::effects::response::EventRequest,
+    ) -> Result<orbital_core::EventResponse, orbital_core::client::http::BridgeError> {
+        self.inner.send_request(orbital, request)
+    }
+
+    fn on_landed(&self, told: Told) {
+        *self.told.lock().unwrap() = Some(told);
+    }
+
+    fn settle_landed(&self) {
+        self.settled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.settle_landed();
+    }
+}
+
+#[test]
+fn a_landed_answer_makes_the_terminal_loops_next_round_drain_it() {
+    let schema: OrbitalSchema = serde_json::from_value(serde_json::json!({ "name": "t", "typeContractVersion": 1, "orbitals": [
+        orbital("Notes", &serde_json::json!({ "type": "typography", "content": "ready" }))
+    ] }))
+    .unwrap();
+    let bridge = Arc::new(Landing { inner: KernelBridge::new(schema.clone()).unwrap(), told: Default::default(), settled: Default::default() });
+    let mut app = TuiApp::new(schema, Some(bridge.clone()), Vec::new()).unwrap();
+    let drains = || bridge.settled.load(std::sync::atomic::Ordering::SeqCst);
+    let mounted = drains();
+    app.settle_round();
+    assert_eq!(drains(), mounted, "control: nothing landed, the round calls no kernel");
+    let told = bridge.told.lock().unwrap().clone().expect("the terminal host registers the hook");
+    std::thread::spawn(move || told()).join().unwrap();
+    assert_eq!(drains(), mounted, "the hook only marks the loop");
+    app.settle_round();
+    assert!(drains() > mounted);
+}
+
 #[test]
 fn the_first_page_mounts_through_the_kernel_and_draws_its_main_slot() {
     let mut app = app(vec![orbital(

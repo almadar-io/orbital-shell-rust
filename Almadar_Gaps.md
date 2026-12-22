@@ -7,7 +7,15 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-SHELL-RUST-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-SHELL-RUST-102`
+Next code: `G-ORBITAL-SHELL-RUST-103`
+
+- **G-ORBITAL-SHELL-RUST-102** [mechanical] — The terminal host leaves kernel work undone (pillar 2). Owner: orbital-shell-rust (`renderers/tui`, `hosts/terminal`). Reproduction: by reading, not run. Prevention rung: a TUI test with a `sched/after` deadline and a landed turn that asks the host.
+  - The loop never posts Wake (`wake_if_due`), so client ticks and deadlines likely never fire.
+  - A landed round calls `run_blocking` outside `timed()`, so a host ask or external open it raises is not refused or logged until the next user event.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
 
 - **G-ORBITAL-SHELL-RUST-096** [architectural] — The Rust shell reads a failure as empty (EXEC-BOUND-2; same family as 089). Occurrences in `runtime/src/runtime.rs` (lines as of 2026-12-22): 233, a failed viewer read (`session_viewer().is_ok_and`) silently drops a live item, so the visibility check in core `kernel/live.rs` must return a `Result` the stream reports; 246, `open_live_stream` answering `None` (a refusal) becomes a clean `Ended` stream, so `open_live_stream` must return a `Result` carrying the refusal; 720, `tick_pass` drops failed completions (`outcomes.ok()`), so the guest tick pass in core `kernel/guests.rs` must carry the failures; 1211, `clear()` discards every `delete_all` error, so rows a caller believes deleted can remain, and `EntitySource::clear` must return `Result`; 1558, a credential-store failure is stored and the host carries on with environment credentials, so core `credentials_with_rows` must return the failure instead of a usable partial set. Owner: orbital-shell-rust `runtime/src/runtime.rs` with orbital-core. Reproduce: make the named read or delete fail and observe an empty or successful answer. Prevention rung: (1) types: each core signature returns `Result`.
   Severity: medium.

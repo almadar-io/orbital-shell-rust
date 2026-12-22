@@ -960,6 +960,16 @@ pub fn App() -> Element {
     });
     // Register the version signal for external pokes and subscribe to it.
     VERSION.with(|v| *v.borrow_mut() = Some(version));
+    // A landed answer redraws the window; the frame hook `native::open_window` installs then runs the core
+    // (`shell::drive_ticks`, or `remote_frame`), which drains it.
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    use_hook(|| {
+        APP.with(|cell| {
+            if let Some(state) = cell.borrow().as_ref() {
+                state.core.on_landed(std::sync::Arc::new(dioxus_native::wake_layout));
+            }
+        })
+    });
     #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
     FRAME_CALLBACK
         .with(|cell| *cell.borrow_mut() = Some(use_callback(move |()| remote_frame(version))));
