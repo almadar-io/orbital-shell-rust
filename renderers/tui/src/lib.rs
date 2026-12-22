@@ -147,20 +147,20 @@ pub struct TuiApp {
     painted_rows: Vec<(String, u16, u16)>,
     /// The first drawn row the terminal shows: the main viewport's scroll offset.
     scroll_offset: u16,
-    /// The presence last reported to the core, so only a change posts.
-    reported_presence: HashMap<String, bool>,
+    /// The boxes last reported to the core, so only a change posts.
+    reported_presence: Vec<(String, bool)>,
 }
 
-/// Whether any of each trait's drawn rows falls inside the `height` terminal rows that start at `offset`.
-pub fn presence_of_rows(painted: &[(String, u16, u16)], offset: u16, height: u16) -> HashMap<String, bool> {
+/// Per drawn block of rows: its trait, and whether it falls inside the `height` terminal rows that start at `offset`.
+pub fn boxes_of_rows(painted: &[(String, u16, u16)], offset: u16, height: u16) -> Vec<(&str, bool)> {
     let shown_end = u32::from(offset) + u32::from(height);
-    let mut presence: HashMap<String, bool> = HashMap::new();
-    for (trait_name, start, end) in painted {
-        let inside = u32::from(*start) < shown_end && u32::from(*end) > u32::from(offset) && end > start;
-        let entry = presence.entry(trait_name.clone()).or_insert(false);
-        *entry = *entry || inside;
-    }
-    presence
+    painted
+        .iter()
+        .map(|(trait_name, start, end)| {
+            let inside = u32::from(*start) < shown_end && u32::from(*end) > u32::from(offset) && end > start;
+            (trait_name.as_str(), inside)
+        })
+        .collect()
 }
 
 impl TuiApp {
@@ -179,7 +179,7 @@ impl TuiApp {
             focused_editor: None,
             painted_rows: Vec::new(),
             scroll_offset: 0,
-            reported_presence: HashMap::new(),
+            reported_presence: Vec::new(),
         };
         app.mount();
         app
@@ -269,11 +269,7 @@ impl TuiApp {
                 self.core.status_message = Some((message, true));
                 continue;
             };
-            let refused = if ask.op == "host/ask" {
-                HostAskOutcome::Unprovided { unprovided: ask.op.clone() }
-            } else {
-                HostAskOutcome::Refused { error: message.clone(), kind: "unavailable".to_string() }
-            };
+            let refused = HostAskOutcome::for_unanswered(&ask.op);
             let Some((event, payload)) = host_ask_route(&completion, &refused) else {
                 continue;
             };
@@ -446,13 +442,14 @@ impl TuiApp {
     }
 
     fn report_presence(&mut self, viewport_height: u16) {
-        let presence = presence_of_rows(&self.painted_rows, self.scroll_offset, viewport_height);
-        if presence == self.reported_presence || !self.core.is_online() {
+        let boxes = boxes_of_rows(&self.painted_rows, self.scroll_offset, viewport_height);
+        let unchanged = boxes.iter().copied().eq(self.reported_presence.iter().map(|(name, visible)| (name.as_str(), *visible)));
+        if unchanged || !self.core.is_online() {
             return;
         }
-        self.core.report_presence(&presence);
+        self.core.report_presence(&boxes);
         self.core.run_blocking();
-        self.reported_presence = presence;
+        self.reported_presence = boxes.into_iter().map(|(name, visible)| (name.to_string(), visible)).collect();
     }
 
     /// Draw one frame.
@@ -1045,15 +1042,13 @@ impl PatternRenderer for UnsupportedPatternRenderer {
 
 #[cfg(test)]
 mod presence_tests {
-    use super::presence_of_rows;
+    use super::boxes_of_rows;
 
     #[test]
     fn a_trait_is_on_screen_only_while_a_drawn_row_is_inside_the_visible_rows() {
         let painted = vec![("Top".to_string(), 0, 5), ("Bottom".to_string(), 5, 10), ("Split".to_string(), 3, 8)];
-        let at_top = presence_of_rows(&painted, 0, 5);
-        assert_eq!((at_top["Top"], at_top["Bottom"], at_top["Split"]), (true, false, true));
-        let scrolled = presence_of_rows(&painted, 5, 5);
-        assert_eq!((scrolled["Top"], scrolled["Bottom"], scrolled["Split"]), (false, true, true));
-        assert!(!presence_of_rows(&[("Empty".to_string(), 2, 2)], 0, 5)["Empty"], "a trait that drew no rows shows nothing");
+        assert_eq!(boxes_of_rows(&painted, 0, 5), vec![("Top", true), ("Bottom", false), ("Split", true)]);
+        assert_eq!(boxes_of_rows(&painted, 5, 5), vec![("Top", false), ("Bottom", true), ("Split", true)]);
+        assert_eq!(boxes_of_rows(&[("Empty".to_string(), 2, 2)], 0, 5), vec![("Empty", false)], "a trait that drew no rows shows nothing");
     }
 }
