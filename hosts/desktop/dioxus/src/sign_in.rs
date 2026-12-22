@@ -255,6 +255,14 @@ pub mod desktop {
         keyring::Entry::new(KEYCHAIN_SERVICE, site).map_err(|e| format!("keychain: {e}"))
     }
 
+    /// Deletes a kept credential; one that is already absent is deleted.
+    fn delete(entry: &keyring::Entry) -> Result<(), String> {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("keychain: {e}")),
+        }
+    }
+
     /// Keep the refresh token in the OS keychain under the site.
     pub fn remember(site: &str, refresh_token: &str) -> Result<(), String> {
         entry(site)?.set_password(refresh_token).map_err(|e| format!("keychain: {e}"))
@@ -267,8 +275,8 @@ pub mod desktop {
 
     /// Forget the site's refresh token (sign-out).
     pub fn forget(site: &str) {
-        if let Ok(entry) = entry(site) {
-            let _ = entry.delete_credential();
+        if let Err(error) = entry(site).and_then(|e| delete(&e)) {
+            tracing::error!(target: "almadar::client", account = %site, %error, "kept credential not deleted");
         }
     }
 
@@ -320,12 +328,10 @@ pub mod desktop {
                 Some(identity) => serde_json::to_string(&identity)
                     .map_err(|e| e.to_string())
                     .and_then(|text| entry(&self.account)?.set_password(&text).map_err(|e| format!("keychain: {e}"))),
-                None => entry(&self.account).map(|e| {
-                    let _ = e.delete_credential();
-                }),
+                None => entry(&self.account).and_then(|e| delete(&e)),
             };
             if let Err(error) = written {
-                tracing::warn!(target: "almadar::client", account = %self.account, %error, "kept identity not written");
+                tracing::error!(target: "almadar::client", account = %self.account, %error, "kept identity not written");
             }
         }
 

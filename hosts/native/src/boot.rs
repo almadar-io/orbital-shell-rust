@@ -56,19 +56,25 @@ pub fn boot_file_with(
     boot(schema, schema_path, Arc::new(DriverAdapter::memory()), env, trace_by_default, config)
 }
 
-/// A composed app booted with the substrate `port` installed and its ticks driven (`orb serve`, and a cli program's
-/// `orb-run: server` hand-off): the store is the kernel's in-memory store. `unconnected_session_expiry` is the hand-off's
+/// What a served app boots with beside its program. `unconnected_session_expiry` is the hand-off's
 /// `orb-session-expiry-minutes` (`HostConfig::unconnected_session_expiry`). `rows` is the hand-off's planned rows, `[{ entity, rows }]`, written through the kernel's `program/open` row writer before the first `INIT`.
+pub struct ServedApp {
+    pub port: SubstratePort,
+    pub unconnected_session_expiry: Option<std::time::Duration>,
+    pub compile_islands: Option<std::path::PathBuf>,
+    pub rows: Option<orbital_core::Value>,
+}
+
+/// A composed app booted with the substrate `port` installed and its ticks driven (`orb serve`, and a cli program's
+/// `orb-run: server` hand-off): the store is the kernel's in-memory store.
 pub fn boot_app(
     schema: orbital_core::OrbitalSchema,
     schema_path: &Path,
-    port: SubstratePort,
     env: &BootEnv,
     trace_by_default: bool,
-    unconnected_session_expiry: Option<std::time::Duration>,
-    compile_islands: Option<std::path::PathBuf>,
-    rows: Option<orbital_core::Value>,
+    app: ServedApp,
 ) -> anyhow::Result<Arc<Host>> {
+    let ServedApp { port, unconnected_session_expiry, compile_islands, rows } = app;
     let runtime = boot(
         schema,
         schema_path,
@@ -123,7 +129,6 @@ fn release_boot_memory() {
 /// The process environment a host boots from.
 pub type BootEnv = std::collections::HashMap<String, String>;
 
-#[allow(clippy::too_many_arguments)]
 pub fn boot(
     schema: orbital_core::OrbitalSchema,
     schema_path: &Path,
@@ -311,6 +316,10 @@ mod composed_tests {
         SubstratePort(Arc::new(Appending))
     }
 
+    fn served(rows: Option<orbital_core::Value>) -> ServedApp {
+        ServedApp { port: port(), unconnected_session_expiry: None, compile_islands: None, rows }
+    }
+
     fn persistent_program(ticks: serde_json::Value) -> orbital_core::Value {
         serde_json::from_value(serde_json::json!({
             "name": "desk",
@@ -334,7 +343,7 @@ mod composed_tests {
     #[test]
     fn the_composed_boot_drives_its_background_ticks() {
         let ticks = serde_json::json!([{ "name": "beat", "interval": 10, "runsInBackground": true, "effects": [["persist", "create", "Memo", { "n": 1 }]] }]);
-        let host = boot_app(schema_of(persistent_program(ticks)), Path::new("app.orb"), port(), &Default::default(), true, None, None, None).unwrap();
+        let host = boot_app(schema_of(persistent_program(ticks)), Path::new("app.orb"), &Default::default(), true, served(None)).unwrap();
         let first: orbital_core::Value = serde_json::from_value(serde_json::json!({ "id": "m0", "n": 0 })).unwrap();
         host.persistence().create("Memo", &first).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -354,7 +363,7 @@ mod composed_tests {
 
     #[test]
     fn a_composed_boot_with_rows_has_them_in_its_store() {
-        let host = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), port(), &Default::default(), false, None, None, Some(memo_rows())).unwrap();
+        let host = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), &Default::default(), false, served(Some(memo_rows()))).unwrap();
         let mut ids: Vec<String> = memos(&host).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
         ids.sort();
         assert_eq!(ids, ["m1", "m2"]);
@@ -362,14 +371,14 @@ mod composed_tests {
 
     #[test]
     fn control_a_composed_boot_without_rows_starts_empty() {
-        let host = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), port(), &Default::default(), false, None, None, None).unwrap();
+        let host = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), &Default::default(), false, served(None)).unwrap();
         assert!(memos(&host).is_empty());
     }
 
     #[test]
     fn edge_rows_naming_an_undeclared_entity_refuse_the_boot() {
         let rows: orbital_core::Value = serde_json::from_value(serde_json::json!([{ "entity": "Ghost", "rows": [{ "id": "g" }] }])).unwrap();
-        let error = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), port(), &Default::default(), false, None, None, Some(rows)).err().expect("refused");
+        let error = boot_app(schema_of(persistent_program(serde_json::json!([]))), Path::new("app.orb"), &Default::default(), false, served(Some(rows))).err().expect("refused");
         assert!(error.to_string().contains("Ghost"), "{error}");
     }
 
@@ -422,7 +431,7 @@ mod composed_tests {
         let dir = lazy_files("app", true);
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
-        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None, None).unwrap();
+        let host = boot_app(schema, &app, &Default::default(), false, served(None)).unwrap();
         host.kernel().program_turn().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
         assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
     }
@@ -432,7 +441,7 @@ mod composed_tests {
         let dir = lazy_files("served", true);
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
-        let host = boot_app(schema, &app, port(), &Default::default(), false, None, None, None).unwrap();
+        let host = boot_app(schema, &app, &Default::default(), false, served(None)).unwrap();
         assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::SERVED_STEP_BUDGET);
     }
 

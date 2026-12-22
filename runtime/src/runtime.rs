@@ -297,7 +297,7 @@ impl SelfSubstrate {
         };
         let row = posted.turn(&runtime.kernel).addressed_dispatch_row(trait_name, event, payload);
         let outcomes = runtime
-            .dispatch_continuing_for(posted, trait_name, &row, event, payload.clone(), None, None)
+            .dispatch_targeted_for(posted, TargetedEvent { trait_name, entity_id: &row, event_name: event, payload: payload.clone(), delivery: None, log: None })
             .map_err(|e| failure(e.to_string()))?;
         let response = orbital_core::EventResponse::from_process_results(&outcomes, trait_name, event);
         let turn = posted.turn(&runtime.kernel);
@@ -981,6 +981,16 @@ struct Posted {
     of: Option<PostedFor>,
     /// The locale the request that began the work entered in: its dispatch runs in it on every turn, resumes included (EXEC-SEED-1).
     locale: Option<String>,
+}
+
+/// One event for one trait's row, with the `delivery` / `dispatch_log` of a client-begun dispatch.
+struct TargetedEvent<'a> {
+    trait_name: &'a str,
+    entity_id: &'a str,
+    event_name: &'a str,
+    payload: Value,
+    delivery: Option<&'a DeliveryRecord>,
+    log: Option<&'a DispatchLog>,
 }
 
 /// Who posted work steps for (P-058 step 11 B3): a request's session, the run that asked, or the run whose deferred ask a
@@ -1960,9 +1970,9 @@ impl Host {
         let RequestRun { request, entity_id, payload, plan, .. } = &begun.open;
         let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: leg_locale(begun).or_else(|| outer.locale.clone()), ..outer.in_session(begun.runs_in()) };
         match plan {
-            RequestPlan::Input { trait_name } => LegPost::Posted(self.post_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), None, None)),
+            RequestPlan::Input { trait_name } => LegPost::Posted(self.post_targeted_for(posted, TargetedEvent { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: None, log: None })),
             RequestPlan::Targeted { trait_name, delivery, log } => {
-                LegPost::Posted(self.post_continuing_for(posted, trait_name, entity_id, &request.event, payload.clone(), delivery.as_ref(), log.as_ref()))
+                LegPost::Posted(self.post_targeted_for(posted, TargetedEvent { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: delivery.as_ref(), log: log.as_ref() }))
             }
             RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone())),
             RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => LegPost::Ran(Vec::new()),
@@ -2235,7 +2245,7 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<ProcessEventResult, HostError> {
-        let outcomes = self.dispatch_continuing_for(&Posted::default().in_session(session), trait_name, entity_id, event_name, payload, None, None)?;
+        let outcomes = self.dispatch_targeted_for(&Posted::default().in_session(session), TargetedEvent { trait_name, entity_id, event_name, payload, delivery: None, log: None })?;
         outcomes
             .into_iter()
             .next()
@@ -2371,51 +2381,17 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.dispatch_continuing(session, trait_name, entity_id, event_name, payload, None, None)
+        self.dispatch_targeted_for(&Posted::default().in_session(session), TargetedEvent { trait_name, entity_id, event_name, payload, delivery: None, log: None })
     }
 
-    /// [`Self::dispatch`] for a request carrying a client-begun dispatch's `delivery` / `dispatch_log`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_continuing(
-        &self,
-        session: Option<&str>,
-        trait_name: &str,
-        entity_id: &str,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.dispatch_continuing_for(&Posted::default().in_session(session), trait_name, entity_id, event_name, payload, delivery, log)
+    /// `event` dispatched for `posted`'s tab and route mount.
+    fn dispatch_targeted_for(&self, posted: &Posted, event: TargetedEvent<'_>) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
+        self.post_targeted_for(posted, event).wait().map_err(dispatch_host_error)
     }
 
-    /// [`Self::dispatch_continuing`] for `posted`'s tab and route mount.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_continuing_for(
-        &self,
-        posted: &Posted,
-        trait_name: &str,
-        entity_id: &str,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.post_continuing_for(posted, trait_name, entity_id, event_name, payload, delivery, log).wait().map_err(dispatch_host_error)
-    }
-
-    /// [`Self::dispatch_continuing_for`] posted, not waited for.
-    #[allow(clippy::too_many_arguments)]
-    fn post_continuing_for(
-        &self,
-        posted: &Posted,
-        trait_name: &str,
-        entity_id: &str,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
+    /// [`Self::dispatch_targeted_for`] posted, not waited for.
+    fn post_targeted_for(&self, posted: &Posted, event: TargetedEvent<'_>) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
+        let TargetedEvent { trait_name, entity_id, event_name, payload, delivery, log } = event;
         let named = Some((trait_name, event_name));
         self.post_sent_by(
             orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), Some(entity_id.to_string()), event_name.to_string(), payload, delivery.cloned(), log.cloned(), None),
@@ -3810,7 +3786,7 @@ mod tests {
         let (inner, id) = (Arc::clone(&runtime), viewer.to_string());
         std::thread::spawn(move || {
             sign_in(&inner, &id, &id);
-            let ran = inner.dispatch_continuing(Some(&id), "Agent", "default", "GO", Value::Null, None, None).map(|_| ());
+            let ran = inner.dispatch(Some(&id), "Agent", "default", "GO", Value::Null).map(|_| ());
             let _ = tx.send(ran.map(|()| inner.kernel.host_turn(Some(&id)).snapshot_trait("Agent", Some("default"))));
         });
         let snapshot = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested dispatch returns").unwrap();
@@ -3909,12 +3885,12 @@ mod tests {
     fn a_keyed_live_subscribe_receives_each_broadcast_in_order_until_cancelled() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
-        runtime.dispatch_continuing(None, "Watch", "default", "OPEN", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "OPEN", Value::Null).unwrap();
         broadcast(&runtime, "E1");
         broadcast(&runtime, "E2");
         let entity = feed(&runtime, |e| e["seen"] == "E1E2");
         assert_eq!(entity["seen"], "E1E2", "both broadcasts arrived, in order: {entity}");
-        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "STOP", Value::Null).unwrap();
         broadcast(&runtime, "E3");
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(feed(&runtime, |_| true)["seen"], "E1E2", "cancel-call stopped the stream");
@@ -3923,7 +3899,7 @@ mod tests {
     fn idle_feed() -> Arc<Host> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
-        runtime.dispatch_continuing(None, "Watch", "default", "OPEN", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "OPEN", Value::Null).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         runtime
     }
@@ -4002,10 +3978,10 @@ mod tests {
         let attached = trace_poll(&mut source);
         assert_eq!(attached["type"], "trace-attached");
         assert_eq!(attached["programVersion"].as_f64(), Some(1.0));
-        runtime.dispatch_continuing(None, "Watch", "other", "STOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "other", "STOP", Value::Null).unwrap();
         assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Waiting));
         for _ in 0..205 {
-            runtime.dispatch_continuing(None, "Watch", "selected", "STOP", Value::Null, None, None).unwrap();
+            runtime.dispatch(None, "Watch", "selected", "STOP", Value::Null).unwrap();
         }
         for expected in 1..206 {
             let item = trace_poll(&mut source);
@@ -4044,7 +4020,7 @@ mod tests {
         assert!(orbital_core::alloc_meter::metering(), "a cost subscriber switches allocation counting on");
         trace_poll(&mut plain);
         trace_poll(&mut costed);
-        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "STOP", Value::Null).unwrap();
         let plain_item = trace_poll(&mut plain);
         let costed_item = trace_poll(&mut costed);
         assert!(plain_item["dispatch"]["outcomes"][0].get("cost").is_none(), "{plain_item}");
@@ -4060,7 +4036,7 @@ mod tests {
         runtime.kernel.set_cost_meter(Some(Arc::new(StepMeter(std::sync::atomic::AtomicU64::new(0)))));
         let mut plain = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         trace_poll(&mut plain);
-        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "STOP", Value::Null).unwrap();
         assert!(trace_poll(&mut plain)["dispatch"]["outcomes"][0].get("cost").is_none());
     }
 
@@ -4082,7 +4058,7 @@ mod tests {
         let mut stepped = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"], "steps": true }));
         trace_poll(&mut plain);
         trace_poll(&mut stepped);
-        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "STOP", Value::Null).unwrap();
         let plain_item = trace_poll(&mut plain);
         let stepped_item = trace_poll(&mut stepped);
         assert!(plain_item["dispatch"].get("steps").is_none(), "{plain_item}");
@@ -4102,7 +4078,7 @@ mod tests {
         runtime.register_schema(live_program()).unwrap();
         let mut plain = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         trace_poll(&mut plain);
-        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "STOP", Value::Null).unwrap();
         assert!(trace_poll(&mut plain)["dispatch"].get("steps").is_none());
         assert!(!runtime.trace.wants_steps());
     }
@@ -4123,7 +4099,7 @@ mod tests {
         runtime.register_schema(live_program()).unwrap();
         let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         trace_poll(&mut source);
-        runtime.dispatch_continuing(None, "Watch", "default", "OPEN", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "OPEN", Value::Null).unwrap();
         let open = trace_poll(&mut source);
         assert_eq!(open["dispatch"]["outcomes"][0]["event"], "OPEN");
         assert_eq!(open["dispatch"]["asks"].as_array().unwrap().len(), 1, "the opening dispatch keeps its own I/O ask");
@@ -4162,12 +4138,12 @@ mod tests {
         runtime.register_schema(serde_json::from_value(schema).unwrap()).unwrap();
         let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         trace_poll(&mut source);
-        runtime.dispatch_continuing(None, "Watch", "default", "REFUSED", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "REFUSED", Value::Null).unwrap();
         let refused = trace_poll(&mut source);
         assert_eq!(refused["dispatch"]["outcomes"][0]["executed"], false);
         assert_eq!(refused["dispatch"]["outcomes"][0]["firedArm"], serde_json::Value::Null);
         assert_eq!(refused["dispatch"]["outcomes"][0]["guardResults"][0]["passed"], false);
-        runtime.dispatch_continuing(None, "Watch", "default", "FAIL", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "FAIL", Value::Null).unwrap();
         let failed = trace_poll(&mut source);
         let outcome = &failed["dispatch"]["outcomes"][0];
         assert_eq!(outcome["executed"], true, "transition commit survives failed effects");
@@ -4190,7 +4166,7 @@ mod tests {
         trace_poll(&mut source);
         let delayed = runtime.kernel.program_turn().start_dispatch("Watch", Some("A"), "NOOP", Value::Null, None, None);
         assert!(matches!(&delayed, Ok(orbital_core::runtime::resumable::Progress::Done(_))), "NOOP must complete before another dispatch starts");
-        runtime.dispatch_continuing(None, "Watch", "B", "NOOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "B", "NOOP", Value::Null).unwrap();
         runtime.finish(|| delayed).unwrap();
         let first = trace_poll(&mut source);
         let second = trace_poll(&mut source);
@@ -4227,7 +4203,7 @@ mod tests {
         trace_poll(&mut source);
         let (tx, rx) = std::sync::mpsc::channel();
         let inner = Arc::clone(&runtime);
-        std::thread::spawn(move || { let _ = tx.send(inner.dispatch_continuing(None, "Watch", "default", "GO", Value::Null, None, None)); });
+        std::thread::spawn(move || { let _ = tx.send(inner.dispatch(None, "Watch", "default", "GO", Value::Null)); });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("cascaded dispatch must finish without deadlocking").unwrap();
         let trace = trace_poll(&mut source);
         let outcomes = trace["dispatch"]["outcomes"].as_array().unwrap();
@@ -4246,7 +4222,7 @@ mod tests {
         assert_eq!(trace_poll(&mut invalid)["type"], "trace-disconnected");
         let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Other"] }));
         trace_poll(&mut source);
-        runtime.dispatch_continuing(None, "Watch", "default", "STOP", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "STOP", Value::Null).unwrap();
         assert!(matches!(source(), orbital_core::runtime::os_host::completion::StreamPoll::Waiting));
     }
 
@@ -4254,7 +4230,7 @@ mod tests {
     fn control_an_unkeyed_live_subscribe_is_refused() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
-        runtime.dispatch_continuing(None, "Watch", "default", "OPEN_UNKEYED", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Watch", "default", "OPEN_UNKEYED", Value::Null).unwrap();
         broadcast(&runtime, "E1");
         let entity = feed(&runtime, |e| e["error"].is_string());
         assert!(entity["error"].as_str().unwrap_or_default().contains("give it a key"), "{entity}");
@@ -4700,7 +4676,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (inner, thread_asker) = (Arc::clone(&runtime), asker.map(str::to_string));
         std::thread::spawn(move || {
-            let _ = tx.send(inner.dispatch_continuing(thread_asker.as_deref(), "Caller", "default", "GO", Value::object(ValueMap::default()), None, None).map(|_| ()));
+            let _ = tx.send(inner.dispatch(thread_asker.as_deref(), "Caller", "default", "GO", Value::object(ValueMap::default())).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
         let snapshot = runtime.kernel.host_turn(asker).snapshot_trait("Caller", Some("default"));
@@ -4795,7 +4771,7 @@ mod tests {
         let (inner, hook) = (Arc::clone(&runtime), hook.to_string());
         std::thread::spawn(move || {
             let payload: Value = serde_json::from_value(serde_json::json!({ "hook": hook })).unwrap();
-            let _ = tx.send(inner.dispatch_continuing(None, "Caller", "default", "GO", payload, None, None).map(|_| ()));
+            let _ = tx.send(inner.dispatch(None, "Caller", "default", "GO", payload).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
         let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
@@ -4810,7 +4786,7 @@ mod tests {
         let inner = Arc::clone(&runtime);
         std::thread::spawn(move || {
             let payload: Value = serde_json::from_value(serde_json::json!({ "hook": "hook" })).unwrap();
-            let _ = tx.send(inner.dispatch_continuing(None, "Caller", "default", "GO", payload, None, None).map(|_| ()));
+            let _ = tx.send(inner.dispatch(None, "Caller", "default", "GO", payload).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
         let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
@@ -4854,7 +4830,7 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(keyed_hooked_program()).unwrap();
         let payload: Value = serde_json::from_value(serde_json::json!({ "hook": hook })).unwrap();
-        runtime.dispatch_continuing(None, "Caller", "default", "GO", payload, None, None).unwrap();
+        runtime.dispatch(None, "Caller", "default", "GO", payload).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
@@ -5214,8 +5190,8 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(ticking_program()).unwrap();
         runtime.set_trace(true);
-        runtime.dispatch_continuing(None, "Pulse", "default", "INIT", Value::Null, None, None).unwrap();
-        runtime.dispatch_continuing(None, "Pulse", "default", "INIT", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Pulse", "default", "INIT", Value::Null).unwrap();
+        runtime.dispatch(None, "Pulse", "default", "INIT", Value::Null).unwrap();
         let last = ask(&runtime, "program/inputs", &[serde_json::json!({ "trace": 1 })]).unwrap();
         assert_eq!(last.as_array().map(Vec::len), Some(1), "{last}");
         let newest = serde_json::to_value(&runtime.trace()[1]).unwrap();
@@ -10297,7 +10273,7 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
         mount_session(&runtime, "tab-1");
-        runtime.dispatch_continuing(None, "Route", "default", "GO", Value::Null, None, None).unwrap();
+        runtime.dispatch(None, "Route", "default", "GO", Value::Null).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let snapshot = runtime.kernel.program_turn().snapshot_trait("Route", Some("default"));

@@ -110,7 +110,10 @@ impl Chrome {
             "Target.attachToTarget",
             json!({ "targetId": target_id, "flatten": true }),
         )?;
-        chrome.session = attached["sessionId"].as_str().map(str::to_string);
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("no sessionId: {attached}"))?;
+        chrome.session = Some(session.to_string());
         chrome.send("Page.enable", json!({}))?;
         chrome.send("Runtime.enable", json!({}))?;
         Ok(chrome)

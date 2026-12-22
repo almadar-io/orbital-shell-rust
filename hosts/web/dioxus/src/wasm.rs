@@ -487,7 +487,9 @@ fn frame(app_rc: &Rc<RefCell<WasmApp>>) -> bool {
                     h,
                 ) {
                     Ok(image) => {
-                        let _ = ctx.put_image_data(&image, 0.0, 0.0);
+                        if let Err(e) = ctx.put_image_data(&image, 0.0, 0.0) {
+                            log::error!(target: NS, "put_image_data failed: {e:?}");
+                        }
                     }
                     Err(e) => log::error!(target: NS, "ImageData failed: {e:?}"),
                 }
@@ -509,7 +511,9 @@ fn schedule_frame(raf: &Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>) {
     };
     let borrow = raf.borrow();
     if let Some(cb) = borrow.as_ref() {
-        let _ = window.request_animation_frame(cb.as_ref().unchecked_ref());
+        if let Err(e) = window.request_animation_frame(cb.as_ref().unchecked_ref()) {
+            log::error!(target: NS, "request_animation_frame failed: {e:?}");
+        }
     }
 }
 
@@ -772,29 +776,39 @@ impl WebHandle {
             // rendered on the main thread when devtools is open — a mount's
             // ~40 info lines measurably cost hundreds of ms there, so the
             // level is switchable without a rebuild (also `set_log_level`).
-            let level = web_sys::window()
+            let asked = web_sys::window()
                 .and_then(|w| w.location().search().ok())
                 .and_then(|q| {
                     q.trim_start_matches('?')
                         .split('&')
                         .find_map(|kv| kv.strip_prefix("log=").map(str::to_string))
-                })
-                .and_then(|v| v.parse::<log::LevelFilter>().ok())
-                .unwrap_or(log::LevelFilter::Info);
-            log::set_max_level(level);
-            let _ = tracing::subscriber::set_global_default(ConsoleSubscriber);
+                });
+            let level = asked.as_deref().map(str::parse::<log::LevelFilter>);
+            log::set_max_level(match level {
+                Some(Ok(level)) => level,
+                _ => log::LevelFilter::Info,
+            });
+            if let (Some(value), Some(Err(_))) = (&asked, &level) {
+                log::warn!(target: NS, "?log={value} is not a log level; logging at info");
+            }
+            if let Err(e) = tracing::subscriber::set_global_default(ConsoleSubscriber) {
+                log::error!(target: NS, "tracing subscriber not installed: {e}");
+            }
         });
         log::info!(target: NS, "WebHandle (dioxus-native/blitz) created (log @ {:?}, stylo/blitz quiet)", log::max_level());
         Self { _private: () }
     }
 
     /// Switch the runtime log level without a rebuild
-    /// (`off|error|warn|info|debug|trace`). Unknown values are ignored.
+    /// (`off|error|warn|info|debug|trace`). Unknown values are warned about.
     #[wasm_bindgen]
     pub fn set_log_level(&self, level: &str) {
-        if let Ok(l) = level.parse::<log::LevelFilter>() {
-            log::set_max_level(l);
-            log::info!(target: NS, "log level -> {:?}", l);
+        match level.parse::<log::LevelFilter>() {
+            Ok(l) => {
+                log::set_max_level(l);
+                log::info!(target: NS, "log level -> {:?}", l);
+            }
+            Err(e) => log::warn!(target: NS, "set_log_level({level}): {e}"),
         }
     }
 
@@ -1139,7 +1153,10 @@ impl WebHandle {
             traits,
             schema_json.len(),
             css_bytes,
-            shell::current_state_string().unwrap_or_default(),
+            shell::current_state_string().unwrap_or_else(|e| {
+                log::error!(target: NS, "current state: {e}");
+                e
+            }),
         );
         Ok(())
     }

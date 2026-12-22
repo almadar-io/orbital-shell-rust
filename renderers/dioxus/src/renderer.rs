@@ -17,6 +17,7 @@ use dioxus::prelude::*;
 use orbital_core::client::recurse::trait_ref_name;
 use orbital_core::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Event sink a Dioxus control calls to dispatch a user event back into the
 /// Orbital circuit. `(event_name, payload)` — `Callback` is `Copy`, so controls
@@ -64,7 +65,7 @@ pub struct DioxusView<'a> {
     /// Name of the current state machine state.
     pub current_state: &'a str,
     /// Cached entity data returned by the server.
-    pub entities: &'a HashMap<String, Vec<Value>>,
+    pub entities: &'a HashMap<String, Vec<Arc<Value>>>,
     /// Per-trait current render output, keyed by trait name (for `@trait.X`).
     pub trait_content: &'a orbital_core::ValueMap,
     /// The trait that authored the content currently being rendered — the source
@@ -182,7 +183,7 @@ pub struct OwnedDioxusView {
     pub trait_name: String,
     pub orbital_name: String,
     pub current_state: String,
-    pub entities: HashMap<String, Vec<Value>>,
+    pub entities: HashMap<String, Vec<Arc<Value>>>,
     pub trait_content: orbital_core::ValueMap,
     pub source_trait: Option<String>,
     pub sink: Option<EventSink>,
