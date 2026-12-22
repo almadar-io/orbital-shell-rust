@@ -316,18 +316,13 @@ mod tests {
     fn hold_sleeps_while_a_due_tick_waits_for_the_kernels_clock() {
         let host = ticking_host();
         mount_init(&host, ProtocolSide::Server).unwrap();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let released = std::sync::Mutex::new(released);
-        host.kernel().keep_guest_clock(Arc::new(move |due| {
-            if !due.is_empty() {
-                let _ = released.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
-            }
-        }));
+        // The hook takes the due ticks and sends none, so the tick is never fired.
+        host.kernel().keep_guest_clock(Arc::new(|_due| {}));
         let (end, looks) = hold_looking(&host, &Stop::after(std::time::Duration::from_millis(500)));
-        drop(release);
         host.kernel().stop_clock();
+        assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
         assert_eq!(end, RunEnd::Stopped);
-        assert!(looks < 100, "the run looked {looks} times in half a second: it spun on a tick only the kernel can fire");
+        assert!(looks < 10, "the run looked {looks} times in half a second: it spun on a tick only the kernel can fire");
     }
 
     #[test]
