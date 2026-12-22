@@ -57,7 +57,7 @@ impl PatternRenderer for AvlTransitionDetailRenderer {
         )));
         lines.push(Line::from(format!(
             "transitionIndex: {}",
-            get_string_or(props, "transitionIndex", "-")
+            get_number(props, "transitionIndex").map_or_else(|| "-".to_string(), |n| n.to_string())
         )));
         lines.push(Line::from(format!(
             "scene: {}",

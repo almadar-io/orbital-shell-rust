@@ -493,6 +493,68 @@ mod rows_by_reference {
     }
 }
 
+mod conditional_wrapper {
+    use orbital_client_tui::components::core::atoms::conditional_wrapper::ConditionalWrapperRenderer;
+    use orbital_client_tui::{PatternRenderer, TuiChildTarget};
+    use orbital_core::client::helpers::{empty_trait_content, from_json, get_string_or, RenderContext};
+    use orbital_core::Value;
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::Paragraph;
+    use ratatui::Terminal;
+    use std::collections::HashMap;
+
+    fn painted(kind: &str) -> String {
+        let props = from_json(serde_json::json!({
+            "type": "conditional-wrapper",
+            "condition": ["=", "@entity.formValues.kind", "car"],
+            "context": { "formValues": { "kind": kind }, "globalVariables": {} },
+            "children": [{ "type": "typography", "content": "plate" }],
+        }));
+        let child_render = |target: *mut (), child: &Value, _: &mut RenderContext<'_>| {
+            let target = unsafe { &mut *(target as *mut TuiChildTarget<'_, '_>) };
+            target
+                .frame
+                .render_widget(Paragraph::new(get_string_or(child, "content", "")), target.area);
+        };
+        let entities = HashMap::new();
+        let mut form = HashMap::new();
+        let editing = None;
+        let mut pending = Vec::new();
+        let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                let mut ctx = RenderContext {
+                    trait_name: "Ed",
+                    orbital_name: "Orb",
+                    current_state: "idle",
+                    entities: &entities,
+                    form_data: &mut form,
+                    editing_entity: &editing,
+                    pending_events: &mut pending,
+                    child_render: Some(&child_render),
+                    trait_content: empty_trait_content(),
+                    source_trait: None,
+                    canvas_theme: None,
+                };
+                let area = frame.area();
+                ConditionalWrapperRenderer.render(frame, area, &props, None, &mut ctx);
+            })
+            .unwrap();
+        terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn a_child_behind_a_false_condition_is_not_painted() {
+        let text = painted("bike");
+        assert!(!text.contains("plate") && !text.contains("conditional-wrapper:"), "{text}");
+    }
+
+    #[test]
+    fn control_a_child_behind_a_true_condition_is_painted() {
+        assert!(painted("car").contains("plate"));
+    }
+}
+
 mod code_block_buffer {
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use orbital_client_tui::components::core::molecules::code_block::{
@@ -1001,6 +1063,20 @@ fn guest_view_paints_its_children_and_machine_panel_lists_its_hops() {
     .render_to_text(100, 20)
     .unwrap();
     assert!(panel.contains("Door: closed -> open on OPEN"), "{panel}");
+}
+
+// G-CROSS-1267
+#[test]
+fn video_embed_paints_its_authored_booleans_and_number() {
+    let paint = |props: serde_json::Value| app(vec![orbital("Notes", &props)]).render_to_text(100, 20).unwrap();
+    let authored = paint(serde_json::json!({ "type": "video-embed", "autoplay": true, "controls": false, "start": 12 }));
+    for expected in ["autoplay: true", "controls: false", "start: 12"] {
+        assert!(authored.contains(expected), "missing {expected} in:\n{authored}");
+    }
+    let defaults = paint(serde_json::json!({ "type": "video-embed" }));
+    for expected in ["autoplay: false", "controls: true", "start: 0"] {
+        assert!(defaults.contains(expected), "missing {expected} in:\n{defaults}");
+    }
 }
 
 // G-CROSS-1061: the terminal's pattern table says it paints exactly the installed patterns its registry draws.

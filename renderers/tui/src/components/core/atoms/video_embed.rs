@@ -53,15 +53,15 @@ impl PatternRenderer for VideoEmbedRenderer {
         )));
         lines.push(Line::from(format!(
             "autoplay: {}",
-            get_string_or(props, "autoplay", "-")
+            get_bool_or(props, "autoplay", false)
         )));
         lines.push(Line::from(format!(
             "controls: {}",
-            get_string_or(props, "controls", "-")
+            get_bool_or(props, "controls", true)
         )));
         lines.push(Line::from(format!(
             "start: {}",
-            get_string_or(props, "start", "-")
+            get_number_or(props, "start", 0.0)
         )));
 
         frame.render_widget(

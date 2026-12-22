@@ -165,7 +165,7 @@ impl SelfSubstrate {
 
     /// `program/live { clientId?, guest? }`: this host's live broadcast for the connection `clientId` ([`host_live_stream`]),
     /// or, naming a hosted `guest`, that guest's host's.
-    fn live_source(&self, op: &str, args: &[Value]) -> Option<orbital_core::runtime::native_host::SubstrateSource> {
+    fn live_source(&self, op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker) -> Option<orbital_core::runtime::native_host::SubstrateSource> {
         use orbital_core::runtime::os_host::completion::StreamPoll;
         if op != "program/live" {
             return None;
@@ -182,6 +182,9 @@ impl SelfSubstrate {
             let Some(guest) = options.get("guest").and_then(Value::as_str).map(str::to_string) else {
                 return Some(Box::new(|| StreamPoll::Failed("program/live kind guest needs a guest".to_string())));
             };
+            if let Err(refused) = runtime.kernel.asked_turn(asker).follow_guest(&guest) {
+                return Some(Box::new(move || StreamPoll::Failed(refused.clone())));
+            }
             let host = Arc::downgrade(&runtime);
             return Some(Box::new(move || {
                 let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
@@ -197,7 +200,11 @@ impl SelfSubstrate {
         // A hosted guest runs on a host of its own: its viewer's items are on that host's stream, never on this one (EXEC-CONC-7).
         if let Some(guest) = options.get("guest").and_then(Value::as_str) {
             let unknown = format!("no hosted guest {guest}");
-            return Some(runtime.kernel.guest_live_source(guest, &options).unwrap_or_else(|| Box::new(move || StreamPoll::Failed(unknown.clone()))));
+            return Some(match runtime.kernel.asked_turn(asker).guest_live_source(guest, &options) {
+                Ok(Some(source)) => source,
+                Ok(None) => Box::new(move || StreamPoll::Failed(unknown.clone())),
+                Err(refused) => Box::new(move || StreamPoll::Failed(refused.clone())),
+            });
         }
         let since = options.get("since").and_then(Value::as_str).map(str::to_string);
         Some(host_live_stream(&runtime, client_id, since))
@@ -1065,7 +1072,7 @@ fn host_of(
     }))
     .with_substrate_streams(Some({
         let substrate = Arc::clone(substrate);
-        Arc::new(move |op: &str, args: &[Value]| substrate.live_source(op, args)) as Arc<orbital_core::runtime::native_host::SubstrateStreams>
+        Arc::new(move |op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker| substrate.live_source(op, args, asker)) as Arc<orbital_core::runtime::native_host::SubstrateStreams>
     }))
 }
 
@@ -3471,11 +3478,11 @@ mod tests {
     fn a_live_stream_naming_a_guest_follows_the_guest_not_the_openers_own_broadcast() {
         let runtime = talking_host();
         let options = live_options(serde_json::json!({ "clientId": "c1", "guest": "no-such-guest" }));
-        let mut source = runtime.substrate.live_source("program/live", &[options]).expect("program/live has a source");
+        let mut source = runtime.substrate.live_source("program/live", &[options], &Default::default()).expect("program/live has a source");
         runtime.broadcast_live(LiveBroadcastItem::call_message("OPENER_ITEM".to_string(), Value::Null, "Opener".to_string(), Some("c1".to_string())));
         assert!(poll_item(&mut source).is_none(), "the opener's own item never reaches a stream that names a guest");
         let Value::Object(plain) = live_options(serde_json::json!({ "clientId": "c1" })) else { panic!("options") };
-        let mut own = runtime.substrate.live_source("program/live", &[Value::Object(plain)]).expect("program/live has a source");
+        let mut own = runtime.substrate.live_source("program/live", &[Value::Object(plain)], &Default::default()).expect("program/live has a source");
         runtime.broadcast_live(LiveBroadcastItem::call_message("OPENER_ITEM".to_string(), Value::Null, "Opener".to_string(), Some("c1".to_string())));
         assert_eq!(poll_item(&mut own).map(|i| i["event"].clone()), Some(serde_json::json!("OPENER_ITEM")), "control: with no guest the opener's stream carries it");
     }
@@ -4010,7 +4017,7 @@ mod tests {
     fn trace_source(runtime: &Host, options: serde_json::Value) -> orbital_core::runtime::native_host::SubstrateSource {
         let Value::Object(mut options) = serde_json::from_value(options).unwrap() else { panic!("options") };
         options.insert("kind".into(), Value::string("trace"));
-        runtime.substrate.live_source("program/live", &[Value::Object(options)]).expect("shared trace source")
+        runtime.substrate.live_source("program/live", &[Value::Object(options)], &Default::default()).expect("shared trace source")
     }
 
     #[test]
@@ -10862,7 +10869,7 @@ mod tests {
 
     fn open_client_stream(runtime: &Host, tab: &str) -> orbital_core::runtime::native_host::SubstrateSource {
         let Value::Object(options) = serde_json::from_value(serde_json::json!({ "clientId": tab })).unwrap() else { panic!("options") };
-        runtime.substrate.live_source("program/live", &[Value::Object(options)]).expect("the client's live stream")
+        runtime.substrate.live_source("program/live", &[Value::Object(options)], &Default::default()).expect("the client's live stream")
     }
 
     #[test]
@@ -11077,7 +11084,7 @@ mod tests {
         step(&runtime, "ADVANCE", "tab-a", serde_json::json!({}));
         let held = runtime.kernel.stats().active_instances;
         let Value::Object(options) = serde_json::from_value(serde_json::json!({ "clientId": "tab-a" })).unwrap() else { panic!("options") };
-        let stream = runtime.substrate.live_source("program/live", &[Value::Object(options)]).expect("the client's live stream");
+        let stream = runtime.substrate.live_source("program/live", &[Value::Object(options)], &Default::default()).expect("the client's live stream");
         drop(stream);
         owner_work_drained(&runtime);
         assert!(runtime.kernel.stats().active_instances < held, "the ended session's trait instance was kept");
