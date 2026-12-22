@@ -334,8 +334,7 @@ impl SelfSubstrate {
         runtime.broadcast_persisted(&response, asker.as_deref());
         let mut pushed = response.clone();
         runtime.kernel.stamp_emitted_sources(&mut pushed);
-        turn.seal_outcomes(&mut pushed, &outcomes, None, false);
-        runtime.kernel.stamp_hops(&mut pushed, &outcomes);
+        turn.seal_pushed(trait_name, &mut pushed, &outcomes, asker.as_deref());
         let ran = orbital_core::HostRan { orbital: None, trait_name, event, payload, entity_id: Some(row.as_str()) };
         if let Some(item) = runtime.kernel.host_dispatch_item(&ran, pushed, asker.as_deref()) {
             live_send(&runtime.kernel, &runtime.live_tx, item);
@@ -487,29 +486,27 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
             .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
     }
 
-    fn step(&self, ask: orbital_core::runtime::kernel::guest_hosting::GuestStep<'_>) -> Result<DispatchOutcomes, String> {
-        let orbital_core::runtime::kernel::guest_hosting::GuestStep { trait_name, row, event, payload, tick, leg, held, frame } = ask;
+    fn step_later(&self, ask: orbital_core::runtime::kernel::guest_hosting::GuestStepLater<'_>) {
+        let orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, leg, held, frame, done } = ask;
         let host = &self.host;
         let posted = match leg {
-            Some(leg) => host.leg_posted(leg, held)?,
+            Some(leg) => match host.leg_posted(leg, held) {
+                Ok(posted) => posted,
+                Err(error) => return done(Err(error)),
+            },
             None => self.posted(),
         };
+        // Weak: the reply slot holds this callback, and a parked commit must not keep its host alive.
+        let joins = leg.map(|leg| (Arc::downgrade(host), leg.to_string()));
         let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
-        let outcomes = host.finish_guest_by(start, &posted, None, false, Some((trait_name, event))).map_err(|e| e.to_string())?;
-        if let Some(leg) = leg {
-            let mut legs = host.legs.lock();
-            let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
-            open.outcomes.extend(outcomes.iter().cloned());
-        }
-        Ok(outcomes)
-    }
-
-    fn step_later(&self, ask: orbital_core::runtime::kernel::guest_hosting::GuestStepLater<'_>) {
-        let orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, frame, done } = ask;
-        let host = &self.host;
-        let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
-        host.post_sent_by(start, &self.posted(), None, host.guest_post(false), Some((trait_name, event)))
-            .when_ready(move |landed| done(landed.map_err(|e| dispatch_host_error(e).to_string())));
+        host.post_sent_by(start, &posted, None, host.guest_post(false), Some((trait_name, event))).when_ready(move |landed| {
+            done(landed.map_err(|e| dispatch_host_error(e).to_string()).and_then(|outcomes| {
+                if let Some((host, leg)) = joins {
+                    host.upgrade().ok_or_else(|| format!("no open leg {leg}"))?.join_leg(&leg, &outcomes)?;
+                }
+                Ok(outcomes)
+            }))
+        });
     }
 
     fn drive_by_lolo(&self) -> Result<(), String> {
@@ -573,19 +570,19 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         }
     }
 
-    fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
+    fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<(), String> + '_>) -> Result<(), String> {
         let asked = {
             let legs = self.host.legs.lock();
             let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
             open.begun.locale_entry()
         };
         let scope = self.host.enter_locale_entry(asked).map_err(|(message, _, _)| message)?;
-        let answered = run();
+        let ran = run();
         drop(scope);
-        answered
+        ran
     }
 
-    fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
+    fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<(), String> + '_>) -> Result<(), String> {
         {
             let legs = self.host.legs.lock();
             let open = legs.get(leg).ok_or_else(|| format!("no open leg {leg}"))?;
@@ -1300,6 +1297,14 @@ impl Host {
         self.kernel.get_orbital(&orbital).map(|detail| detail.traits).ok_or_else(|| unknown_orbital(&orbital))
     }
 
+    /// The outcomes of a step committed in the open leg `leg`, for its finish to answer.
+    fn join_leg(&self, leg: &str, outcomes: &DispatchOutcomes) -> Result<(), String> {
+        let mut legs = self.legs.lock();
+        let open = legs.get_mut(leg).ok_or_else(|| format!("no open leg {leg}"))?;
+        open.outcomes.extend(outcomes.iter().cloned());
+        Ok(())
+    }
+
     /// Hand the completions `lineage` holds to the open leg `leg`, as `{ runs }`.
     fn settled_runs(&self, leg: &str, lineage: &Arc<orbital_core::runtime::kernel::mount_barrier::MountLineage>) -> Result<Value, String> {
         let taken = self.sink.take_parked_in(lineage);
@@ -1421,13 +1426,16 @@ fn open_request_leg(host: &Arc<Host>, started: LegStart) -> Result<Value, orbita
             ("payload", begun.payload.clone()),
             ("entityId", Value::from(begun.entity_id.clone())),
         ]),
-        RequestPlan::Mount { unseeded, .. } => record([
-            ("kind", Value::from("mount")),
-            ("seeds", Value::from(unseeded.iter().map(|seed| record([("trait", Value::from(seed.r#trait.clone())), ("event", Value::from(seed.event.as_str()))])).collect::<Vec<Value>>())),
-            ("route", Value::from(request.route.clone())),
-            ("payload", begun.payload.clone()),
-            ("entityId", Value::from(begun.entity_id.clone())),
-        ]),
+        RequestPlan::Mount { unseeded, owed, .. } => {
+            let left = host.kernel.mount_seeds_left_to_browser(owed);
+            record([
+                ("kind", Value::from("mount")),
+                ("seeds", Value::from(unseeded.iter().filter(|seed| !left.contains(&seed.r#trait)).map(|seed| record([("trait", Value::from(seed.r#trait.clone())), ("event", Value::from(seed.event.as_str()))])).collect::<Vec<Value>>())),
+                ("route", Value::from(request.route.clone())),
+                ("payload", begun.payload.clone()),
+                ("entityId", Value::from(begun.entity_id.clone())),
+            ])
+        }
         RequestPlan::Discover { handlers, .. } => record([
             ("kind", Value::from("discover")),
             ("traits", Value::from(handlers.clone())),
@@ -1630,8 +1638,7 @@ impl Host {
                         if let Some(kernel) = &kernel {
                             kernel.stamp_emitted_sources(&mut response);
                             let turn = kernel.host_turn(client_id);
-                            turn.seal_outcomes(&mut response, &outcomes, None, false);
-                            kernel.stamp_hops(&mut response, &outcomes);
+                            turn.seal_pushed(&site.trait_name, &mut response, &outcomes, client_id);
                             let ran = orbital_core::HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: Some(&site.entity_id) };
                             for item in kernel.live_items_of_completion(&ran, response, client_id) {
                                 live_send(kernel, &tx, item);
@@ -2168,24 +2175,12 @@ impl Host {
     /// message to the program's mailbox the same way (P-058 L8); where the kernel rules it runs where it is, the kernel
     /// runs it here.
     fn finish_sent(&self, start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart, posted: &Posted) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer, None)
+        self.post_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer, None).wait().map_err(dispatch_host_error)
     }
 
-    /// [`Self::finish_sent`] posted where `to` names (`RuntimeKernel::post_dispatch`), addressed to the keyed row
-    /// `target` `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b). `named` is
-    /// the `(trait, event)` it starts with, when it starts with one.
-    fn finish_sent_by(
-        &self,
-        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
-        posted: &Posted,
-        target: Option<(&str, &str)>,
-        to: orbital_core::runtime::kernel::viewer_dispatch::PostTo,
-        named: Option<(&str, &str)>,
-    ) -> Result<DispatchOutcomes, HostError> {
-        self.post_sent_by(start, posted, target, to, named).wait().map_err(dispatch_host_error)
-    }
-
-    /// [`Self::finish_sent_by`] posted, not waited for.
+    /// Posted where `to` names (`RuntimeKernel::post_dispatch`) and not waited for, addressed to the keyed row `target`
+    /// `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b). `named` is the
+    /// `(trait, event)` it starts with, when it starts with one.
     fn post_sent_by(
         &self,
         start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
@@ -2205,20 +2200,6 @@ impl Host {
         };
         let dispatch = dispatch.in_locale(posted.locale.as_deref());
         posted.turn(&self.kernel).post_dispatch(dispatch, to)
-    }
-
-    /// [`Self::finish_sent`] for a guest's step, posted as `PostTo::Guest` and judged by the guest's own owners: an
-    /// opener's owner turn sends it too unless this guest calls back into its opener (opened with `program: true`);
-    /// `program_only` for a start that never looks for its viewer's owner (an isolated step).
-    fn finish_guest_by(
-        &self,
-        start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart,
-        posted: &Posted,
-        target: Option<(&str, &str)>,
-        program_only: bool,
-        named: Option<(&str, &str)>,
-    ) -> Result<DispatchOutcomes, HostError> {
-        self.finish_sent_by(start, posted, target, self.guest_post(program_only), named)
     }
 
     /// Where this guest's host posts: judged by the guest's own owners, calling back into its opener when it has one.
@@ -2715,11 +2696,75 @@ mod tests {
 
     /// One step outside a tick, a held completion and a frame: in `leg`, or in no leg.
     fn stepped(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, trait_name: &str, row: Option<&str>, event: &str, payload: Value, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
-        guest.step(orbital_core::runtime::kernel::guest_hosting::GuestStep { trait_name, row, event, payload, tick: None, leg, held: None, frame: None })
+        stepped_answered(guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick: None, leg, held: None, frame: None, done }))
+    }
+
+    /// The step `ask` posts, its answer within a bound.
+    fn stepped_answered(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, ask: impl FnOnce(orbital_core::runtime::kernel::guest_hosting::StepDone)) -> Result<DispatchOutcomes, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ask(Box::new(move |outcomes| {
+            let _ = tx.send(outcomes);
+        }));
+        guest.kernel().settle_host_work();
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the step answers")
+    }
+
+    /// `run` inside the open leg `leg`, and what it answered.
+    fn within<T>(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, leg: &str, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let mut ran = None;
+        guest.in_leg(leg, Box::new(|| {
+            ran = Some(run());
+            Ok(())
+        }))?;
+        ran.ok_or_else(|| format!("leg {leg} ran nothing"))?
+    }
+
+    /// [`within`] as the held completion `held` of the leg.
+    fn within_run<T>(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, leg: &str, held: &str, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let mut ran = None;
+        guest.in_leg_run(leg, held, Box::new(|| {
+            ran = Some(run());
+            Ok(())
+        }))?;
+        ran.ok_or_else(|| format!("leg {leg} ran nothing"))?
+    }
+
+    /// `WALK` to the walking guest's `Walker`, committed later in `leg` when one is named.
+    fn walked_later(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Walker", row: None, event: "WALK", payload: Value::Null, tick: None, leg, held: None, frame: None, done: Box::new(move |outcomes| {
+            let _ = tx.send(outcomes);
+        }) });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the step answers")
+    }
+
+    fn walk_leg(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost) -> String {
+        let begun = guest.begin_plain(&["Walker".to_string()], "WALK", Value::Null, None).map_err(|f| f.message).expect("the leg begins");
+        orbital_core::json_value::value_to_json(&begun)["leg"].as_str().expect("a leg handle").to_string()
+    }
+
+    #[test]
+    fn a_step_committed_later_in_a_leg_joins_the_legs_outcomes() {
+        let guest = walking_guest();
+        let leg = walk_leg(guest.as_ref());
+        let stepped = walked_later(guest.as_ref(), Some(&leg)).expect("the step commits");
+        let (joined, _, _) = guest.finish_plain(&leg).expect("the leg finishes");
+        assert!(!stepped.is_empty(), "the step ran");
+        assert_eq!(joined.len(), stepped.len(), "the finish answers what the parked commit made");
+        assert!(walked_later(guest.as_ref(), Some("leg-none")).is_err(), "a step naming no open leg is refused");
+    }
+
+    #[test]
+    fn control_a_step_committed_later_outside_a_leg_joins_none() {
+        let guest = walking_guest();
+        let leg = walk_leg(guest.as_ref());
+        walked_later(guest.as_ref(), None).expect("the step runs");
+        let (joined, _, _) = guest.finish_plain(&leg).expect("the leg finishes");
+        assert!(joined.is_empty(), "no leg named, nothing joins it");
     }
 
     fn step_answered_later(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, trait_name: &str, event: &str, done: orbital_core::runtime::kernel::guest_hosting::StepDone) {
-        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row: None, event, payload: Value::Null, tick: None, frame: None, done });
+        guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name, row: None, event, payload: Value::Null, tick: None, leg: None, held: None, frame: None, done });
     }
 
     #[test]
@@ -2772,24 +2817,6 @@ mod tests {
         guest.register(schema).expect("registers");
         mounted(guest.as_ref(), None, None, &[]).expect("mounts");
         guest
-    }
-
-    fn moves(outcomes: &DispatchOutcomes) -> Vec<(String, String)> {
-        outcomes.iter().map(|(_, r)| (r.previous_state.to_string(), r.new_state.to_string())).collect()
-    }
-
-    // G-ORBITAL-CORE-366: a hosted guest's step answered later runs the same step the blocking form runs, and answers once
-    // its message lands.
-    #[test]
-    fn a_hosted_guests_step_answered_later_moves_as_the_blocking_step_does() {
-        let (sent, landed) = std::sync::mpsc::channel();
-        let guest = walking_guest();
-        step_answered_later(guest.as_ref(), "Walker", "WALK", Box::new(move |outcomes| drop(sent.send(outcomes))));
-        let later = landed.recv_timeout(std::time::Duration::from_secs(30)).expect("the step answered").expect("the step ran");
-        drop(guest);
-        let blocking = stepped(walking_guest().as_ref(), "Walker", None, "WALK", Value::Null, None).expect("the step ran");
-        assert_eq!(moves(&later), vec![("idle".to_string(), "touched".to_string())]);
-        assert_eq!(moves(&later), moves(&blocking));
     }
 
     struct RecordingGuests {
@@ -4637,7 +4664,9 @@ mod tests {
             serde_json::json!({ "ran": [{ "trait": "Pulse", "tick": "beat" }, { "trait": "Pulse", "tick": "bell" }] })
         );
         let ns: Vec<f64> = runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect();
-        assert_eq!(ns.iter().filter(|n| **n == 1.0 || **n == 3.0).count(), 2, "{ns:?}");
+        // `bell` is sent once `beat` has ended, so it runs once per row then held: the seeded one and `beat`'s (EXEC-TICK-5).
+        let ran = |n: f64| ns.iter().filter(|held| **held == n).count();
+        assert_eq!((ran(1.0), ran(3.0)), (1, 2), "{ns:?}");
     }
 
     fn owned_notes(runtime: &Host) {
@@ -5913,7 +5942,6 @@ mod tests {
 
     #[test]
     fn a_guest_mount_carries_the_navigates_crumb_to_the_mount_listener() {
-        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let runtime = desk_hearing_mount("crumb");
         let guest = GuestOf { host: Arc::clone(&runtime), live: Mutex::new(runtime.subscribe_live()) };
         let seeds = [orbital_core::effects::MountSeed { r#trait: "Agent".to_string(), event: orbital_core::effects::LifecycleEvent::Init }];
@@ -5923,7 +5951,6 @@ mod tests {
 
     #[test]
     fn control_a_guest_mount_with_no_crumb_delivers_none() {
-        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let runtime = desk_hearing_mount("crumb");
         let guest = GuestOf { host: Arc::clone(&runtime), live: Mutex::new(runtime.subscribe_live()) };
         let seeds = [orbital_core::effects::MountSeed { r#trait: "Agent".to_string(), event: orbital_core::effects::LifecycleEvent::Init }];
@@ -6320,7 +6347,7 @@ mod tests {
 
     /// What `Greeter` kept after a `GO` leg entered in `locale`: answered natively, or by a `.lolo` leg whose fetch's `L`
     /// arrives on a later step of the leg (a turn after the one that asked).
-    fn greeting_after_a_leg(locale: Option<&str>, lolo: bool) -> String {
+    fn greeting_after_a_leg(locale: Option<&str>, lolo: bool, later: bool) -> String {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(greeting_program()).unwrap()).unwrap();
@@ -6338,8 +6365,21 @@ mod tests {
             guest.drive_by_lolo().unwrap();
             let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).expect("the leg begins"));
             let id = begun["leg"].as_str().unwrap().to_string();
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Greeter", None, "GO", Value::Null, Some(&id)).map(|_| Value::Null))).unwrap();
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Greeter", None, "L", Value::Null, Some(&id)).map(|_| Value::Null))).unwrap();
+            for event in ["GO", "L"] {
+                if !later {
+                    within(&guest, &id, || stepped(&guest, "Greeter", None, event, Value::Null, Some(&id))).unwrap();
+                    continue;
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                within(&guest, &id, || {
+                    guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Greeter", row: None, event, payload: Value::Null, tick: None, leg: Some(&id), held: None, frame: None, done: Box::new(move |outcomes| {
+                        let _ = tx.send(outcomes);
+                    }) });
+                    Ok(())
+                })
+                .unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the step answers").expect("the step commits");
+            }
             guest.finish_leg(&id).map_err(|f| f.message).unwrap();
         }
         let turn = host.kernel.host_turn(Some("tab-1"));
@@ -6349,18 +6389,28 @@ mod tests {
     // G-CROSS-992 (EXEC-SEED-1): the locale a request entered with is the locale its dispatch runs in on every turn.
     #[test]
     fn a_native_leg_with_a_suspending_ask_answered_later_runs_its_trait_in_the_requests_locale() {
-        assert_eq!(greeting_after_a_leg(Some("ar"), false), "Marhaba");
+        assert_eq!(greeting_after_a_leg(Some("ar"), false, false), "Marhaba");
     }
 
     #[test]
     fn a_lolo_leg_whose_ask_is_answered_on_a_later_step_runs_that_step_in_the_requests_locale() {
-        assert_eq!(greeting_after_a_leg(Some("ar"), true), "Marhaba");
+        assert_eq!(greeting_after_a_leg(Some("ar"), true, false), "Marhaba");
     }
 
     #[test]
     fn control_a_leg_naming_no_locale_runs_its_trait_in_the_first_declared_locale_natively_and_through_lolo() {
-        assert_eq!(greeting_after_a_leg(None, false), "Hello");
-        assert_eq!(greeting_after_a_leg(None, true), "Hello");
+        assert_eq!(greeting_after_a_leg(None, false, false), "Hello");
+        assert_eq!(greeting_after_a_leg(None, true, false), "Hello");
+    }
+
+    #[test]
+    fn a_lolo_leg_commit_posted_in_the_leg_runs_in_the_requests_locale() {
+        assert_eq!(greeting_after_a_leg(Some("ar"), true, true), "Marhaba");
+    }
+
+    #[test]
+    fn control_a_posted_leg_commit_naming_no_locale_runs_in_the_first_declared_one() {
+        assert_eq!(greeting_after_a_leg(None, true, true), "Hello");
     }
 
     /// Each of `legs` answered by a fresh host running `program`: natively, or through a `.lolo` leg (`begin_leg`, one
@@ -6387,9 +6437,15 @@ mod tests {
                         other => panic!("run kind {other:?}"),
                     };
                     let row = run["entityId"].as_str().map(str::to_string);
+                    if let Some(mount) = leg["mount"].as_array() {
+                        let asked: Vec<(String, String)> = mount.iter().map(|s| (s["trait"].as_str().unwrap().to_string(), s["event"].as_str().unwrap().to_string())).collect();
+                        assert!(steps.iter().all(|step| asked.contains(step)), "the leg names only seeds the mount asks: {begun}");
+                    }
                     for (trait_name, event) in steps {
                         let payload = value(run["payload"].clone());
-                        guest.in_leg(&id, Box::new(|| stepped(&guest, &trait_name, row.as_deref(), &event, payload, Some(&id)).map(|_| Value::Null))).expect("the step commits");
+                        let outcomes = within(&guest, &id, || stepped(&guest, &trait_name, row.as_deref(), &event, payload, Some(&id))).expect("the step commits");
+                        let answered: Vec<&str> = outcomes.iter().map(|(name, _)| name.as_str()).collect();
+                        assert!(answered.contains(&trait_name.as_str()), "the {trait_name} {event} step answered no outcome of its trait: {answered:?}");
                     }
                     guest.finish_leg(&id).map_err(|f| f.message).expect("the leg finishes")
                 };
@@ -6474,7 +6530,7 @@ mod tests {
             assert_eq!(begun["run"]["kind"], "completion");
             let id = begun["leg"].as_str().unwrap().to_string();
             let row = begun["run"]["entityId"].as_str().map(str::to_string);
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Back", row.as_deref(), "STORE", Value::Null, Some(&id)).map(|_| Value::Null))).unwrap();
+            within(&guest, &id, || stepped(&guest, "Back", row.as_deref(), "STORE", Value::Null, Some(&id))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap();
         }
         let snapshot = host.kernel.program_turn().snapshot_trait("Back", None);
@@ -6627,7 +6683,7 @@ mod tests {
         host.sink.hold_due_tick("Pulse", "beat");
         let runs = run_handles(guest.take_parked_runs());
         assert_eq!(runs.len(), 3, "{runs:?}");
-        assert_eq!(runs[1..], [first, second], "the tick held last is offered first");
+        assert_eq!(runs[..2], [first, second], "the tick held last is offered last: runs keep their arrival order (EXEC-CONC-2)");
     }
 
     #[test]
@@ -6759,7 +6815,7 @@ mod tests {
             let rows: Vec<String> = begun["run"]["rows"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
             for row in &rows {
                 let row = (!row.is_empty()).then_some(row.as_str());
-                guest.in_leg(&id, Box::new(|| guest.step(orbital_core::runtime::kernel::guest_hosting::GuestStep { trait_name: "Pulse", row, event: "", payload: Value::Null, tick: Some("beat"), leg: Some(&id), held: None, frame: None }).map(|_| Value::Null))).unwrap();
+                within(&guest, &id, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Pulse", row, event: "", payload: Value::Null, tick: Some("beat"), leg: Some(&id), held: None, frame: None, done }))).unwrap();
             }
             guest.finish_leg(&id).map_err(|f| f.message).unwrap();
             reported = guest.tick_pass().unwrap().len();
@@ -6879,7 +6935,7 @@ mod tests {
             let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).unwrap());
             assert_eq!((begun["run"]["kind"].as_str(), begun["run"]["route"].as_str()), (Some("mount"), Some("/shelf")), "{begun}");
             let id = begun["leg"].as_str().unwrap().to_string();
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Seeder", None, "SEED_PAGE", Value::Null, Some(&id)).map(|_| Value::Null))).unwrap();
+            within(&guest, &id, || stepped(&guest, "Seeder", None, "SEED_PAGE", Value::Null, Some(&id))).unwrap();
             let mut rounds = 0;
             if settle {
                 loop {
@@ -6894,7 +6950,7 @@ mod tests {
                         let (handle, trait_name, event) = (run["run"].as_str().unwrap().to_string(), run["trait"].as_str().unwrap().to_string(), run["event"].as_str().unwrap().to_string());
                         let row = run["entityId"].as_str().map(str::to_string);
                         let payload: Value = serde_json::from_value(run["payload"].clone()).unwrap();
-                        guest.in_leg_run(&id, &handle, Box::new(|| guest.step(orbital_core::runtime::kernel::guest_hosting::GuestStep { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, tick: None, leg: Some(&id), held: Some(&handle), frame: None }).map(|_| Value::Null))).unwrap();
+                        within_run(&guest, &id, &handle, || stepped_answered(&guest, |done| guest.step_later(orbital_core::runtime::kernel::guest_hosting::GuestStepLater { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, tick: None, leg: Some(&id), held: Some(&handle), frame: None, done }))).unwrap();
                     }
                 }
             }
@@ -6902,7 +6958,7 @@ mod tests {
                 assert_eq!(rounds, 2, "two keyed replies, each asked by the one before");
             }
             let listed = std::cell::RefCell::new(Value::Null);
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Shelf", None, "INIT", Value::Null, Some(&id)).map(|outcomes| {
+            within(&guest, &id, || stepped(&guest, "Shelf", None, "INIT", Value::Null, Some(&id)).map(|outcomes| {
                 for (_, result) in &outcomes {
                     for ran in &result.effect_results {
                         if let orbital_core::Effect::Emit { event, payload } = &ran.effect {
@@ -6912,10 +6968,9 @@ mod tests {
                         }
                     }
                 }
-                Value::Null
-            }))).unwrap();
+            })).unwrap();
             let listed = listed.into_inner();
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Shelf", None, "L", listed, Some(&id)).map(|_| Value::Null))).unwrap();
+            within(&guest, &id, || stepped(&guest, "Shelf", None, "L", listed, Some(&id))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         };
         let turn = host.kernel.host_turn(Some("tab-1"));
@@ -6940,10 +6995,9 @@ mod tests {
 
     #[test]
     fn edge_settling_a_leg_whose_steps_asked_nothing_answers_no_runs_at_once() {
-        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let (guest, _host, id) = begun_tick_leg();
-        let settled = orbital_core::json_value::value_to_json(&settled(&guest, &id).unwrap());
-        assert_eq!(settled["runs"], serde_json::json!([]), "{settled}");
+        let answered = orbital_core::json_value::value_to_json(&settled(&guest, &id).unwrap());
+        assert_eq!(answered["runs"], serde_json::json!([]), "{answered}");
         assert!(settled(&guest, "leg-none").is_err(), "control: no open leg, no settle");
     }
 
@@ -7079,7 +7133,7 @@ mod tests {
             assert_eq!(begun["run"]["kind"], "discover");
             assert_eq!(begun["states"]["Back"], "idle", "the leg names the held states: {begun}");
             let id = begun["leg"].as_str().unwrap().to_string();
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Back", Some(orbital_core::RUNTIME_SINGLETON), "STORE", Value::Null, Some(&id)).map(|_| Value::Null))).unwrap();
+            within(&guest, &id, || stepped(&guest, "Back", Some(orbital_core::RUNTIME_SINGLETON), "STORE", Value::Null, Some(&id))).unwrap();
             let (outcomes, seed, event) = guest.finish_plain(&id).unwrap();
             assert_eq!((seed.as_str(), event.as_str()), ("Back", "STORE"));
             assert!(guest.finish_plain(&id).is_err(), "a finished plain leg is closed");
@@ -7147,7 +7201,7 @@ mod tests {
             let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).unwrap());
             let id = begun["leg"].as_str().unwrap().to_string();
             let row = begun["run"]["entityId"].as_str().map(str::to_string);
-            guest.in_leg(&id, Box::new(|| stepped(&guest, "Keeper", row.as_deref(), "READ", Value::Null, Some(&id)).map(|_| Value::Null))).unwrap();
+            within(&guest, &id, || stepped(&guest, "Keeper", row.as_deref(), "READ", Value::Null, Some(&id))).unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
             dispatched(&guest, "Keeper", None, "INIT", Value::Null).unwrap();
@@ -7424,12 +7478,11 @@ mod tests {
             stepped(&guest, "Keeper", None, "INIT", Value::Null, None).unwrap();
             let begun = orbital_core::json_value::value_to_json(&guest.begin_leg(&payload, &options).map_err(|f| f.message).unwrap());
             let id = begun["leg"].as_str().unwrap().to_string();
-            guest
-                .in_leg(&id, Box::new(|| {
-                    stepped(&guest, "Viewer", None, "INIT", Value::Null, Some(&id))?;
-                    stepped(&guest, "Keeper", None, "READ", Value::Null, Some(&id)).map(|_| Value::Null)
-                }))
-                .unwrap();
+            within(&guest, &id, || {
+                stepped(&guest, "Viewer", None, "INIT", Value::Null, Some(&id))?;
+                stepped(&guest, "Keeper", None, "READ", Value::Null, Some(&id))
+            })
+            .unwrap();
             guest.finish_leg(&id).map_err(|f| f.message).unwrap()
         } else {
             dispatched(&guest, "Keeper", None, "INIT", Value::Null).unwrap();
@@ -7578,7 +7631,6 @@ mod tests {
 
     #[test]
     fn a_lolo_leg_naming_no_client_is_refused() {
-        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
@@ -7592,7 +7644,6 @@ mod tests {
 
     #[test]
     fn a_leg_flag_that_is_not_a_boolean_is_refused_by_name() {
-        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(serde_json::from_value(split_program()).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
@@ -10093,7 +10144,7 @@ mod tests {
         runtime.register_schema(tool_into_store_driver()).unwrap();
         let mut live = runtime.subscribe_live();
         mount_session(&runtime, "tab-1");
-        dispatch_request(&runtime, serde_json::json!({ "orbital": "Desk", "targetTrait": "Agent", "event": "GO", "clientId": "tab-1" })).unwrap();
+        let went = dispatch_request(&runtime, serde_json::json!({ "orbital": "Desk", "targetTrait": "Agent", "event": "GO", "clientId": "tab-1" })).unwrap();
         // Wait for the asker's completion (it lands on the owner's thread), then take what else arrived with it.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut events = Vec::new();
@@ -10108,7 +10159,7 @@ mod tests {
             events.push(item.event);
         }
         assert!(!events.contains(&"SHOW".to_string()), "{events:?}");
-        assert!(events.contains(&"DONE".to_string()), "control: the asker's own completion is still pushed: {events:?}");
+        assert!(events.contains(&"DONE".to_string()), "control: the asker's own completion is still pushed: {events:?} after {went:?}");
     }
 
     #[test]
@@ -10976,11 +11027,19 @@ mod tests {
     }
 
     fn revive_host() -> Arc<Host> {
+        revive_host_painting(true)
+    }
+
+    fn revive_host_painting(topic_painted: bool) -> Arc<Host> {
         let mut program = serde_json::to_value(session_program(false)).unwrap();
         let viewer = &mut program["orbitals"][0]["traits"][0]["stateMachine"];
         viewer["events"].as_array_mut().unwrap().push(serde_json::json!({ "key": "INIT", "name": "Init" }));
         viewer["transitions"].as_array_mut().unwrap().push(serde_json::json!(
             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.topic", "from-init"]] }));
+        // The browser paints `topic`, so its copy of the field is one a stateful host folds (EXEC-DIST-11).
+        if topic_painted {
+            viewer["transitions"][0]["effects"].as_array_mut().unwrap().push(serde_json::json!(["render-ui", "main", { "type": "typography", "content": "@entity.topic" }]));
+        }
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
         runtime
@@ -11172,6 +11231,16 @@ mod tests {
         let mounted = reconnect_mount(&runtime, "tab-a", Some(serde_json::json!({ "topic": "app" }))).unwrap();
         assert_eq!(frames_in(&mounted)["Viewer"]["topic"], "app", "the carried frame was not rebuilt: {mounted}");
         assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "app", "the rebuilt session was reset by INIT");
+    }
+
+    #[test]
+    fn control_a_reconnect_mount_folds_no_field_the_browser_never_reads() {
+        let runtime = revive_host_painting(false);
+        mount_session(&runtime, "tab-a");
+        session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
+        drop(open_client_stream(&runtime, "tab-a"));
+        reconnect_mount(&runtime, "tab-a", Some(serde_json::json!({ "topic": "client-made" }))).unwrap();
+        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "", "a field the browser was never sent came from its copy");
     }
 
     #[test]
