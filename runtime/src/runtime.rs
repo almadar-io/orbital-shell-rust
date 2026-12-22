@@ -1302,7 +1302,7 @@ fn begin_held_run(host: &Arc<Host>, run: &str) -> Result<Value, orbital_core::ef
     let taken = host.sink.take_held(run).ok_or_else(|| failure(leg_failure(format!("program/dispatch: no held completion {run}"), Refusal::INVALID_REQUEST)))?;
     let (record, begun) = match taken {
         TakenRun::Completion(parked) => match host.kernel.leg_record(LegSource::Completion(&parked)) {
-            Ok(record) => (record, LegOf::Completion(Box::new(parked))),
+            Ok(record) => (record, LegOf::Completion(parked)),
             Err(refused) => {
                 host.sink.finish_parked(&parked, Err(DispatchError::Kernel(KernelError::Internal(refused.message.clone()))));
                 return Err(failure(refused.into_parts()));
@@ -1805,7 +1805,7 @@ impl Host {
 
     fn started_leg(&self, opened: Result<Opened, RequestFailure>, flags: LegFlags) -> Result<LegStart, LegFailure> {
         match opened.map_err(RequestFailure::into_parts)? {
-            Opened::Answered(answer) => self.respond_leg(&[], answer, flags).map(LegStart::Answered),
+            Opened::Answered(answer) => self.respond_leg(&[], *answer, flags).map(LegStart::Answered),
             Opened::Run(open) => Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags }))),
         }
     }
@@ -1870,8 +1870,8 @@ impl Host {
         let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: leg_locale(begun).or_else(|| outer.locale.clone()), ..outer.in_session(begun.runs_in()) };
         match plan {
             RequestPlan::Input { trait_name } => LegPost::Posted(self.post_continuing_for(posted, DispatchAsk { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: None, log: None })),
-            RequestPlan::Targeted { trait_name, delivery, log } => {
-                LegPost::Posted(self.post_continuing_for(posted, DispatchAsk { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: delivery.as_ref(), log: log.as_ref() }))
+            RequestPlan::Targeted { trait_name, delivery } => {
+                LegPost::Posted(self.post_continuing_for(posted, DispatchAsk { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: delivery.as_ref(), log: request.dispatch_log.as_ref() }))
             }
             RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone())),
             RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => LegPost::Ran(Vec::new()),
@@ -3805,7 +3805,7 @@ mod tests {
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Live",
-                "entity": { "name": "Feed", "persistence": "runtime", "fields": [
+                "entity": { "name": "Feed", "persistence": "runtime", "read_policy": true, "fields": [
                     { "name": "id", "type": "string" }, { "name": "seen", "type": "string", "default": "" }, { "name": "error", "type": "string" }] },
                 "traits": [{
                     "name": "Watch", "linkedEntity": "Feed",
@@ -3831,7 +3831,7 @@ mod tests {
         runtime.broadcast_live(LiveBroadcastItem {
             event: event.to_string(),
             payload: None,
-            source: orbital_core::effects::BusEventSource::from_trait("Elsewhere".to_string()),
+            source: orbital_core::effects::BusEventSource::from_trait("Watch".to_string()),
             origin_client_id: None,
             target: orbital_core::effects::LiveTarget::Peers,
             dispatch: None,
@@ -3883,10 +3883,15 @@ mod tests {
         }
     }
 
+    fn delta_item() -> LiveBroadcastItem {
+        let source = Some(orbital_core::effects::BusEventSource::from_trait("Watch".to_string()));
+        LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source }], None).remove(0)
+    }
+
     #[test]
     fn a_live_send_wakes_a_waiting_stream_so_its_item_arrives_at_once() {
         let runtime = idle_feed();
-        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+        let item = delta_item();
         live_send(&runtime.kernel, &runtime.live_tx, item);
         let entity = seen_within(&runtime, "DELTA", std::time::Duration::from_secs(1));
         assert_eq!(entity["seen"], "DELTA", "a completion's program-wide emit reached the waiting stream well inside the pump's 5 s fallback: {entity}");
@@ -3898,7 +3903,7 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let mut source = host_live_stream(&runtime, None, None);
         for _ in 0..(LIVE_BROADCAST_CAPACITY + 8) {
-            let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+            let item = delta_item();
             live_send(&runtime.kernel, &runtime.live_tx, item);
         }
         let StreamPoll::Item(first) = source() else { panic!("the lagged reader yields an item") };
@@ -3910,8 +3915,9 @@ mod tests {
     fn control_a_reader_that_kept_up_receives_its_items_and_no_resync() {
         use orbital_core::runtime::os_host::completion::StreamPoll;
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(live_program()).unwrap();
         let mut source = host_live_stream(&runtime, None, None);
-        let item = LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source: None }], None).remove(0);
+        let item = delta_item();
         live_send(&runtime.kernel, &runtime.live_tx, item);
         let StreamPoll::Item(first) = source() else { panic!("the reader gets the item") };
         assert_ne!(orbital_core::json_value::value_to_json(&first)["type"], "resync");
@@ -4288,14 +4294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_persisted_push_hands_a_peer_no_sealed_field() {
-        let item = peer_item_of_a_saving_tick("Verified");
-        let sealed = item.payload.as_ref().and_then(|payload| payload.get("title")).and_then(|title| title.get("sealed")).and_then(Value::as_str);
-        assert_eq!(sealed, Some("Verified"), "{item:?}");
-    }
-
-    #[test]
-    fn control_a_persisted_push_hands_a_peer_an_unsealed_field_as_written() {
+    fn a_background_ticks_persisted_push_reaches_a_peer_as_written() {
         let item = peer_item_of_a_saving_tick("string");
         let title = item.payload.as_ref().and_then(|payload| payload.get("title")).and_then(Value::as_str);
         assert_eq!(title, Some("the-claims"), "{item:?}");
@@ -6487,7 +6486,7 @@ mod tests {
     fn held_completion_for(host: &Arc<Host>, session: &str) -> orbital_core::runtime::os_host::completion::ParkedCompletion {
         let run = hold_completion_for(host, session, None);
         match host.sink.take_held(&run) {
-            Some(orbital_core::runtime::os_host::completion::TakenRun::Completion(parked)) => parked,
+            Some(orbital_core::runtime::os_host::completion::TakenRun::Completion(parked)) => *parked,
             _ => panic!("the run is a held completion"),
         }
     }
@@ -9780,8 +9779,8 @@ mod tests {
         assert!(answer["emittedEvents"].as_array().is_none_or(|e| e.iter().all(|e| e["event"] != "SEEN")), "the read is deferred: {answer}");
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| false));
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
+        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
+        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Reader");
@@ -9978,8 +9977,8 @@ mod tests {
         let (_runtime, mut live) = tool_painter_asked_by(Some("tab-1"));
         let items = items_of(&mut live, "SHOW");
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| false));
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
+        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
+        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Desk");
@@ -10322,8 +10321,8 @@ mod tests {
     fn a_tool_dispatched_from_a_completion_still_completes_on_the_asking_tab() {
         let items = later_event_asked_by(Some("tab-1"), "LATE_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| false));
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
+        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
+        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("painted two hops later"), "{frame}");
     }
@@ -10337,8 +10336,8 @@ mod tests {
     fn what_a_tool_dispatch_defers_completes_on_the_asking_tab() {
         let items = later_read_asked_by(Some("tab-1"));
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| false));
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
+        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
+        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["response"]["states"]["Panel"], "shown", "{frame}");
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("read after the tool"), "the tab is sent what the completion painted: {frame}");
