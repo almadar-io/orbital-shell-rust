@@ -34,7 +34,7 @@ impl PatternRenderer for CodeRunnerPanelRenderer {
         use ratatui::widgets::{Block, Borders, Paragraph};
         let code = get_string_or(props, "code", "");
         let language = get_string_or(props, "language", "");
-        let runnable = get_bool_or(props, "runnable", true);
+        let runnable = get_bool_or(props, "runnable", false);
         let title = if language.is_empty() {
             "Code".to_string()
         } else {

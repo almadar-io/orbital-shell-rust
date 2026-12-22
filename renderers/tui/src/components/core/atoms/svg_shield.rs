@@ -31,7 +31,7 @@ impl PatternRenderer for SvgShieldRenderer {
     ) {
         use ratatui::text::Line;
         use ratatui::widgets::Paragraph;
-        let size = get_number_or(props, "size", 60.0) as usize;
+        let size = get_number_or(props, "size", 1.0) as usize;
         frame.render_widget(
             Paragraph::new(Line::from(format!("[shield sz={}] 🛡", size))),
             area,

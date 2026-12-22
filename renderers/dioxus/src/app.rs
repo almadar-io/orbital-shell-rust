@@ -344,44 +344,6 @@ fn invalid(error: &str) -> HostAskFailure {
     HostAskFailure { kind: "invalid", error: error.to_string() }
 }
 
-/// The text of a base64 `data:` URL, which is the bytes the picked file holds; `None` for any other text.
-#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
-fn base64_data_url_body(content: &str) -> Option<&str> {
-    let (head, body) = content.strip_prefix("data:")?.split_once(',')?;
-    if !head.ends_with(";base64") {
-        return None;
-    }
-    let digits = body.trim_end_matches('=');
-    let padding = body.len() - digits.len();
-    (padding <= 2 && digits.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')).then_some(body)
-}
-
-/// `browser/read-file`: the bytes of a picked file value as the standard base64 of its data-URL content, `{ data, name,
-/// size, type }`; the host reads nothing else and does not interpret the content.
-#[cfg_attr(not(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32"))), allow(dead_code))]
-fn read_file(args: &[Value]) -> Result<Value, HostAskFailure> {
-    let [file] = args else {
-        return Err(invalid("browser/read-file takes one picked file value"));
-    };
-    let Some(file) = file.as_object() else {
-        return Err(invalid("browser/read-file takes one picked file value"));
-    };
-    let text = |field: &str| file.get(field).and_then(Value::as_str).map(str::to_string);
-    let size = file.get("size").map(orbital_core::client::helpers::to_json).filter(serde_json::Value::is_number);
-    let (Some(name), Some(size), Some(kind), Some(content)) = (text("name"), size, text("type"), text("content")) else {
-        return Err(invalid("browser/read-file: the value is not a picked file (name, size, type and content)"));
-    };
-    let Some(data) = base64_data_url_body(&content) else {
-        return Err(HostAskFailure {
-            kind: "unavailable",
-            error: "browser/read-file: the file content is not a base64 data URL, so it holds no bytes".to_string(),
-        });
-    };
-    Ok(orbital_core::client::helpers::from_json(
-        serde_json::json!({ "data": data, "name": name, "size": size, "type": kind }),
-    ))
-}
-
 /// The file types `browser/open-file-picker` knows by extension: the picked file's `type` and what an `accept` token
 /// names. A file whose extension is not here has the browser's default type.
 const FILE_TYPES: &[(&str, &str)] = &[
@@ -556,7 +518,9 @@ fn answer_on_the_spot(op: &str, args: &[Value]) -> Option<Result<Value, HostAskF
     if op == "host/ask" {
         return contract_answer(args);
     }
-    (op == "browser/read-file").then(|| read_file(args))
+    (op == "browser/read-file").then(|| {
+        orbital_core::host_ask::picked_file(args).map_err(|(kind, error)| HostAskFailure { kind: kind.as_str(), error: error.to_string() })
+    })
 }
 
 /// The platform opener: the system browser on a desktop, `ACTION_VIEW` on Android, `openURL` on iOS.
@@ -1368,7 +1332,7 @@ pub fn probe_shared_substrate() {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_on_the_spot, clipboard_write_text, route_of, unanswered, HostAskRoute, in_layout_row, keyed_slot_entries, parse_relayed_ask, read_file, relay_answer, slot_paint_rank,
+        answer_on_the_spot, clipboard_write_text, route_of, unanswered, HostAskRoute, in_layout_row, keyed_slot_entries, parse_relayed_ask, relay_answer, slot_paint_rank,
         slot_wrapper_class,
     };
     use orbital_core::client::helpers::{from_json, to_json};
@@ -1434,33 +1398,6 @@ mod tests {
 
     fn relay_text(op: &str, args: serde_json::Value) -> Vec<Value> {
         vec![Value::string(json!({ "op": op, "args": args, "completion": { "trait": "Clock", "success": "TICKED" } }).to_string())]
-    }
-
-    #[test]
-    fn browser_read_file_answers_the_base64_content_with_its_name_size_and_type() {
-        let (ok, _) = outcome(read_file(&[from_json(picked())]));
-        assert_eq!(ok, Some(json!({ "data": "AQIDBA==", "name": "kick.wav", "size": 4, "type": "audio/wav" })));
-    }
-
-    #[test]
-    fn control_browser_read_file_refuses_a_value_that_is_not_a_picked_file_as_invalid() {
-        let mut bad_size = picked();
-        bad_size["size"] = json!("big");
-        let mut no_content = picked();
-        no_content.as_object_mut().map(|fields| fields.remove("content"));
-        for args in [vec![], vec![from_json(picked()), from_json(picked())], vec![Value::string("kick.wav")], vec![from_json(no_content)], vec![from_json(bad_size)]] {
-            assert_eq!(outcome(read_file(&args)).1, Some("invalid"));
-        }
-    }
-
-    #[test]
-    fn control_browser_read_file_answers_unavailable_when_the_content_holds_no_bytes() {
-        let mut text = picked();
-        text["content"] = json!("plain text");
-        assert_eq!(outcome(read_file(&[from_json(text)])).1, Some("unavailable"));
-        let mut not_base64 = picked();
-        not_base64["content"] = json!("data:audio/wav;base64,AQ*DBA==");
-        assert_eq!(outcome(read_file(&[from_json(not_base64)])).1, Some("unavailable"));
     }
 
     fn picker_options(args: &[serde_json::Value]) -> Result<(bool, Vec<&'static str>), String> {

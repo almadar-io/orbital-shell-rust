@@ -448,14 +448,14 @@ mod composed_tests {
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
         let host = boot_app(schema, &app, &Default::default(), false, served(None)).unwrap();
-        assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::SERVED_STEP_BUDGET);
+        assert_eq!(host.kernel().config().step_budget(), orbital_core::runtime::config::SERVED_STEP_BUDGET);
     }
 
     #[test]
     fn control_a_command_line_boot_runs_under_the_command_line_budget() {
         let dir = lazy_files("command", true);
         let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
-        assert_eq!(host.kernel().config().step_budget, orbital_core::runtime::config::COMMAND_LINE_STEP_BUDGET);
+        assert_eq!(host.kernel().config().step_budget(), orbital_core::runtime::config::COMMAND_LINE_STEP_BUDGET);
     }
 
     #[test]

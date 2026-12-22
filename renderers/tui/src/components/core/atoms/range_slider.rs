@@ -32,7 +32,7 @@ impl PatternRenderer for RangeSliderRenderer {
         use ratatui::widgets::{Block, Borders, Gauge};
         let min = get_number_or(props, "min", 0.0);
         let max = get_number_or(props, "max", 100.0);
-        let value = get_number_or(props, "value", min);
+        let value = get_number_or(props, "value", 0.0);
         let ratio = ((value - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
         frame.render_widget(
             Gauge::default()

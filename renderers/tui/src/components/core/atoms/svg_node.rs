@@ -31,7 +31,7 @@ impl PatternRenderer for SvgNodeRenderer {
     ) {
         use ratatui::text::Line;
         use ratatui::widgets::Paragraph;
-        let r = get_number_or(props, "r", 16.0) as usize;
+        let r = get_number_or(props, "r", 6.0) as usize;
         let variant = get_string_or(props, "variant", "circle");
         let sym = match variant.as_str() {
             "square" | "rect" => "▪",

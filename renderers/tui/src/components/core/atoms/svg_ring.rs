@@ -31,7 +31,7 @@ impl PatternRenderer for SvgRingRenderer {
     ) {
         use ratatui::text::Line;
         use ratatui::widgets::Paragraph;
-        let r = get_number_or(props, "r", 30.0) as usize;
+        let r = get_number_or(props, "r", 40.0) as usize;
         let variant = get_string_or(props, "variant", "solid");
         let sym = if variant.contains("dashed") {
             "◌"

@@ -32,8 +32,8 @@ impl PatternRenderer for PositionedCanvasRenderer {
         use ratatui::text::{Line, Text};
         use ratatui::widgets::{Block, Borders, Paragraph};
         let items = get_array(props, "items");
-        let w = get_number_or(props, "width", 400.0) as i64;
-        let h = get_number_or(props, "height", 300.0) as i64;
+        let w = get_number_or(props, "width", 800.0) as i64;
+        let h = get_number_or(props, "height", 600.0) as i64;
         let mut lines = vec![Line::from(format!(
             "Canvas {}×{}  ({} items)",
             w,

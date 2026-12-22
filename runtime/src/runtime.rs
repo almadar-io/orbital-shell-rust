@@ -40,7 +40,7 @@ const MEMORY_SETTLE_PAYLOAD_BYTES: u64 = 1 << 20;
 pub use orbital_core::runtime::dispatch_trace::{TraceEffect, TraceEmit, TraceTransition};
 
 use orbital_core::effects::{DeliveryRecord, DispatchLog};
-use orbital_core::runtime::credentials::{credentials_with_rows, Credentials};
+use orbital_core::runtime::credentials::{credentials_with_rows, declared_credential_names, Credentials};
 use orbital_core::runtime::kernel::guest_hosting::GuestIntegrations;
 use orbital_core::runtime::native_host::NativeHost;
 use orbital_core::runtime::os_host::completion::{
@@ -70,8 +70,7 @@ use tokio::sync::broadcast;
 
 /// Ring buffer size for the `/api/events` live-broadcast channel. A lagging
 /// subscriber drops the oldest items rather than blocking dispatch (`broadcast_live`
-/// never awaits a slow reader) — mirrors the TS live-push channel's fire-and-forget
-/// fan-out (`Host.ts` `liveBroadcastSink`).
+/// never awaits a slow reader).
 // A streamed lesson pushes thousands of items in seconds while each one is stepped as its own delivery: the buffer holds a
 // whole burst so a session stream that falls behind catches up instead of skipping items.
 const LIVE_BROADCAST_CAPACITY: usize = 4096;
@@ -206,8 +205,8 @@ impl SelfSubstrate {
 }
 
 /// `host`'s live broadcast for the connection `client_id`, as `orb serve`'s `/api/events` carries it: an item goes to the
-/// stream when it would go to that connection (`LiveBroadcastItem::delivered_to`), a peer's row only when the identity bound to
-/// the `client_id` session (the anonymous viewer when none is) may read it, never the stream's own `client_id`'s.
+/// stream when it is addressed to that connection (`LiveBroadcastItem::addressed_to`), with only the rows the identity bound to
+/// the `client_id` session (the anonymous viewer when none is) may read.
 fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Option<String>) -> orbital_core::runtime::native_host::SubstrateSource {
     use orbital_core::runtime::os_host::completion::StreamPoll;
     if let Some(client) = client_id {
@@ -645,15 +644,15 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         Some(host_live_stream(&self.host, client_id, since))
     }
 
-    fn take_host_dispatches(&self) -> Vec<Value> {
+    fn take_host_dispatches(&self) -> Vec<Option<LiveBroadcastItem>> {
         let mut live = self.live.lock();
         let mut dispatches = Vec::new();
         loop {
             match live.try_recv() {
-                Ok(item) => dispatches.extend(item.host_item_value()),
+                Ok(item) => dispatches.push(Some(item)),
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     *live = live.resubscribe();
-                    dispatches.push(LiveBroadcastItem::host_resync());
+                    dispatches.push(None);
                 }
                 Err(_) => break,
             }
@@ -701,25 +700,18 @@ impl Default for HostConfig {
 
 impl From<HostConfig> for KernelConfig {
     fn from(config: HostConfig) -> Self {
-        Self {
-            environment: RuntimeEnvironment::Server,
-            max_entities_per_collection: config.max_entities_per_collection,
-            enable_event_history: config.enable_event_history,
-            max_event_history: config.max_event_history,
-            // A Server-env kernel never delegates (persist/fetch/call-service
-            // execute locally) — only a client-role kernel is configured with
-            // `runtime::server_leg::ServerLegCollector` (orbital-core B3/B4).
-            delegate: None,
-            service_handler: None,
-            substrate_handler: None,
-            clock: config.clock,
-            unit: None,
-            step_budget: config.role.step_budget(),
-            runtime_rows_in_kernel: config.runtime_rows_in_kernel,
-            test_hosts: false,
-            load_check: KernelConfig::default().load_check,
-            live_reconnect_window_ms: KernelConfig::default().live_reconnect_window_ms,
-        }
+        let mut kernel = KernelConfig::for_role(config.role);
+        kernel.environment = RuntimeEnvironment::Server;
+        kernel.max_entities_per_collection = config.max_entities_per_collection;
+        kernel.enable_event_history = config.enable_event_history;
+        kernel.max_event_history = config.max_event_history;
+        // A Server-env kernel never delegates (persist/fetch/call-service
+        // execute locally) — only a client-role kernel is configured with
+        // `runtime::server_leg::ServerLegCollector` (orbital-core B3/B4).
+        kernel.delegate = None;
+        kernel.clock = config.clock;
+        kernel.runtime_rows_in_kernel = config.runtime_rows_in_kernel;
+        kernel
     }
 }
 
@@ -1192,6 +1184,8 @@ pub struct Host {
     /// The one native host every dispatch's asks go to; rebuilt when a program registers, since its egress and grants change.
     host: Arc<RwLock<Arc<NativeHost>>>,
     secrets: Arc<Credentials>,
+    /// `false` for a guest opened with mocked integrations: no program it registers is handed a credential.
+    takes_env_credentials: bool,
     handles: Arc<OsHandles>,
     /// Orders a deferred completion after the dispatch that deferred its key, and after no other.
     sink: Arc<KernelCompletionSink>,
@@ -1345,6 +1339,15 @@ enum LegOf {
     Plain { targets: Vec<String>, event: String },
     /// One firing of a held tick, in the guest's program session.
     Tick { trait_name: String, tick: String },
+}
+
+/// Hands the store what this program instance's environment holds for the credential names `schema` declares.
+fn hand_in_credentials(secrets: &Credentials, handles: &OsHandles, schema: &orbital_core::OrbitalSchema) {
+    secrets.hand_in(
+        declared_credential_names(schema)
+            .into_iter()
+            .filter_map(|name| handles.env_value(&name).map(|value| (name, value))),
+    );
 }
 
 fn declare_persistence_capabilities(
@@ -1566,6 +1569,7 @@ impl Host {
             kernel,
             host,
             secrets,
+            takes_env_credentials: true,
             handles,
             sink,
             trace,
@@ -1590,15 +1594,14 @@ impl Host {
         shared
     }
 
-    /// Subscribe to the `/api/events` live-broadcast channel — one receiver per
-    /// connected client (`routes::live_events`).
-    pub fn subscribe_live(&self) -> broadcast::Receiver<LiveBroadcastItem> {
+    /// The raw live items, no viewer's rows judged: the guest host's feed, which the kernel judges.
+    fn subscribe_live(&self) -> broadcast::Receiver<LiveBroadcastItem> {
         self.live_tx.subscribe()
     }
 
     /// Fan an emitted event out to every OTHER connected `/api/events` client. A
     /// no-op when nobody is subscribed (`send` errors only on zero receivers, which
-    /// this ignores — mirrors the TS sink's fire-and-forget `liveBroadcastSink?.(...)`).
+    /// this ignores).
     pub fn broadcast_live(&self, item: LiveBroadcastItem) {
         live_send(&self.kernel, &self.live_tx, item);
     }
@@ -1631,6 +1634,7 @@ impl Host {
     /// This host answers every credential ask as not held: a guest opened with mocked integrations.
     fn holding_no_credentials(mut self) -> Self {
         self.secrets = Arc::new(Credentials::default());
+        self.takes_env_credentials = false;
         self.rebuild_native_host();
         self
     }
@@ -1639,9 +1643,13 @@ impl Host {
         self.declare_capabilities(&schema);
         self.handles.kv.name_program(&schema);
         self.kernel.set_os_anchors(self.handles.anchors.clone());
+        let name = schema.name.clone();
         self.kernel
             .register_schema(schema)
             .map_err(host_error)?;
+        if let (true, Some(registered)) = (self.takes_env_credentials, self.kernel.registered_schema(&name)) {
+            hand_in_credentials(&self.secrets, &self.handles, &registered);
+        }
         self.trace.version.fetch_add(1, Ordering::SeqCst);
         self.rebuild_native_host();
         Ok(())
@@ -1787,7 +1795,7 @@ impl Host {
     fn begin_leg_for(&self, posted: &Posted, payload: &Value, options: &ValueMap) -> Result<LegStart, LegFailure> {
         let LegAsk { orbital, request, caller, flags } = LegAsk::read(payload, options)?;
         let opened = posted.turn(&self.kernel).open_request(&orbital, &request, caller);
-        self.started_leg(opened, flags)
+        self.started_leg(opened, flags, request.client_id.as_deref())
     }
 
     /// [`Self::begin_leg`] once no end of the session it mounts is pending, handed to `then` with no thread waiting.
@@ -1797,15 +1805,16 @@ impl Host {
             Ok(asked) => asked,
             Err(refused) => return then(host, Err(refused)),
         };
+        let client = request.client_id.clone();
         self.kernel.open_request_later(orbital, request, caller, Box::new(move |opened| {
-            let started = host.started_leg(opened, flags);
+            let started = host.started_leg(opened, flags, client.as_deref());
             then(host, started)
         }));
     }
 
-    fn started_leg(&self, opened: Result<Opened, RequestFailure>, flags: LegFlags) -> Result<LegStart, LegFailure> {
+    fn started_leg(&self, opened: Result<Opened, RequestFailure>, flags: LegFlags, client: Option<&str>) -> Result<LegStart, LegFailure> {
         match opened.map_err(RequestFailure::into_parts)? {
-            Opened::Answered(answer) => self.respond_leg(&[], *answer, flags).map(LegStart::Answered),
+            Opened::Answered(answer) => self.respond_leg(&[], *answer, flags, client).map(LegStart::Answered),
             Opened::Run(open) => Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags }))),
         }
     }
@@ -1929,23 +1938,30 @@ impl Host {
             _ => begun.request.client_id.as_deref(),
         };
         self.broadcast_persisted(&response, client);
-        self.respond_leg(&outcomes, response, begun.flags)
+        self.respond_leg(&outcomes, response, begun.flags, begun.request.client_id.as_deref())
     }
 
     /// A leg's response as its options ask for it: stream items, the browser's client view (`wire`), and framed bytes
-    /// (`framed`).
-    fn respond_leg(&self, outcomes: &[(String, ProcessEventResult)], response: orbital_core::EventResponse, flags: LegFlags) -> Result<Value, LegFailure> {
+    /// (`framed`). A `wire` answer carries only the rows the viewer of `client` may read.
+    fn respond_leg(&self, outcomes: &[(String, ProcessEventResult)], response: orbital_core::EventResponse, flags: LegFlags, client: Option<&str>) -> Result<Value, LegFailure> {
+        if let Some(delta) = response.frames.as_ref() {
+            self.live_tx.send_all(self.kernel.live_direct_answered(delta));
+        }
+        let response = if flags.wire {
+            self.kernel.client_view_for(response, client).map_err(|e| leg_failure(e.to_string(), e.refusal()))?
+        } else {
+            response
+        };
         let items = if flags.stream {
             let mut items = stream_items(outcomes, &response);
             self.kernel.redact_stream_items(&mut items);
+            if flags.wire {
+                self.kernel.strip_stream_items(&mut items, client);
+            }
             Some(orbital_core::value_serialize::to_value(&items).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?)
         } else {
             None
         };
-        if let Some(delta) = response.frames.as_ref() {
-            self.live_tx.send_all(self.kernel.live_direct_answered(delta));
-        }
-        let response = if flags.wire { self.kernel.client_view(response) } else { response };
         if flags.framed {
             // The head travels in the body; only `rejections` rides beside it, for a status the dispatch atom answers.
             let (head, body) = self.kernel.framed_answer(response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
@@ -2075,8 +2091,13 @@ impl Host {
     pub fn set_lazy_source(&self, source: Arc<dyn orbital_core::runtime::LazySource>) {
         self.kernel.set_lazy_source(source);
         let persistence = self.persistence.clone();
+        // Weak: the credentials' token transport holds the kernel that holds this observer.
+        let secrets = self.takes_env_credentials.then(|| (Arc::downgrade(&self.secrets), Arc::downgrade(&self.handles)));
         self.kernel.on_lazy_loaded(Arc::new(move |kernel, schema| {
             declare_persistence_capabilities(kernel, persistence.as_ref(), schema);
+            if let Some((Some(secrets), Some(handles))) = secrets.as_ref().map(|(secrets, handles)| (secrets.upgrade(), handles.upgrade())) {
+                hand_in_credentials(&secrets, &handles, schema);
+            }
         }));
     }
 
@@ -3046,18 +3067,47 @@ mod tests {
         assert!(guest.kernel().program_turn().admit_request(Some("tab-a"), false, false).is_ok());
     }
 
+    /// A guest whose program declares the credentials `HOME` and `ORB_GUEST_ONLY_CREDENTIAL`.
     fn guest_opened_with_env(env: &[(String, Option<String>)]) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, env, false)
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, env, false);
+        let asks = |name: &str| serde_json::json!(["credential-status", { "credential": name, "scope": "app" }, { "emit": { "success": "DONE", "failure": "DONE" } }]);
+        let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Declaring", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Declaring",
+                "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Asks", "linkedEntity": "Doc", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "INIT", "name": "Init" }, { "key": "ASK", "name": "Ask" }, { "key": "DONE", "name": "Done" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT" },
+                        { "from": "idle", "to": "idle", "event": "ASK", "effects": [asks("HOME"), asks("ORB_GUEST_ONLY_CREDENTIAL")] },
+                        { "from": "idle", "to": "idle", "event": "DONE" }
+                    ]
+                } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Asks" }] }]
+            }]
+        }))
+        .unwrap();
+        guest.register(schema).unwrap();
+        guest
+    }
+
+    #[test]
+    fn a_guest_is_never_handed_an_environment_name_its_program_does_not_declare() {
+        let guest = guest_opened_with_env(&[("ORB_UNDECLARED_CREDENTIAL".to_string(), Some("leak".to_string()))]);
+        assert_eq!(guest.environment_of("ORB_UNDECLARED_CREDENTIAL").as_deref(), Some("leak"));
+        assert_eq!(guest.credential_of("ORB_UNDECLARED_CREDENTIAL").unwrap(), None);
     }
 
     fn guest_budget(role: KernelRole) -> u64 {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
         let config = HostConfig { role, ..HostConfig::default() };
         let host = Host::with_config(Arc::new(super::super::store::DriverAdapter::memory()), config);
-        assert_eq!(host.kernel().config().step_budget, role.step_budget(), "the host's kernel runs under its role's budget");
+        assert_eq!(host.kernel().config().step_budget(), role.step_budget(), "the host's kernel runs under its role's budget");
         let guests = HostGuests { substrate: None, unconnected_session_expiry: None, role };
-        guests.open(GuestIntegrations::Live, None, &[], false).kernel().config().step_budget
+        guests.open(GuestIntegrations::Live, None, &[], false).kernel().config().step_budget()
     }
 
     #[test]
@@ -4291,6 +4341,43 @@ mod tests {
         runtime.tick_pass(0, noon());
         assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
         items_of(&mut live, "NOTE_SAVED").into_iter().next().expect("the persisted push")
+    }
+
+    // G-ORBITAL-CORE-544: a peer is sent the persisted row's item, never a row its `@read` refuses.
+    #[test]
+    fn a_peers_live_item_loses_the_persisted_row_it_may_not_read_and_the_owners_keeps_it() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Clock",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Clock",
+                "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["=", "@entity.ownerId", "@user.id"], "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
+                "traits": [{
+                    "name": "Pulse", "linkedEntity": "Note",
+                    "emits": [{ "event": "NOTE_SAVED", "payloadSchema": [{ "name": "ownerId", "type": "string" }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
+                    "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["persist", "create", "Note", { "ownerId": "u1" }, { "emit": { "success": "NOTE_SAVED" } }]] }]
+                }]
+            }]
+        }))
+        .expect("the program parses");
+        runtime.register_schema(schema).unwrap();
+        sign_in(&runtime, "tab-own", "u1");
+        sign_in(&runtime, "tab-peer", "u2");
+        let mut owner = runtime.kernel.open_live_stream("tab-own", None).expect("the owner's stream opens");
+        let mut peer = runtime.kernel.open_live_stream("tab-peer", None).expect("the peer's stream opens");
+        runtime.tick_pass(0, noon());
+        assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
+        let saved = |stream: &mut orbital_core::runtime::kernel::LiveStream| loop {
+            let frame = stream.next(&runtime.kernel).expect("the viewer is judged").expect("the persisted item arrives");
+            if frame.item.event == "NOTE_SAVED" {
+                break frame.item;
+            }
+        };
+        let owner_of = |item: LiveBroadcastItem| item.payload.as_ref().and_then(|payload| payload.get("ownerId")).and_then(Value::as_str).map(str::to_string);
+        assert_eq!(owner_of(saved(&mut peer)), None);
+        assert_eq!(owner_of(saved(&mut owner)).as_deref(), Some("u1"), "control: the owner's tab is sent the row");
     }
 
     #[test]
@@ -5668,14 +5755,27 @@ mod tests {
         live_send(&host.kernel, &host.live_tx, LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string())));
         let taken = guest.take_host_dispatches();
         assert_eq!(taken.len(), 2, "the host-run dispatch and the pushed emit: {taken:?}");
-        let json = orbital_core::json_value::value_to_json(&taken[0]);
+        let written: Vec<Value> = taken.iter().flatten().filter_map(LiveBroadcastItem::host_item_value).collect();
+        let json = orbital_core::json_value::value_to_json(&written[0]);
         assert_eq!(json["kind"], "dispatch");
-        let pushed = orbital_core::json_value::value_to_json(&taken[1]);
+        let pushed = orbital_core::json_value::value_to_json(&written[1]);
         assert_eq!((pushed["kind"].as_str(), pushed["target"].as_str(), pushed["clientId"].as_str(), pushed["emitted"]["event"].as_str()), (Some("push"), Some("origin"), Some("viewer-1"), Some("ITEM")));
         assert_eq!((json["clientId"].as_str(), json["orbitalName"].as_str()), (Some("viewer-1"), Some("Desk")));
         assert_eq!(json["request"]["targetTrait"], "Stage");
         assert_eq!(json["request"]["event"], "ARTIFACT_OPENED");
         assert!(guest.take_host_dispatches().is_empty(), "each is handed once");
+    }
+
+    #[test]
+    fn a_guest_feed_that_fell_behind_hands_a_gap_and_then_the_items_made_after_it() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost;
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let guest = GuestOf { host: host.clone(), live: Mutex::new(host.subscribe_live()) };
+        let item = || LiveBroadcastItem::call_message("ITEM".to_string(), Value::Null, "Feed".to_string(), Some("viewer-1".to_string()));
+        host.live_tx.send_all((0..LIVE_BROADCAST_CAPACITY + 8).map(|_| item()).collect());
+        assert!(matches!(guest.take_host_dispatches().as_slice(), [None]), "the backlog is a gap, never a partial feed");
+        host.live_tx.send_all(vec![item()]);
+        assert!(matches!(guest.take_host_dispatches().as_slice(), [Some(_)]), "control: a reader that keeps up is handed the item");
     }
 
     /// A keyed `call-service` to a service no provider answers fails on its failure route; it never leaves the asking
@@ -9249,9 +9349,11 @@ mod tests {
         use orbital_core::runtime::secret_source::SecretSource;
         let mocked = Host::new(Arc::new(DriverAdapter::memory())).holding_no_credentials();
         assert_eq!(mocked.credentials().secret_of("PATH", None).ok().flatten(), None);
+        let live = Host::new(Arc::new(DriverAdapter::memory()));
+        live.register_schema(serde_json::from_value(guest_with_secrets_and_a_refused_read()).unwrap()).unwrap();
         assert!(
-            Host::new(Arc::new(DriverAdapter::memory())).credentials().secret_of("PATH", None).ok().flatten().is_some(),
-            "control: a live guest host reads the opener's environment"
+            live.credentials().secret_of("PATH", None).ok().flatten().is_some(),
+            "control: a live guest host is handed the names its program declares"
         );
     }
 
@@ -9783,8 +9885,8 @@ mod tests {
         assert!(answer["emittedEvents"].as_array().is_none_or(|e| e.iter().all(|e| e["event"] != "SEEN")), "the read is deferred: {answer}");
         let items = items_of(&mut live, "READ_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
+        assert!(items[0].addressed_to(Some("tab-1")));
+        assert!(!items[0].addressed_to(Some("tab-2")), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Reader");
@@ -9981,8 +10083,8 @@ mod tests {
         let (_runtime, mut live) = tool_painter_asked_by(Some("tab-1"));
         let items = items_of(&mut live, "SHOW");
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
+        assert!(items[0].addressed_to(Some("tab-1")));
+        assert!(!items[0].addressed_to(Some("tab-2")), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["type"], "dispatch");
         assert_eq!(frame["orbitalName"], "Desk");
@@ -10325,8 +10427,8 @@ mod tests {
     fn a_tool_dispatched_from_a_completion_still_completes_on_the_asking_tab() {
         let items = later_event_asked_by(Some("tab-1"), "LATE_DONE");
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
+        assert!(items[0].addressed_to(Some("tab-1")));
+        assert!(!items[0].addressed_to(Some("tab-2")), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("painted two hops later"), "{frame}");
     }
@@ -10340,8 +10442,8 @@ mod tests {
     fn what_a_tool_dispatch_defers_completes_on_the_asking_tab() {
         let items = later_read_asked_by(Some("tab-1"));
         assert_eq!(items.len(), 1, "{items:?}");
-        assert!(items[0].delivered_to(Some("tab-1"), |_| Ok::<bool, String>(false)).unwrap());
-        assert!(!items[0].delivered_to(Some("tab-2"), |_| Ok::<bool, String>(true)).unwrap(), "control: another tab does not get it");
+        assert!(items[0].addressed_to(Some("tab-1")));
+        assert!(!items[0].addressed_to(Some("tab-2")), "control: another tab does not get it");
         let frame = serde_json::to_value(items[0].frame_value().unwrap()).unwrap();
         assert_eq!(frame["response"]["states"]["Panel"], "shown", "{frame}");
         assert!(frame["response"]["clientEffectsByTrait"].to_string().contains("read after the tool"), "the tab is sent what the completion painted: {frame}");

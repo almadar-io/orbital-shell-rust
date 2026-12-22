@@ -34,7 +34,7 @@ impl PatternRenderer for MapViewRenderer {
         use ratatui::widgets::{Block, Borders, Paragraph};
         let lat = get_number_or(props, "centerLat", 0.0);
         let lng = get_number_or(props, "centerLng", 0.0);
-        let zoom = get_number_or(props, "zoom", 10.0);
+        let zoom = get_number_or(props, "zoom", 13.0);
         let markers = get_array(props, "markers");
         let mut lines = vec![
             Line::from(format!("Map  {:.4},{:.4}  z{:.0}", lat, lng, zoom))
