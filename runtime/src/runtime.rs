@@ -194,10 +194,7 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
             Err(broadcast::error::TryRecvError::Empty) => return StreamPoll::Waiting,
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
                 receiver = receiver.resubscribe();
-                return match runtime.kernel.live_resync_value() {
-                    Ok(value) => StreamPoll::Item(value),
-                    Err(error) => StreamPoll::Failed(error.to_string()),
-                };
+                return StreamPoll::Item(runtime.kernel.live_resync_value());
             }
             Err(broadcast::error::TryRecvError::Closed) => return StreamPoll::Ended,
         };
@@ -206,10 +203,7 @@ fn host_live_stream(runtime: &Arc<Host>, client_id: Option<String>, since: Optio
             turn.session_viewer().is_ok_and(|viewer| runtime.live_item_visible_to(item, &viewer))
         };
         if item.delivered_to(client_id.as_deref(), readable) {
-            return match runtime.kernel.live_stream_value(&item) {
-                Ok(value) => StreamPoll::Item(value),
-                Err(error) => StreamPoll::Failed(error.to_string()),
-            };
+            return StreamPoll::Item(runtime.kernel.live_stream_value(&item));
         }
     })
 }
@@ -224,10 +218,7 @@ fn client_live_stream(runtime: &Arc<Host>, client: String, since: Option<String>
     Box::new(move || {
         let Some(runtime) = host.upgrade() else { return StreamPoll::Ended };
         match stream.next(&runtime.kernel) {
-            Some(frame) => match frame.value(runtime.kernel.clock_now()) {
-                Ok(value) => StreamPoll::Item(value),
-                Err(error) => StreamPoll::Failed(error.to_string()),
-            },
+            Some(frame) => StreamPoll::Item(frame.value(stream.client(), runtime.kernel.clock_now())),
             None => StreamPoll::Waiting,
         }
     })
@@ -816,19 +807,12 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     fn take_host_dispatches(&self) -> Vec<Value> {
         let mut live = self.live.lock();
         let mut dispatches = Vec::new();
-        let resync = || record([("kind", Value::from("resync")), ("type", Value::from("resync"))]);
         loop {
             match live.try_recv() {
-                Ok(item) => match item.host_item_value() {
-                    Ok(value) => dispatches.extend(value),
-                    Err(error) => {
-                        tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, event = %item.event, %error, "live item not serialized; the client reseeds");
-                        dispatches.push(resync());
-                    }
-                },
+                Ok(item) => dispatches.extend(item.host_item_value()),
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     *live = live.resubscribe();
-                    dispatches.push(resync());
+                    dispatches.push(LiveBroadcastItem::host_resync());
                 }
                 Err(_) => break,
             }
@@ -9593,7 +9577,7 @@ mod tests {
         let mut seen = Vec::new();
         while std::time::Instant::now() < deadline {
             match stream.next(&runtime.kernel) {
-                Some(frame) => seen.push(serde_json::to_value(frame.value(0.0).unwrap()).unwrap()),
+                Some(frame) => seen.push(serde_json::to_value(frame.value(stream.client(), 0.0)).unwrap()),
                 None if seen.iter().any(|f| f["data"]["type"] == "dispatch" || f["type"] == "dispatch") => break,
                 None => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
