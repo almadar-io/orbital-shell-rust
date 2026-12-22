@@ -661,8 +661,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         dispatches
     }
 
-    fn due(&self, due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)>) {
-        for (trait_name, tick) in self.host.hold_for_lolo(due) {
+    fn due(&self, due: Vec<orbital_core::TickRef>) {
+        for orbital_core::TickRef { trait_name, tick } in self.host.hold_for_lolo(due) {
             self.host.kernel.send_due_tick(&trait_name, &tick);
         }
     }
@@ -1690,7 +1690,7 @@ impl Host {
         let posted_ticks: Vec<_> = self
             .due_ticks(now_ms, calendar)
             .into_iter()
-            .filter_map(|(trait_name, tick)| self.kernel.post_fired_tick(&trait_name, &tick, None).1.map(|reply| (trait_name, tick, reply)))
+            .filter_map(|orbital_core::TickRef { trait_name, tick }| self.kernel.post_fired_tick(&trait_name, &tick, None).1.map(|reply| (trait_name, tick, reply)))
             .collect();
         for (trait_name, tick, reply) in posted_ticks {
             match reply.wait() {
@@ -1707,14 +1707,14 @@ impl Host {
 
     /// The ticks the kernel's clock has due at `now_ms` ([`RuntimeKernel::due_ticks_at`]); none while a `.lolo` kernel runs
     /// this host's ticks, which holds each that runs instead.
-    fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)> {
+    fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<orbital_core::TickRef> {
         self.hold_for_lolo(self.kernel.due_ticks_at(now_ms, || calendar))
     }
 
     /// The ticks of `due` no `.lolo` kernel holds: while one runs this host's ticks it holds each instead.
-    fn hold_for_lolo(&self, due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)>) -> Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)> {
+    fn hold_for_lolo(&self, due: Vec<orbital_core::TickRef>) -> Vec<orbital_core::TickRef> {
         use orbital_core::runtime::kernel::owners::OwnerRunner as _;
-        due.into_iter().filter(|(trait_name, tick)| !self.sink.hold_due_tick_for_driver(trait_name, tick)).collect()
+        due.into_iter().filter(|due| !self.sink.hold_due_tick_for_driver(&due.trait_name, &due.tick)).collect()
     }
 
     /// A `program/inputs` asked of this host. The kernel's own `{ trace: n }` ask answers the last `n` traced dispatch
@@ -3027,7 +3027,7 @@ mod tests {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
         let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, &[], false);
         // The guest's kernel keeps its own clock, which wakes at the quiet session's expiry (EXEC-DIST-9).
-        guest.kernel().keep_guest_clock(Arc::new(|_due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)>| {}));
+        guest.kernel().keep_guest_clock(Arc::new(|_due: Vec<orbital_core::TickRef>| {}));
         drop(guest.kernel().program_turn().admit_request(Some("tab-a"), true, false).expect("a mount sets a fresh session up"));
         std::thread::sleep(std::time::Duration::from_millis(60));
         guest
@@ -4323,7 +4323,7 @@ mod tests {
         runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
         runtime.tap_completions();
         for now in [0, 1000] {
-            for (trait_name, tick) in runtime.due_ticks(now, noon()) {
+            for orbital_core::TickRef { trait_name, tick } in runtime.due_ticks(now, noon()) {
                 runtime.kernel.send_due_tick(&trait_name, &tick);
             }
         }
@@ -4397,6 +4397,10 @@ mod tests {
     }
 
     impl orbital_core::effects::executor::PersistenceHandler for DiskFailsOnUpdate {
+        fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a orbital_core::BindingContext) -> Result<std::borrow::Cow<'a, orbital_core::BindingContext>, orbital_core::runtime::entity_access::ReadFault> {
+            Ok(orbital_core::runtime::entity_access::without_memberships(directives, ctx))
+        }
+
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             self.creates.fetch_add(1, Ordering::SeqCst);
             self.rows.create(entity_type, data)
@@ -6778,7 +6782,7 @@ mod tests {
         host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         guest.drive_by_lolo().unwrap();
-        let due: Vec<(orbital_core::Shared<String>, orbital_core::Shared<String>)> = vec![("Pulse".into(), "beat".into())];
+        let due = vec![orbital_core::TickRef { trait_name: "Pulse".into(), tick: "beat".into() }];
         guest.due(due.clone());
         guest.due(due);
         assert!(!host.kernel.owner_work_in_flight(), "nothing was sent to the guest kernel");

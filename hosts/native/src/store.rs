@@ -100,6 +100,10 @@ impl DriverAdapter {
 }
 
 impl PersistenceHandler for DriverAdapter {
+    fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a orbital_core::BindingContext) -> Result<std::borrow::Cow<'a, orbital_core::BindingContext>, orbital_core::runtime::entity_access::ReadFault> {
+        Ok(orbital_core::runtime::entity_access::without_memberships(directives, ctx))
+    }
+
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
         self.source.create(entity_type, data)
     }
