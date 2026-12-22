@@ -442,7 +442,7 @@ mod rows_by_reference {
             total: 3,
             query: Default::default(),
         };
-        let data = serde_json::to_value(row_set_marker(&reference)).unwrap();
+        let data = serde_json::to_value(row_set_marker(&reference).expect("a readable reference")).unwrap();
         app.send_event(
             "LISTED",
             serde_json::from_value(json!({ "data": data, "totalCount": 3 })).unwrap(),
