@@ -514,7 +514,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn drive_by_lolo(&self) -> Result<(), String> {
         self.host.sink.park_completions();
-        let _replaced = std::mem::replace(&mut *self.host.lolo_ticks.lock(), Some(DispatchOutcomes::new()));
+        let _replaced = self.host.lolo_ticks.lock().replace(DispatchOutcomes::new());
         Ok(())
     }
 
@@ -845,7 +845,7 @@ impl LegAsk {
             }
         };
         let flags = LegFlags { wire: flag("wire")?, stream: flag("stream")?, framed: flag("framed")? };
-        let request = orbital_core::EventRequest::from_dispatch(orbital_core::json_value::value_to_json(payload), &json)
+        let request = orbital_core::EventRequest::from_dispatch(orbital_core::json_value::value_to_json(payload), json)
             .map_err(|message| leg_failure(message, Refusal::INVALID_REQUEST))?;
         let Some(orbital) = text("orbital") else {
             return Err(leg_failure("program/dispatch: an event request names its orbital".to_string(), Refusal::INVALID_REQUEST));
@@ -1395,7 +1395,7 @@ fn begin_held_run(host: &Arc<Host>, run: &str) -> Result<Value, orbital_core::ef
         ("key", Value::from(orbital_core::runtime::resumable::program_call_key(&parked.key))),
     ]);
     let leg = format!("leg-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
-    host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Completion(parked)));
+    host.legs.lock().insert(leg.clone(), OpenLeg::new(LegOf::Completion(Box::new(parked))));
     Ok(record([("leg", Value::from(leg)), ("run", described), ("states", strings_record(states))]))
 }
 
@@ -1449,7 +1449,7 @@ fn open_request_leg(host: &Arc<Host>, started: LegStart) -> Result<Value, orbita
 /// What a `.lolo` leg answers: a viewer's events request, or a completion the guest's sink held for the kernel.
 enum LegOf {
     Request(Box<LegBegun>),
-    Completion(orbital_core::runtime::os_host::completion::ParkedCompletion),
+    Completion(Box<orbital_core::runtime::os_host::completion::ParkedCompletion>),
     /// A plain guest dispatch of `event` to each of `targets`, in the guest's program session.
     Plain { targets: Vec<String>, event: String },
     /// One firing of a held tick, in the guest's program session.
@@ -1467,9 +1467,7 @@ fn declare_persistence_capabilities(
         return;
     }
     for orbital in &schema.orbitals {
-        let entities =
-            std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten());
-        for entity in entities {
+        for entity in orbital.entity_refs() {
             let orbital_core::EntityRef::Inline(def) = entity else {
                 continue;
             };
@@ -1483,11 +1481,21 @@ fn declare_persistence_capabilities(
     }
 }
 
+/// Handed the host and the leg's start once [`Host::begin_leg_once_ended`] has it.
+type LegThen = Box<dyn FnOnce(Arc<Host>, Result<LegStart, LegFailure>) + Send>;
+
+/// A refused `program/resolve-rows`: the message, and the refusal code and status when one applies.
+type ResolveRowsRefusal = (String, Option<(&'static str, u16)>);
+
+/// How an inbound delivery waits for its answer; `drive_ticks` false for a guest whose host drives its ticks.
+struct InboundHold {
+    timeout: Option<std::time::Duration>,
+    drive_ticks: bool,
+}
+
 /// The host's error for a kernel refusal.
 fn host_error(e: KernelError) -> HostError {
-    match e {
-        e => HostError::Refused { message: e.to_string(), refusal: e.refusal(), kind: e.failure() },
-    }
+    HostError::Refused { message: e.to_string(), refusal: e.refusal(), kind: e.failure() }
 }
 
 impl Host {
@@ -1863,7 +1871,7 @@ impl Host {
     fn inbound_answer_for(&self, posted: &Posted, ask: &ValueMap) -> Result<Value, String> {
         let InboundAsk { name, headers, body, session } = InboundAsk::read(ask)?;
         let headers = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        Ok(inbound_answer_value(self.deliver_inbound_waiting(posted, &name, headers, &body, None, false, session.as_deref())))
+        Ok(inbound_answer_value(self.deliver_inbound_waiting(posted, &name, headers, &body, InboundHold { timeout: None, drive_ticks: false }, session.as_deref())))
     }
 
     /// A `program/dispatch` event request (owner, 2026-10-21): each option goes onto the seam the events and inputs
@@ -1902,7 +1910,7 @@ impl Host {
     }
 
     /// [`Self::begin_leg`] once no end of the session it mounts is pending, handed to `then` with no thread waiting.
-    fn begin_leg_once_ended(self: &Arc<Self>, payload: &Value, options: &ValueMap, then: Box<dyn FnOnce(Arc<Self>, Result<LegStart, LegFailure>) + Send>) {
+    fn begin_leg_once_ended(self: &Arc<Self>, payload: &Value, options: &ValueMap, then: LegThen) {
         let host = Arc::clone(self);
         let LegAsk { orbital, request, caller, flags } = match LegAsk::read(payload, options) {
             Ok(asked) => asked,
@@ -2077,7 +2085,7 @@ impl Host {
 
     /// `program/resolve-rows`: a row-set reference resolved for the identity bound to the asking session, `@read`
     /// applied inside the kernel's one resolver; answered `{ rows, total }`.
-    fn resolve_rows_answer(&self, posted: &Posted, args: &[Value]) -> Result<Value, (String, Option<(&'static str, u16)>)> {
+    fn resolve_rows_answer(&self, posted: &Posted, args: &[Value]) -> Result<Value, ResolveRowsRefusal> {
         let turn = posted.turn(&self.kernel);
         let (reference, options) = match args {
             [reference] => (reference, None),
@@ -2315,10 +2323,10 @@ impl Host {
         raw_body: &str,
         timeout: Option<std::time::Duration>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
-        self.deliver_inbound_waiting(&Posted::default(), name, headers, raw_body, timeout, true, None)
+        self.deliver_inbound_waiting(&Posted::default(), name, headers, raw_body, InboundHold { timeout, drive_ticks: true }, None)
     }
 
-    /// [`Self::deliver_inbound_awaiting`] asked inside the work of `posted`; `drive_ticks` false for a guest whose host drives its ticks,
+    /// [`Self::deliver_inbound_awaiting`] asked inside the work of `posted`; `hold.drive_ticks` false for a guest whose host drives its ticks,
     /// which waits only on work the delivery caused.
     fn deliver_inbound_waiting<'a>(
         &self,
@@ -2326,10 +2334,10 @@ impl Host {
         name: &str,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         raw_body: &str,
-        timeout: Option<std::time::Duration>,
-        drive_ticks: bool,
+        hold: InboundHold,
         session: Option<&str>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
+        let InboundHold { timeout, drive_ticks } = hold;
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
             Err(refused) => return refused,
@@ -2559,7 +2567,7 @@ impl Host {
 
     /// Start recording the completions this host delivers; [`Self::take_completions`] returns and stops the record.
     pub fn tap_completions(&self) {
-        let _replaced = std::mem::replace(&mut *self.completion_tap.lock(), Some(Vec::new()));
+        let _replaced = self.completion_tap.lock().replace(Vec::new());
     }
 
     /// The completions delivered since the last drain, in delivery order, recording on.
@@ -2658,7 +2666,6 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the leg begins or is refused")
         }
     }
-    use orbital_core::runtime::kernel::TurnSteps;
 
     /// What the opener does once it has presented.
     enum Then {
@@ -3396,13 +3403,36 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the guest's dispatch ended").expect("the guest's dispatch succeeded")
     }
 
+    /// `event` posted through the kernel's door and waited for.
+    fn posted(kernel: &RuntimeKernel, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> DispatchOutcomes {
+        let start = orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, None);
+        let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(None, None, start);
+        let dispatch = match row {
+            Some(row) => dispatch.addressed_to(trait_name, row),
+            None => dispatch,
+        };
+        kernel.program_turn().post_dispatch(dispatch, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().unwrap()
+    }
+
+    struct RowAnswers(Arc<orbital_core::runtime::entity_source::InMemoryEntityCache>);
+
+    impl orbital_core::runtime::os_host::completion::CompletionAnswerer for RowAnswers {
+        fn answer(&self, _: &orbital_core::runtime::kernel::Answering, request: &IoRequest) -> orbital_core::runtime::resumable::IoAnswer {
+            orbital_core::runtime::resumable::BlockingHost { source: self.0.as_ref(), service: None, substrate: None }.answer(request)
+        }
+
+        fn start_later(&self, _: &RuntimeKernel, ask: &orbital_core::runtime::kernel::Answering, request: &IoRequest, done: orbital_core::runtime::resumable::LaterDone) {
+            done(self.answer(ask, request));
+        }
+    }
+
     /// The same two dispatches on a kernel no host serves owners for: each run in place.
     fn keyed_guest_unserved() -> Vec<Vec<(String, String, String)>> {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(orbital_core::runtime::entity_source::InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
         kernel.register_schema(keyed_guest_program()).unwrap();
         vec![
-            executed_steps(&kernel.program_turn().dispatch("Sender", None, "SEND_TOUCH", key_payload("g1")).unwrap()),
-            executed_steps(&kernel.program_turn().dispatch("Line", Some("g1"), "TOUCH", key_payload("g1")).unwrap()),
+            executed_steps(&posted(&kernel, "Sender", None, "SEND_TOUCH", key_payload("g1"))),
+            executed_steps(&posted(&kernel, "Line", Some("g1"), "TOUCH", key_payload("g1"))),
         ]
     }
 
@@ -3441,14 +3471,18 @@ mod tests {
 
     /// The same isolated steps on a kernel no host serves owners for.
     fn keyed_guest_steps_unserved() -> Vec<Vec<(String, String, String)>> {
+        use orbital_core::runtime::os_host::completion::OsCompletionSink as _;
         let rows = Arc::new(orbital_core::runtime::entity_source::InMemoryEntityCache::new());
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&rows) as Arc<dyn EntitySource>, KernelConfig::default());
         kernel.register_schema(keyed_guest_program()).unwrap();
-        // A bare kernel asks its host for the rows its steps read: answered from the same store, as a blocking host does.
-        let answer = |request: &IoRequest| orbital_core::runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request);
+        // A bare kernel asks its host for the rows its steps read: answered from the same store on the calling thread.
+        let done = Arc::new(|_: &_, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, orbital_core::runtime::resumable::DispatchError>| {});
+        let sink = Arc::new(orbital_core::runtime::os_host::completion::KernelCompletionSink::new(Arc::clone(&kernel), Arc::new(RowAnswers(Arc::clone(&rows))), done).on_calling_thread());
+        Arc::clone(&sink).attached();
         let step = |trait_name: &str, row: Option<&str>, event: &str| {
-            let progress = kernel.program_turn().start_isolated_step(trait_name, row, event, key_payload("g1"), None, None).unwrap();
-            executed_steps(&orbital_core::runtime::resumable::drive_blocking(&kernel, progress, &answer).unwrap())
+            let start = orbital_core::runtime::kernel::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), key_payload("g1"), None, None);
+            let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(None, None, start);
+            executed_steps(&kernel.program_turn().post_dispatch(dispatch, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().unwrap())
         };
         vec![step("Sender", None, "SEND_TOUCH"), step("Line", Some("g1"), "TOUCH")]
     }
@@ -3592,7 +3626,9 @@ mod tests {
         let token = format!("{header}.{}.", orbital_core::codec::base64url_encode(claims.to_string().as_bytes()));
         let payload: Value = serde_json::from_value(serde_json::json!({ "token": token })).unwrap();
         let turn = runtime.kernel.host_turn(Some(client));
-        turn.dispatch("TestSigner", None, "SIGN_IN", payload).expect("the sign-in dispatches");
+        let start = orbital_core::runtime::kernel::viewer_dispatch::event_start("TestSigner".to_string(), None, "SIGN_IN".to_string(), payload, None, None, None);
+        let dispatch = orbital_core::runtime::kernel::viewer_dispatch::ViewerDispatch::new(None, None, start);
+        turn.post_dispatch(dispatch, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().expect("the sign-in dispatches");
     }
 
     /// `options` with its `viewer` replaced by what now makes one: the session `clientId` names (else `viewer-<id>`) is
@@ -4268,11 +4304,24 @@ mod tests {
         runtime.register_schema(serde_json::from_value(schema).unwrap()).unwrap();
         let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         trace_poll(&mut source);
-        let delayed = runtime.kernel.program_turn().start_dispatch("Watch", Some("A"), "NOOP", Value::Null, None, None);
-        assert!(matches!(&delayed, Ok(orbital_core::runtime::resumable::Progress::Done(_))), "NOOP must complete before another dispatch starts");
-        runtime.dispatch(None, "Watch", "B", "NOOP", Value::Null).unwrap();
-        runtime.finish(|| delayed).unwrap();
+        let (stepped, has_stepped) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let start = orbital_core::runtime::kernel::viewer_dispatch::event_start("Watch".to_string(), Some("A".to_string()), "NOOP".to_string(), Value::Null, None, None, None);
+        let host = Arc::clone(&runtime);
+        let delayed = std::thread::spawn(move || {
+            let held = Box::new(move |turn: &orbital_core::runtime::kernel::Turn<'_>| {
+                let progress = start(turn);
+                stepped.send(matches!(&progress, Ok(orbital_core::runtime::resumable::Progress::Done(_)))).unwrap();
+                released.recv_timeout(std::time::Duration::from_secs(30)).expect("the finish is released");
+                progress
+            });
+            host.finish_sent(held, &Posted::default()).map(|_| ()).map_err(|e| e.to_string())
+        });
+        assert!(has_stepped.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "NOOP must complete before its finish");
         let first = trace_poll(&mut source);
+        release.send(()).unwrap();
+        delayed.join().unwrap().unwrap();
+        runtime.dispatch(None, "Watch", "B", "NOOP", Value::Null).unwrap();
         let second = trace_poll(&mut source);
         assert_eq!(first["dispatch"]["seq"].as_f64(), Some(0.0));
         assert_eq!(second["dispatch"]["seq"].as_f64(), Some(1.0));
@@ -6668,8 +6717,8 @@ mod tests {
     fn a_leg_of_an_ended_session_is_closed_and_a_live_ones_stays() {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
-        host.legs.lock().insert("leg-1".to_string(), OpenLeg::new(LegOf::Completion(held_completion_for(&host, "ana"))));
-        host.legs.lock().insert("leg-2".to_string(), OpenLeg::new(LegOf::Completion(held_completion_for(&host, "ben"))));
+        host.legs.lock().insert("leg-1".to_string(), OpenLeg::new(LegOf::Completion(Box::new(held_completion_for(&host, "ana")))));
+        host.legs.lock().insert("leg-2".to_string(), OpenLeg::new(LegOf::Completion(Box::new(held_completion_for(&host, "ben")))));
         host.tap_completions();
         host.legs.lock().insert("leg-3".to_string(), OpenLeg::new(LegOf::Plain { targets: Vec::new(), event: "GO".to_string() }));
         host.kernel.free_session("ana");
@@ -6941,8 +6990,8 @@ mod tests {
     fn edge_settling_a_leg_whose_steps_asked_nothing_answers_no_runs_at_once() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let (guest, _host, id) = begun_tick_leg();
-        let settled = orbital_core::json_value::value_to_json(&settled(&guest, &id).unwrap());
-        assert_eq!(settled["runs"], serde_json::json!([]), "{settled}");
+        let answer = orbital_core::json_value::value_to_json(&settled(&guest, &id).unwrap());
+        assert_eq!(answer["runs"], serde_json::json!([]), "{answer}");
         assert!(settled(&guest, "leg-none").is_err(), "control: no open leg, no settle");
     }
 
@@ -8599,7 +8648,7 @@ mod tests {
         runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest, "token": token })).unwrap()).unwrap();
         let handle = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
         for _ in 0..25 {
-            let _ = runtime.kernel.program_turn().guest_tick_pass(&handle);
+            let _ = runtime.kernel.guest_live_pass(&handle);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         runtime.dispatch(None, "Opener", "default", "NAV", serde_json::from_value(serde_json::json!({})).unwrap()).unwrap();
@@ -8711,7 +8760,7 @@ mod tests {
         let handle = entity["guest"].as_str().unwrap_or_default().to_string();
         let mut seen = Vec::new();
         for _ in 0..100 {
-            if let Ok(orbital_core::runtime::kernel::GuestTicks::Painted(answer)) = runtime.kernel.program_turn().guest_tick_pass(&handle) {
+            if let Ok(orbital_core::runtime::kernel::GuestTicks::Painted(answer)) = runtime.kernel.guest_live_pass(&handle) {
                 let answer = serde_json::to_value(&answer).unwrap();
                 for emitted in answer["emitted"].as_array().cloned().unwrap_or_default() {
                     seen.push(emitted["event"].as_str().unwrap_or_default().to_string());
@@ -9151,7 +9200,7 @@ mod tests {
         let handle = entity["guest"].as_str().unwrap_or_default().to_string();
         let mut seen = Vec::new();
         for _ in 0..100 {
-            if let Ok(orbital_core::runtime::kernel::GuestTicks::Painted(answer)) = runtime.kernel.program_turn().guest_tick_pass(&handle) {
+            if let Ok(orbital_core::runtime::kernel::GuestTicks::Painted(answer)) = runtime.kernel.guest_live_pass(&handle) {
                 seen.extend(serde_json::to_value(&answer).unwrap()["emitted"].as_array().cloned().unwrap_or_default());
             }
             if !seen.is_empty() {

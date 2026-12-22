@@ -23,6 +23,7 @@ pub mod probe_target;
 mod ios_host_patches;
 pub mod styles;
 pub mod tw_merge;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub(crate) mod timer;
 #[path = "../../../runtime/dioxus/src/shell.rs"]
 pub mod shell;

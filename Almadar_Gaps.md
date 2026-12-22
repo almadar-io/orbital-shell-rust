@@ -7,7 +7,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-SHELL-RUST-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-SHELL-RUST-101`
+Next code: `G-ORBITAL-SHELL-RUST-102`
 
 - **G-ORBITAL-SHELL-RUST-096** [architectural] — The Rust shell reads a failure as empty (EXEC-BOUND-2; same family as 089). Occurrences in `runtime/src/runtime.rs` (lines as of 2026-12-22): 233, a failed viewer read (`session_viewer().is_ok_and`) silently drops a live item, so the visibility check in core `kernel/live.rs` must return a `Result` the stream reports; 246, `open_live_stream` answering `None` (a refusal) becomes a clean `Ended` stream, so `open_live_stream` must return a `Result` carrying the refusal; 720, `tick_pass` drops failed completions (`outcomes.ok()`), so the guest tick pass in core `kernel/guests.rs` must carry the failures; 1211, `clear()` discards every `delete_all` error, so rows a caller believes deleted can remain, and `EntitySource::clear` must return `Result`; 1558, a credential-store failure is stored and the host carries on with environment credentials, so core `credentials_with_rows` must return the failure instead of a usable partial set. Owner: orbital-shell-rust `runtime/src/runtime.rs` with orbital-core. Reproduce: make the named read or delete fail and observe an empty or successful answer. Prevention rung: (1) types: each core signature returns `Result`.
   Severity: medium.
@@ -109,5 +109,10 @@ Next code: `G-ORBITAL-SHELL-RUST-101`
 - **G-ORBITAL-SHELL-RUST-100** [architectural] — The client kernel is never told that a host failed to keep or delete what it asked for: `PortKeeper::keep_identity`/`keep_locale`/`keep_trails` (orbital-core `client/client_kernel/port_driver.rs`) return nothing, so `KeychainKept` (`hosts/desktop/dioxus/src/sign_in.rs`) and `FileKept` only log. At sign-out a refused keychain delete leaves the identity on the machine while the app shows signed out. Fix: `keep_*` return `Result` and the driver posts the raw failure as a client input (none exists: `Kept { unread }` is about reading), the kernel answers it as a failure. Owner: orbital-core client kernel with orbital-shell-rust. Owner 2026-12-22: log only for now (the failures are logged at error level), no new client input. Reproduce: lock the keychain, sign out of a desktop app. Prevention rung: (1) type system: a `Result` that must be used.
   Severity: medium.
   Root cause: OK13.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-SHELL-RUST-101** [mechanical] — A desktop viewer who signed in from inside the program (`auth/sign-in`, `desktop_identity_ask` in `renderers/dioxus/src/app.rs`) or on Android and iOS is never reported to the kernel as a held credential, so their sign-out does not start a fresh client: rows the program read for them stay in memory until its pages are left. The host sign-in screen and the launch restore report it (EXEC-IDENTITY-4). Fix: every place that takes a bearer posts `ClientIn::Credential { Held }`, checked in a running app with a program that signs in twice. Prevention rung: (3) verifiers, a sign-out walk on the native host.
+  Severity: medium.
+  Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.

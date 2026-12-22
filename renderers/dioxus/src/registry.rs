@@ -230,10 +230,16 @@ impl DioxusPatternRegistry {
 /// The registry this client ships: the canvas wrapper only (owner ruling 2026-12-05). Rasm pages and every scene
 /// pattern draw through orbital-canvas; any other pattern gets the fallback.
 pub fn default_registry() -> DioxusPatternRegistry {
-    let mut registry = DioxusPatternRegistry::new();
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    crate::game::register_overrides(&mut registry);
-    registry
+    {
+        let mut registry = DioxusPatternRegistry::new();
+        crate::game::register_overrides(&mut registry);
+        registry
+    }
+    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+    {
+        DioxusPatternRegistry::new()
+    }
 }
 
 #[cfg(test)]

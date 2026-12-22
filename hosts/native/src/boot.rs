@@ -279,7 +279,8 @@ mod boot_tests {
 #[cfg(test)]
 mod composed_tests {
     use super::*;
-    use orbital_core::runtime::kernel::TurnSteps;
+    use orbital_core::runtime::kernel::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
+    use orbital_core::runtime::resumable::{DispatchError, DispatchOutcomes};
     use orbital_core::effects::executor::{SubstrateFailure, SubstrateHandler};
 
     /// A `program/compose` that appends every program's orbitals into one app, as a stand-in for `orb`'s composer.
@@ -416,12 +417,17 @@ mod composed_tests {
         dir
     }
 
+    fn post(host: &Host, trait_name: &str, event: &str) -> Result<DispatchOutcomes, DispatchError> {
+        let start = event_start(trait_name.to_string(), None, event.to_string(), orbital_core::Value::Null, None, None, None);
+        host.kernel().program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait()
+    }
+
     #[test]
     fn a_booted_program_loads_its_lazy_orbital_from_the_file_beside_it_on_the_first_event() {
         let dir = lazy_files("file", true);
         let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
         assert_eq!(host.kernel().lazy_pending(), ["Late"], "boot registers a stub, not the orbital");
-        host.kernel().program_turn().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap();
+        post(&host, "Emitter", "GO").unwrap();
         assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
         assert!(host.kernel().lazy_pending().is_empty());
     }
@@ -432,7 +438,7 @@ mod composed_tests {
         let app = dir.join("app.orb");
         let schema = orbital_core::schema::parse_schema_file(&app).unwrap();
         let host = boot_app(schema, &app, &Default::default(), false, served(None)).unwrap();
-        host.kernel().program_turn().dispatch("Hear", None, "HEARD", orbital_core::Value::Null).unwrap();
+        post(&host, "Hear", "HEARD").unwrap();
         assert_eq!(host.kernel().program_turn().get_state("Hear", None).unwrap().current_state, "heard");
     }
 
@@ -456,7 +462,7 @@ mod composed_tests {
     fn edge_a_missing_lazy_file_fails_the_event_that_reaches_it_and_names_the_file() {
         let dir = lazy_files("missing", false);
         let host = super::boot_file_with(&dir.join("app.orb"), &Default::default(), false, HostConfig::default()).unwrap();
-        let error = host.kernel().program_turn().dispatch("Emitter", None, "GO", orbital_core::Value::Null).unwrap_err();
+        let error = post(&host, "Emitter", "GO").unwrap_err();
         let message = error.to_string();
         assert!(message.contains("Late") && message.contains("Late.orb"), "{message}");
     }

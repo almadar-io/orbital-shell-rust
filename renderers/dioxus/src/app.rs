@@ -150,23 +150,23 @@ pub struct AppState {
 
 std::thread_local! {
     /// Mounted app state. `None` before `web::start` mounts a schema.
-    pub static APP: RefCell<Option<AppState>> = RefCell::new(None);
+    pub static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
     /// Re-render poke: the root component's version signal, registered so the
     /// external `web::send_event` (driven from JS, outside a Dioxus render) can
     /// invalidate the component exactly like an in-app click does.
-    static VERSION: RefCell<Option<Signal<u32>>> = RefCell::new(None);
+    static VERSION: RefCell<Option<Signal<u32>>> = const { RefCell::new(None) };
     #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
-    static FRAME_CALLBACK: RefCell<Option<Callback<()>>> = RefCell::new(None);
+    static FRAME_CALLBACK: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
     /// Stylesheet texts injected into the document head at mount. Set by the
     /// native (Blitz) shell from `--css` files — Blitz resolves `class:`
     /// attributes against them (almadar.css base + Tailwind utilities). Empty
     /// on web, where CSS arrives via `<link>` in the preview HTML instead.
-    pub static CSS_TEXT: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    pub static CSS_TEXT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Active design-system theme (`@almadar/ui` `[data-theme="…"]` blocks in
     /// the generated preset stylesheet). `None` paints the theme the kernel resolves.
     /// Read by the root `App`
     /// component into the `data-theme` attribute.
-    pub static THEME: RefCell<Option<String>> = RefCell::new(None);
+    pub static THEME: RefCell<Option<String>> = const { RefCell::new(None) };
     #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
     static REMOTE_PUMPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -894,6 +894,11 @@ fn desktop_restore_sign_in() {
             let flag = desktop::signed_in();
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             desktop::keep_fresh(site, kernel, renewed.tokens, flag);
+            APP.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held });
+                }
+            });
         }
         Err(error) => {
             tracing::warn!(%error, "sign-in: the remembered viewer could not be renewed; starting signed out");

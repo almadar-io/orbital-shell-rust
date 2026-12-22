@@ -1,6 +1,7 @@
 //! The native renderer uses the same compiled utility stylesheet as the web client.
 //! The themes sheet is the program's compiled `themes.css`; a host paints it and never builds themes itself.
 
+#[cfg(any(test, all(feature = "native", not(target_arch = "wasm32"))))]
 use orbital_core::Value;
 
 const BASE: &str = include_str!("../assets/css/almadar.css");
@@ -24,6 +25,7 @@ pub fn compiled_stylesheets_beside(program: &std::path::Path) -> Result<Vec<Stri
         .map_err(|e| format!("{}: the program's compiled themes sheet is missing ({e}); compile the program again", sheet.display()))
 }
 
+#[cfg(any(test, all(feature = "native", not(target_arch = "wasm32"))))]
 pub(crate) fn style_with_props(base: &str, props: &Value) -> String {
     let mut style = base.trim_end_matches(';').to_string();
     let Some(fields) = props
@@ -50,6 +52,7 @@ pub(crate) fn style_with_props(base: &str, props: &Value) -> String {
     style
 }
 
+#[cfg(any(test, all(feature = "native", not(target_arch = "wasm32"))))]
 fn css_property_name(name: &str) -> Option<String> {
     if name == "cssFloat" {
         return Some("float".to_string());
