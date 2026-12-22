@@ -8,6 +8,9 @@ pub use orbital_core::protocols::ProtocolSide;
 /// one a `[runtime]` entity's tick runs on when it has no rows (EXEC-TICK-5), never a name the host picks.
 pub const RUN_ENTITY: &str = orbital_core::RUNTIME_SINGLETON;
 
+/// Consecutive passes of [`hold`] at a 0 ms wake before it logs what names it.
+const ZERO_WAKES_LOGGED: u32 = 10_000;
+
 /// Dispatch the mounts the kernel lists for a host start on `side` (EXEC-ENDPOINT-3); the host chooses none.
 pub fn mount_init(host: &Host, side: ProtocolSide) -> Result<(), HostError> {
     mount_init_ran(host, side).map(|_| ())
@@ -81,6 +84,7 @@ pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
     let bell = kernel.host_wake();
     stop.ring_on_stop(bell.clone());
     kernel.keep_clock();
+    let mut zero_wakes = 0u32;
     loop {
         let seen = bell.generation();
         if host.open_calls().is_empty() && turn.pending_background_ticks().is_empty() && !kernel.owner_work_in_flight() {
@@ -90,7 +94,17 @@ pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
             host.cancel_open_calls();
             return RunEnd::Stopped;
         }
-        let wake = kernel.next_wake_in_ms(kernel.monotonic_ms()).map(std::time::Duration::from_millis);
+        let now = kernel.monotonic_ms();
+        let wake = kernel.next_wake_in_ms(now).map(std::time::Duration::from_millis);
+        zero_wakes = if wake == Some(std::time::Duration::ZERO) { zero_wakes.saturating_add(1) } else { 0 };
+        if zero_wakes == ZERO_WAKES_LOGGED {
+            tracing::warn!(
+                target: orbital_core::logging::ns::RUNTIME_KERNEL,
+                passes = zero_wakes,
+                sources = ?kernel.zero_wake_sources(now),
+                "the kernel's clock names 0 ms pass after pass: the run is not sleeping (G-ORBITAL-CORE-422)",
+            );
+        }
         bell.sleep(seen, match (wake, stop.left()) {
             (Some(wake), Some(left)) => Some(wake.min(left)),
             (wake, left) => wake.or(left),
