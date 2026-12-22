@@ -15,6 +15,6 @@ pub mod store;
 
 pub use error::HostError;
 pub use runtime::{
-    EntitySummary, Host, HostConfig, OrbitalDetail, OrbitalInfo, ProcessEventResult, RuntimeStats,
+    DispatchAsk, EntitySummary, Host, HostConfig, OrbitalDetail, OrbitalInfo, ProcessEventResult, RuntimeStats,
     SubstratePort, TraceAsk, TraceEffect, TraceEmit, TraceEntry, TraceTransition,
 };

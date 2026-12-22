@@ -7,7 +7,32 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-SHELL-RUST-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-SHELL-RUST-096`
+Next code: `G-ORBITAL-SHELL-RUST-100`
+
+- **G-ORBITAL-SHELL-RUST-096** [architectural] — The Rust shell reads a failure as empty (EXEC-BOUND-2; same family as 089). Occurrences in `runtime/src/runtime.rs` (lines as of 2026-12-22): 233, a failed viewer read (`session_viewer().is_ok_and`) silently drops a live item, so the visibility check in core `kernel/live.rs` must return a `Result` the stream reports; 246, `open_live_stream` answering `None` (a refusal) becomes a clean `Ended` stream, so `open_live_stream` must return a `Result` carrying the refusal; 720, `tick_pass` drops failed completions (`outcomes.ok()`), so the guest tick pass in core `kernel/guests.rs` must carry the failures; 1211, `clear()` discards every `delete_all` error, so rows a caller believes deleted can remain, and `EntitySource::clear` must return `Result`; 1558, a credential-store failure is stored and the host carries on with environment credentials, so core `credentials_with_rows` must return the failure instead of a usable partial set. Owner: orbital-shell-rust `runtime/src/runtime.rs` with orbital-core. Reproduce: make the named read or delete fail and observe an empty or successful answer. Prevention rung: (1) types: each core signature returns `Result`.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-SHELL-RUST-097** [architectural] — The Rust shell decides admission, routing and response shape that the kernel owns, so this host can differ from the others. Occurrences in `runtime/src/runtime.rs` (lines as of 2026-12-22): 223-233, picks visibility and filters live items (owner `kernel/live.rs`); 324-355, parses the dispatch address, discards the orbital segment unchecked, then assembles, seals and stamps the response (`kernel/request.rs`); 425, `~/x` with no home directory becomes the literal path (OS anchors); 543, a missing row becomes the singleton id (kernel `begin_plain`); 569, a plain leg answers with `targets.first()` as its trait (kernel plain dispatch); 838, `LegAsk::read` admits or refuses by option shape (`EventRequest::from_dispatch`); 1027, shapes the status and body of a failed inbound delivery (`kernel/inbound.rs`); 1373, a tick row with no id is sent as `""` (`kernel/ticks.rs` `tick_rows`); 1852, builds `program/inputs` trace slices and refusals (`kernel/agent_ports`); 2066, applies redaction, client view and framing by flags (`kernel/request.rs`); 2097, `resolve_rows_answer` validates options and chooses the admission turn (`Turn::resolve_rows`). Owner: orbital-shell-rust `runtime/src/runtime.rs` with orbital-core runtime. Reproduce: read the listed lines. Prevention rung: (1) types: each decision is a kernel function and the shell passes raw input through.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-SHELL-RUST-098** [architectural] — The Rust shell schedules and holds execution state (pillars 1 and 2). Occurrences in `runtime/src/runtime.rs` (lines as of 2026-12-22): 1656, the host schedules `free_quiet_sessions` after each completion (kernel scheduler); 1826, holds due ticks while `lolo_ticks` keeps their outcomes (kernel); 2340 onward, the host decides when an inbound delivery is unanswered through four work-open checks and `keep_clock` (kernel `InboundWait`). The `program/tick` and waiting dispatch paths are recorded in G-ORBITAL-CORE-478, and open-leg state in G-ORBITAL-CORE-483. Owner: orbital-shell-rust `runtime/src/runtime.rs` with orbital-core runtime. Reproduce: read the listed lines. Prevention rung: (3) verifiers: a grepwall keeping scheduling calls out of the shell.
+  Severity: medium.
+  Root cause: K3.
+  Evidence: finding.
+  Validate-preventable: no.
+  2026-12-22: the unguarded `program/tick` path is written kernel-side on p097-review-fixes (`tick_own`), unbuilt; the `dispatch*` / `finish_sent` shell waits remain (G-ORBITAL-CORE-478).
+
+- **G-ORBITAL-SHELL-RUST-099** [architectural] — The Rust shell runs a non-atomic store write itself: `write` (`runtime/src/runtime.rs` 1146-1175), when the adapter has no `write_where`, calls `find`, then `update`, then `read` as three separate steps. A second writer that updates between `update` and `read` makes the first writer receive the second writer's row as the result of its own write, and a delete between `find` and `update` turns the found row into an adapter error. Medium and not high: the three steps show a wrong answer to the writer, not a lost update, since `update` is one adapter call, and adapters with `write_where` never take this path. Owner: orbital-shell-rust with the orbital-core store seam (the seam owns the fallback, or `write_where` is required). Reproduce: two writers on one row through an adapter without `write_where`, the second writing between the first's `update` and `read`. Prevention rung: (1) types: `write_where` is a required adapter method.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
 
 - **G-ORBITAL-SHELL-RUST-095** [mechanical] — `a_hosted_guests_step_answered_later_moves_as_the_blocking_step_does` (runtime/src/runtime.rs:2703) fails under concurrent load with "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended": red in the full `cargo test -p orbital-shell-rust` run and once in a filtered run on 2026-12-18 (erlang, core 74cc926b + the peer's P-092 scheduler/owner commits), 0 of 30 when its test binary runs it alone. A dispatch is dropped while its owner, session or kernel is ending, so a hosted guest's late answer can lose its step. orbital-shell-rust with orbital-core (owner mailbox / session end vs a parked guest step). Reproduce: `ALMADAR_ROOT=$HOME/.almadar/worktrees/erlang cargo test -p orbital-shell-rust` (the whole lib target, in parallel). Prevention rung: none (a scheduling race). Severity: medium. Root cause: one-off. Evidence: observed. Validate-preventable: no.
 
