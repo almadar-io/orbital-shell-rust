@@ -27,7 +27,9 @@ fn app(orbitals: Vec<serde_json::Value>) -> TuiApp {
     )
     .unwrap();
     let bridge: Arc<dyn ServerBridge> = Arc::new(KernelBridge::new(schema.clone()).unwrap());
-    TuiApp::new(schema, Some(bridge), Vec::new()).unwrap()
+    let app = TuiApp::new(schema, Some(bridge), Vec::new()).unwrap();
+    assert_eq!(app.core().status_message, None, "the kernel runs the test's program");
+    app
 }
 
 #[test]
