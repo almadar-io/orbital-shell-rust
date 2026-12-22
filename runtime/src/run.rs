@@ -8,9 +8,6 @@ pub use orbital_core::protocols::ProtocolSide;
 /// one a `[runtime]` entity's tick runs on when it has no rows (EXEC-TICK-5), never a name the host picks.
 pub const RUN_ENTITY: &str = orbital_core::RUNTIME_SINGLETON;
 
-/// Consecutive passes of [`hold`] at a 0 ms wake before it logs what names it.
-const ZERO_WAKES_LOGGED: u32 = 10_000;
-
 /// Dispatch the mounts the kernel lists for a host start on `side` (EXEC-ENDPOINT-3); the host chooses none.
 pub fn mount_init(host: &Host, side: ProtocolSide) -> Result<(), HostError> {
     mount_init_ran(host, side).map(|_| ())
@@ -75,40 +72,34 @@ impl Stop {
 
 /// Keep `host` running while it has an open keyed call (a listener, a watch, a pending answer) or a pending
 /// `[background]` tick. The kernel keeps the program's clock and fires each due tick itself (EXEC-TICK-6,
-/// [`orbital_core::runtime::kernel::RuntimeKernel::keep_clock`]); the run only sleeps on the kernel's bell until a ring or
-/// the next instant the kernel names, and looks again. `stop` cancels each open call through the `cancel-call` path and
-/// ends the run.
+/// [`orbital_core::runtime::kernel::RuntimeKernel::keep_clock`]); the run only sleeps on the kernel's bell, which rings
+/// when what it reads here may have changed, and looks again; it keeps no timer but `stop`'s own. `stop` cancels each open
+/// call through the `cancel-call` path and ends the run.
 pub fn hold(host: &Host, stop: &Stop) -> RunEnd {
+    hold_looking(host, stop).0
+}
+
+/// [`hold`], with how many times it looked whether the run had ended.
+fn hold_looking(host: &Host, stop: &Stop) -> (RunEnd, u64) {
     let kernel = host.kernel();
     let turn = kernel.program_turn();
     let bell = kernel.host_wake();
     stop.ring_on_stop(bell.clone());
-    kernel.keep_clock();
-    let mut zero_wakes = 0u32;
+    if !kernel.keep_clock() {
+        tracing::error!(target: orbital_core::logging::ns::RUNTIME_KERNEL, "the run's kernel is not served on scheduler threads: its clock is not kept and no tick fires");
+    }
+    let mut looks = 0u64;
     loop {
+        looks += 1;
         let seen = bell.generation();
         if host.open_calls().is_empty() && turn.pending_background_ticks().is_empty() && !kernel.owner_work_in_flight() {
-            return RunEnd::Idle;
+            return (RunEnd::Idle, looks);
         }
         if stop.stopped() {
             host.cancel_open_calls();
-            return RunEnd::Stopped;
+            return (RunEnd::Stopped, looks);
         }
-        let now = kernel.monotonic_ms();
-        let wake = kernel.next_wake_in_ms(now).map(std::time::Duration::from_millis);
-        zero_wakes = if wake == Some(std::time::Duration::ZERO) { zero_wakes.saturating_add(1) } else { 0 };
-        if zero_wakes == ZERO_WAKES_LOGGED {
-            tracing::warn!(
-                target: orbital_core::logging::ns::RUNTIME_KERNEL,
-                passes = zero_wakes,
-                sources = ?kernel.zero_wake_sources(now),
-                "the kernel's clock names 0 ms pass after pass: the run is not sleeping (G-ORBITAL-CORE-422)",
-            );
-        }
-        bell.sleep(seen, match (wake, stop.left()) {
-            (Some(wake), Some(left)) => Some(wake.min(left)),
-            (wake, left) => wake.or(left),
-        });
+        bell.sleep(seen, stop.left());
     }
 }
 
@@ -318,6 +309,26 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         assert!(!waits_for(&host, "started", std::time::Duration::from_millis(300)), "no pass ran, so the 10 ms tick never fired");
         assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
+    }
+
+    // G-ORBITAL-CORE-422: the kernel keeps the one clock, so a run whose due tick the clock has not fired yet sleeps until the
+    // kernel rings; it keeps no second clock that would name the due tick again and again.
+    #[test]
+    fn hold_sleeps_while_a_due_tick_waits_for_the_kernels_clock() {
+        let host = ticking_host();
+        mount_init(&host, ProtocolSide::Server).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        host.kernel().keep_guest_clock(Arc::new(move |due| {
+            if !due.is_empty() {
+                let _ = released.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+            }
+        }));
+        let (end, looks) = hold_looking(&host, &Stop::after(std::time::Duration::from_millis(500)));
+        drop(release);
+        host.kernel().stop_clock();
+        assert_eq!(end, RunEnd::Stopped);
+        assert!(looks < 100, "the run looked {looks} times in half a second: it spun on a tick only the kernel can fire");
     }
 
     #[test]
