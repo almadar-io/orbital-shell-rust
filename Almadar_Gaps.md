@@ -7,7 +7,10 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-SHELL-RUST-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-SHELL-RUST-103`
+Next code: `G-ORBITAL-SHELL-RUST-104`
+
+- **G-ORBITAL-SHELL-RUST-103** [mechanical] — The deleted `finish_sent` doc comment is glued onto `post_sent_by`'s ("Post a start that owns what it reads ..." followed by "Posted where `to` names ..."). Owner: orbital-shell-rust (`runtime/src/runtime.rs` ~2017-2021). Pillar: none. Severity: low. Root cause: one-off. Evidence: finding. Validate-preventable: no.
+  Reproduction/prevention: by reading; no gate catches a merged doc comment, so review is the rung.
 
 - **G-ORBITAL-SHELL-RUST-102** [mechanical] — The terminal host leaves kernel work undone (pillar 2). Owner: orbital-shell-rust (`renderers/tui`, `hosts/terminal`). Reproduction: by reading, not run. Prevention rung: a TUI test with a `sched/after` deadline and a landed turn that asks the host.
   - The loop never posts Wake (`wake_if_due`), so client ticks and deadlines likely never fire.
