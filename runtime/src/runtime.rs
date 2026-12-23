@@ -929,6 +929,7 @@ fn route_mount(route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::
         route: route.map(str::to_string),
         crumb: crumb.map(str::to_string),
         seeds: seeds.to_vec(),
+        owed: Default::default(),
         entity_id: entity_id.map(str::to_string),
         payload,
         viewer: None,
@@ -1853,9 +1854,9 @@ impl Host {
             RequestPlan::Targeted { trait_name, delivery } => {
                 LegPost::Posted(self.post_continuing_for(posted, DispatchAsk { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: delivery.as_ref(), log: request.dispatch_log.as_ref() }))
             }
-            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload.clone())),
+            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), (&[], &Default::default()), entity_id, payload.clone())),
             RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => LegPost::Ran(Vec::new()),
-            RequestPlan::Mount { unseeded, .. } => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload.clone())),
+            RequestPlan::Mount { unseeded, owed, .. } => LegPost::Posted(self.post_mount_for(posted, request.route.as_deref(), request.crumb.as_deref(), (unseeded, owed), entity_id, payload.clone())),
             RequestPlan::Discover { handlers, .. } if handlers.is_empty() => LegPost::Ran(Vec::new()),
             RequestPlan::Discover { handlers, .. } => LegPost::Posted(self.post_each_for(posted, handlers, entity_id, &request.event, payload.clone())),
         }
@@ -2317,7 +2318,7 @@ impl Host {
         entity_id: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.post_mount_for(posted, route, crumb, seeds, entity_id, payload).wait().map_err(dispatch_host_error)
+        self.post_mount_for(posted, route, crumb, (seeds, &Default::default()), entity_id, payload).wait().map_err(dispatch_host_error)
     }
 
     /// [`Self::dispatch_mount_for`] posted, not waited for.
@@ -2326,11 +2327,12 @@ impl Host {
         posted: &Posted,
         route: Option<&str>,
         crumb: Option<&str>,
-        seeds: &[orbital_core::effects::MountSeed],
+        (seeds, owed): (&[orbital_core::effects::MountSeed], &std::collections::HashSet<String>),
         entity_id: &str,
         payload: Value,
     ) -> orbital_core::runtime::kernel::viewer_dispatch::ViewerReply {
-        let mount = route_mount(route, crumb, seeds, Some(entity_id), payload, posted.locale.as_deref());
+        let mut mount = route_mount(route, crumb, seeds, Some(entity_id), payload, posted.locale.as_deref());
+        mount.owed = owed.clone();
         let to = orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer;
         self.kernel.post_route_mount(&posted.turn(&self.kernel), mount, posted.origin.clone(), posted.mount.clone(), to)
     }
@@ -7811,6 +7813,54 @@ mod tests {
         assert_eq!(page_heard_keeper_state(true), native, "EXEC-DIST-9: a committed step of a boot-only trait from a viewer's leg runs in the program session");
     }
 
+    /// A browser-run Asker on the page whose INIT asks a boot trait of another orbital.
+    fn browser_asker_program() -> serde_json::Value {
+        let machine = |events: serde_json::Value, transitions: serde_json::Value| serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }], "events": events, "transitions": transitions });
+        serde_json::json!({
+            "name": "Front", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Ui",
+                "entity": { "name": "UiState", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Asker", "linkedEntity": "UiState", "dispatch": "client", "stateMachine": machine(
+                    serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "ASK", "name": "Ask" }]),
+                    serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["emit", "ASK", {}]] }])) }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Asker" }] }]
+            }, {
+                "name": "Desk",
+                "entity": { "name": "DeskState", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Answerer", "linkedEntity": "DeskState",
+                    "listens": [{ "event": "ASK", "triggers": "HEAR", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Asker" } }],
+                    "stateMachine": machine(
+                        serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "HEAR", "name": "Hear" }]),
+                        serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT" }, { "from": "idle", "to": "heard", "event": "HEAR" }])) }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Answerer" }] }]
+            }]
+        })
+    }
+
+    /// Whether the boot Answerer heard the Asker, from a page mount the browser posts with `carried`.
+    fn answerer_heard(carried: serde_json::Value) -> bool {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(serde_json::from_value(browser_asker_program()).unwrap()).unwrap();
+        let mut request = serde_json::json!({ "wire": true, "client": true, "orbital": "Ui", "event": "INIT", "route": "/", "mount": [{ "trait": "Asker", "event": "INIT" }], "clientId": "tab-b" });
+        if !carried.is_null() {
+            request["traits"] = carried;
+        }
+        let Value::Object(options) = serde_json::from_value::<Value>(request).unwrap() else { panic!() };
+        let answer = orbital_core::json_value::value_to_json(&host.request_answer(&Value::Null, &options).expect("the mount answers"));
+        answer["transitions"].as_array().cloned().unwrap_or_default().iter().any(|t| t["trait"] == "Answerer" && t["event"] == "HEAR")
+    }
+
+    #[test]
+    fn a_browser_run_seed_posted_because_it_owes_the_host_runs_on_the_served_host() {
+        assert!(answerer_heard(serde_json::json!([{ "trait": "Asker", "from": "idle", "event": "INIT" }])), "EXEC-DIST-2 (G-CROSS-1316): the browser posted the seed with its state, so the host replays it");
+    }
+
+    #[test]
+    fn control_a_browser_run_seed_that_owes_nothing_is_left_to_the_browser() {
+        assert!(!answerer_heard(serde_json::Value::Null), "EXEC-ENDPOINT-3a: a seed posted with no state of its own stays the browser's");
+    }
+
     /// A boot-mounted Asker whose words arrive by a listener delivery: its INIT asks, the Answerer answers, its WORDS
     /// (heard from the answer) writes them; a route mount's `$MOUNT` reaches its READ.
     fn delivered_keeper_program() -> serde_json::Value {
@@ -10280,6 +10330,150 @@ mod tests {
             }
         }
         seen
+    }
+
+    /// A server `Llm` asks a keyed `os/getenv`; `Loop` hears its `CALLED` and emits `REPLIED`, which only the browser-run
+    /// `Model` listens to. `SAY` is the same chain with no deferred ask.
+    fn replying_program() -> orbital_core::OrbitalSchema {
+        let machine = |events: serde_json::Value, transitions: serde_json::Value| {
+            serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }], "events": events, "transitions": transitions })
+        };
+        serde_json::from_value(serde_json::json!({
+            "name": "Desk",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Turn", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "osGrants": { "env": ["HOME"] },
+                "traits": [{
+                    "name": "Llm", "linkedEntity": "Turn",
+                    "emits": [{ "event": "CALLED" }],
+                    "stateMachine": machine(
+                        serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "GO", "name": "Go" }, { "key": "SAY", "name": "Say" }, { "key": "GOT", "name": "Got" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [["os/getenv", "HOME", { "key": "llm", "emit": { "success": "GOT", "failure": "GOT" } }]] },
+                            { "from": "idle", "to": "idle", "event": "SAY", "effects": [["emit", "CALLED", {}]] },
+                            { "from": "idle", "to": "idle", "event": "GOT", "effects": [["emit", "CALLED", {}]] }]))
+                }, {
+                    "name": "Loop", "linkedEntity": "Turn",
+                    "emits": [{ "event": "REPLIED", "scope": "external" }],
+                    "listens": [{ "event": "CALLED", "triggers": "TOOLS_REPLIED", "source": { "kind": "trait", "trait": "Llm" } }],
+                    "stateMachine": machine(
+                        serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "TOOLS_REPLIED", "name": "Tools replied" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "TOOLS_REPLIED", "effects": [["emit", "REPLIED", {}]] }]))
+                }, {
+                    "name": "Model", "linkedEntity": "Turn", "dispatch": "client",
+                    "listens": [{ "event": "REPLIED", "triggers": "SEEN", "source": { "kind": "any" } }],
+                    "stateMachine": machine(
+                        serde_json::json!([{ "key": "INIT", "name": "Init" }, { "key": "SEEN", "name": "Seen" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "SEEN", "effects": [] }]))
+                }, {
+                    "name": "Deaf", "linkedEntity": "Turn", "dispatch": "client",
+                    "stateMachine": machine(
+                        serde_json::json!([{ "key": "INIT", "name": "Init" }]),
+                        serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }]))
+                }],
+                "pages": [{ "name": "DeskPage", "path": "/desk", "traits": [{ "ref": "Llm" }, { "ref": "Loop" }, { "ref": "Model" }, { "ref": "Deaf" }] }]
+            }]
+        }))
+        .expect("the replying program parses")
+    }
+
+    fn replying_tab(mounted: &[&str]) -> (Arc<Host>, broadcast::Receiver<LiveBroadcastItem>) {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(replying_program()).unwrap();
+        sign_in(&runtime, "tab-1", "u1");
+        let live = runtime.subscribe_live();
+        let seeds: Vec<serde_json::Value> = mounted.iter().map(|t| serde_json::json!({ "trait": t, "event": "INIT" })).collect();
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "mount": seeds })).unwrap();
+        (runtime, live)
+    }
+
+    /// Whether `tab-1`'s stream is handed an item that carries `Loop`'s `REPLIED`; the items sent, for the failure.
+    fn asking_tab_hears_replied(runtime: &Host, live: &mut broadcast::Receiver<LiveBroadcastItem>) -> (bool, Vec<LiveBroadcastItem>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut sent = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let Ok(item) = live.try_recv() else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            sent.push(item.clone());
+            if !runtime.kernel.live_item_reaches(&item, "tab-1") {
+                continue;
+            }
+            let Some(cut) = runtime.kernel.live_item_for(&item, "tab-1") else { continue };
+            if cut.event == "REPLIED" || cut.dispatch.as_ref().is_some_and(|d| d.response.emitted_events.iter().any(|e| e.event == "REPLIED")) {
+                return (true, sent);
+            }
+        }
+        (false, sent)
+    }
+
+    #[test]
+    fn a_completions_emit_for_a_client_trait_reaches_the_asking_tab() {
+        let (runtime, mut live) = replying_tab(&["Llm", "Loop", "Model"]);
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Llm", "event": "GO", "clientId": "tab-1" })).unwrap();
+        let answered = answers_replied(&answer);
+        let (heard, sent) = if answered { (true, Vec::new()) } else { asking_tab_hears_replied(&runtime, &mut live) };
+        assert!(heard, "tab-1's Model is never sent Loop's REPLIED; answer: {answer}; sent: {sent:?}");
+    }
+
+    /// The same chain where the tab mounted the listener and not the emitting server traits.
+    #[test]
+    fn a_completions_emit_from_a_trait_the_page_did_not_mount_reaches_the_asking_tab() {
+        let (runtime, mut live) = replying_tab(&["Model"]);
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Llm", "event": "GO", "clientId": "tab-1" })).unwrap();
+        let answered = answers_replied(&answer);
+        let (heard, sent) = if answered { (true, Vec::new()) } else { asking_tab_hears_replied(&runtime, &mut live) };
+        assert!(heard, "tab-1's Model is never sent the unmounted Loop's REPLIED; answer: {answer}; sent: {sent:?}");
+    }
+
+    #[test]
+    fn control_the_same_emit_in_the_requests_own_answer_reaches_the_tab() {
+        let (runtime, _live) = replying_tab(&["Llm", "Loop", "Model"]);
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Llm", "event": "SAY", "clientId": "tab-1" })).unwrap();
+        assert!(answers_replied(&answer), "{answer}");
+    }
+
+    fn answers_replied(answer: &serde_json::Value) -> bool {
+        answer["emittedEvents"].as_array().is_some_and(|emits| emits.iter().any(|e| e["event"] == "REPLIED"))
+    }
+
+    #[test]
+    fn control_an_emit_no_mounted_trait_listens_to_is_not_sent() {
+        let (runtime, mut live) = replying_tab(&["Deaf"]);
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Llm", "event": "GO", "clientId": "tab-1" })).unwrap();
+        assert!(!answers_replied(&answer), "{answer}");
+        let (heard, sent) = asking_tab_hears_replied(&runtime, &mut live);
+        assert!(!heard, "tab-1 mounts no listener of REPLIED; sent: {sent:?}");
+    }
+
+    /// [`replying_program`] with `Llm`'s `GO` reading a file, which is answered after the request.
+    #[test]
+    fn a_deferred_completions_emit_reaches_the_asking_tab_on_its_stream() {
+        let dir = scratch_dir();
+        let path = dir.join("reply.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let mut program = serde_json::to_value(replying_program()).unwrap();
+        program["orbitals"][0].as_object_mut().unwrap().remove("osGrants");
+        program["osGrants"] = serde_json::json!({ "fs": [{ "glob": format!("{}/**", dir.display()), "modes": ["read"] }] });
+        program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][1]["effects"] =
+            serde_json::json!([["os/read-file", path.to_str().unwrap(), { "key": "llm", "emit": { "success": "GOT", "failure": "GOT" } }]]);
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
+        sign_in(&runtime, "tab-1", "u1");
+        let mut live = runtime.subscribe_live();
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Model", "event": "INIT" }] })).unwrap();
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Llm", "event": "GO", "clientId": "tab-1" })).unwrap();
+        assert!(!answers_replied(&answer), "the read is deferred: {answer}");
+        let (heard, sent) = asking_tab_hears_replied(&runtime, &mut live);
+        assert!(heard, "tab-1's stream never carries Loop's REPLIED; sent: {sent:?}");
     }
 
     #[test]

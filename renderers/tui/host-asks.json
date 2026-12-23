@@ -48,6 +48,7 @@
     "CameraTake": false,
     "ClipboardWrite": false,
     "GpuAdapterInfo": false,
-    "OpenExternalUrl": false
+    "OpenExternalUrl": false,
+    "ScreenOpen": false
   }
 }
