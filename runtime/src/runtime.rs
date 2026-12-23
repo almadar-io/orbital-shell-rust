@@ -42,6 +42,7 @@ pub use orbital_core::runtime::dispatch_trace::{TraceEffect, TraceEmit, TraceTra
 use orbital_core::effects::{DeliveryRecord, DispatchLog};
 use orbital_core::runtime::credentials::{credentials_with_rows, declared_credential_names, Credentials};
 use orbital_core::runtime::kernel::guest_hosting::GuestIntegrations;
+use orbital_core::runtime::kernel::inbound::{inbound_answer_value, inbound_dispatch_failed, post_inbound, InboundDelivery, InboundPost};
 use orbital_core::runtime::native_host::NativeHost;
 use orbital_core::runtime::os_host::completion::{
     CompletionAnswerer, CompletionDone, KernelCompletionSink, TakenRun,
@@ -134,7 +135,7 @@ impl std::fmt::Debug for SubstratePort {
     }
 }
 
-/// The server's substrate host: it answers the event-request and inbound forms of `program/dispatch` itself
+/// The server's substrate host: it answers the event-request form of `program/dispatch` itself
 /// (EXEC-AGENT-1), in the session of the dispatch that asked, on the asking thread, and hands every other
 /// op to the host `orb` installs ([`HostConfig::substrate`]).
 struct SelfSubstrate {
@@ -293,9 +294,6 @@ impl SelfSubstrate {
             "program/inputs" => return runtime.inputs_answer(args).map_err(failure),
             _ => {}
         }
-        if let [Value::Object(ask)] = args {
-            return runtime.inbound_answer_for(posted, ask).map_err(failure);
-        }
         // A keyed call's `reply` wait is the kernel's: it asks this host for the dispatch alone.
         if matches!(args, [_, _, Value::Object(options)] if options.contains_key("reply")) {
             return Err(failure("program/dispatch: a reply is waited for only on a call the kernel's completion sink holds".to_string()));
@@ -311,7 +309,7 @@ impl SelfSubstrate {
             })?;
             return Ok(answer);
         }
-        Err(failure("program/dispatch: the host is asked for an event request or an inbound delivery".to_string()))
+        Err(failure("program/dispatch: the host is asked for an event request".to_string()))
     }
 }
 
@@ -322,6 +320,8 @@ struct HostGuests {
     substrate: Option<SubstratePort>,
     unconnected_session_expiry: Option<std::time::Duration>,
     role: KernelRole,
+    /// The opening host's anchors: a guest's commands are looked up on their `PATH`.
+    anchors: orbital_core::runtime::os_host::OsAnchors,
 }
 
 impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
@@ -330,7 +330,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
         if program {
             config.substrate = self.substrate.clone();
         }
-        config.anchors = Some(guest_anchors(cwd, env));
+        config.anchors = Some(guest_anchors(&self.anchors, cwd, env));
         config.unconnected_session_expiry = self.unconnected_session_expiry;
         config.role = self.role;
         let host = Host::build(Arc::new(super::store::DriverAdapter::memory()), config, OperatorStore::Withheld);
@@ -381,8 +381,8 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
 
 /// A guest's anchors (EXEC-CONC-7): this process's directories, `cwd` as its start directory, an environment that
 /// holds `env` alone, the kernel's account of what the opener passed and granted by name, and commands looked up on
-/// this process's boot `PATH`.
-fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> orbital_core::runtime::os_host::OsAnchors {
+/// the `opener`'s boot `PATH`.
+fn guest_anchors(opener: &orbital_core::runtime::os_host::OsAnchors, cwd: Option<&str>, env: &[(String, Option<String>)]) -> orbital_core::runtime::os_host::OsAnchors {
     let mut anchors = orbital_core::runtime::os_host::OsAnchors::of_process();
     if let Some(dir) = cwd {
         let home = anchors.home.clone();
@@ -391,7 +391,7 @@ fn guest_anchors(cwd: Option<&str>, env: &[(String, Option<String>)]) -> orbital
             _ => std::path::PathBuf::from(dir),
         });
     }
-    anchors.tools = anchors.guest_tools();
+    anchors.tools = opener.guest_tools();
     anchors.env = Default::default();
     anchors.env = anchors.env.overlaid(env);
     anchors
@@ -785,7 +785,7 @@ enum LegPost {
 /// How a leg's answer is shaped: the browser's view, stream items, framed bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct LegFlags {
-    wire: bool,
+    caller: RequestCaller,
     stream: bool,
     framed: bool,
 }
@@ -809,7 +809,7 @@ impl LegAsk {
                 Some(_) => Err(leg_failure(format!("program/dispatch: the {key} option is a boolean"), Refusal::INVALID_REQUEST)),
             }
         };
-        let flags = LegFlags { wire: flag("wire")?, stream: flag("stream")?, framed: flag("framed")? };
+        let (wire, stream, framed) = (flag("wire")?, flag("stream")?, flag("framed")?);
         let request = orbital_core::EventRequest::from_dispatch(orbital_core::json_value::value_to_json(payload), json)
             .map_err(|message| leg_failure(message, Refusal::INVALID_REQUEST))?;
         let Some(orbital) = text("orbital") else {
@@ -820,8 +820,8 @@ impl LegAsk {
             Some(serde_json::Value::Bool(stated)) => Some(stated),
             Some(_) => return Err(leg_failure("program/dispatch: the client option is a boolean".to_string(), Refusal::INVALID_REQUEST)),
         };
-        let caller = RequestCaller { wire: flags.wire, input: flag("input")?, client };
-        Ok(Self { orbital, request, caller, flags })
+        let caller = RequestCaller { wire, input: flag("input")?, client };
+        Ok(Self { orbital, request, caller, flags: LegFlags { caller, stream, framed } })
     }
 }
 
@@ -935,7 +935,6 @@ fn route_mount(route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core::
     }
 }
 
-/// An inbound delivery whose dispatch failed: the failure's `(code, status)` and `kind` as every host names them.
 /// The `{ inbound, body, headers, clientId? }` ask of a `program/dispatch`, read from its record.
 struct InboundAsk {
     name: String,
@@ -963,24 +962,6 @@ impl InboundAsk {
         };
         Ok(Self { name: name.to_string(), headers, body: body.to_string(), session })
     }
-}
-
-/// An inbound answer as `program/dispatch` reports it: `{ status, body, headers? }`.
-fn inbound_answer_value(answer: orbital_core::runtime::inbound::InboundAnswer) -> Value {
-    let mut out = ValueMap::new();
-    out.insert("status".to_string().into(), Value::Int(answer.status.into()));
-    out.insert("body".to_string().into(), Value::string(answer.body));
-    if let Some(headers) = answer.headers {
-        let headers: ValueMap = headers.into_iter().map(|(k, v)| (k.into(), Value::string(v))).collect();
-        out.insert("headers".to_string().into(), Value::object(headers));
-    }
-    Value::object(out)
-}
-
-fn inbound_dispatch_failed(error: &HostError) -> orbital_core::runtime::inbound::InboundAnswer {
-    let refusal = error.refusal();
-    let body = serde_json::json!({ "error": error.to_string(), "code": refusal.code, "kind": error.kind().as_str() });
-    orbital_core::runtime::inbound::InboundAnswer { status: refusal.status, body: body.to_string(), stderr: None, headers: None, exit: None }
 }
 
 /// The most dispatches the trace keeps; the oldest drop first.
@@ -1378,12 +1359,6 @@ type LegThen = Box<dyn FnOnce(Arc<Host>, Result<LegStart, LegFailure>) + Send>;
 /// A refused `program/resolve-rows`: the message, and the refusal code and status when one applies.
 type ResolveRowsRefusal = (String, Option<(&'static str, u16)>);
 
-/// How an inbound delivery waits for its answer; `drive_ticks` false for a guest whose host drives its ticks.
-struct InboundHold {
-    timeout: Option<std::time::Duration>,
-    drive_ticks: bool,
-}
-
 /// The host's error for a kernel refusal.
 fn host_error(e: KernelError) -> HostError {
     HostError::Refused { message: e.to_string(), refusal: e.refusal(), kind: e.failure() }
@@ -1442,6 +1417,7 @@ impl Host {
             substrate: config.substrate.clone(),
             unconnected_session_expiry: config.unconnected_session_expiry,
             role: config.role,
+            anchors: config.anchors.clone().unwrap_or_else(orbital_core::runtime::os_host::OsAnchors::of_process),
         }));
         kernel.set_unconnected_session_expiry(config.unconnected_session_expiry);
         kernel.set_memory_settler(Arc::new(|| {
@@ -1758,15 +1734,6 @@ impl Host {
         }
     }
 
-    /// The `{ inbound, body, headers }` ask of a `program/dispatch`, asked inside the work of `posted`:
-    /// [`Self::deliver_inbound`], answered `{ status, body }`. A delivery whose handler left a call open waits for the
-    /// answer a later dispatch carries ([`Self::deliver_inbound_awaiting`]).
-    fn inbound_answer_for(&self, posted: &Posted, ask: &ValueMap) -> Result<Value, String> {
-        let InboundAsk { name, headers, body, session } = InboundAsk::read(ask)?;
-        let headers = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        Ok(inbound_answer_value(self.deliver_inbound_waiting(posted, &name, headers, &body, InboundHold { timeout: None, drive_ticks: false }, session.as_deref())))
-    }
-
     /// A `program/dispatch` event request (owner, 2026-10-21): each option goes onto the seam the events and inputs
     /// routes used. `clientId` names the session (so `@user` is its bound identity) and its origin, `locale` its locale; `input: true` admits
     /// only a declared external input; `mount` runs the lifecycle seeds, no `targetTrait`
@@ -1946,17 +1913,13 @@ impl Host {
     }
 
     /// A leg's response as its options ask for it: stream items, the browser's client view (`wire`), and framed bytes
-    /// (`framed`). A `wire` answer carries only the rows the viewer of `client` may read.
+    /// (`framed`). An answer a client is told carries only the rows its viewer may read ([`RuntimeKernel::answer_for`]).
     fn respond_leg(&self, outcomes: &[(String, ProcessEventResult)], response: orbital_core::EventResponse, flags: LegFlags, client: Option<&str>) -> Result<Value, LegFailure> {
         if let Some(delta) = response.frames.as_ref() {
             self.live_tx.send_all(self.kernel.live_direct_answered(delta));
         }
-        let stream = flags.stream.then(|| self.kernel.request_stream_items(outcomes, &response, client, flags.wire));
-        let response = if flags.wire {
-            self.kernel.client_view_for(response, client).map_err(|e| leg_failure(e.to_string(), e.refusal()))?
-        } else {
-            response
-        };
+        let stream = flags.stream.then(|| self.kernel.request_stream_items(outcomes, &response, client, flags.caller.wire));
+        let response = self.kernel.answer_for(response, client, flags.caller).map_err(|e| leg_failure(e.to_string(), e.refusal()))?;
         let items = if let Some(mut items) = stream {
             items.push(orbital_core::StreamItem::complete(response.clone()));
             Some(orbital_core::value_serialize::to_value(&items).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?)
@@ -2052,13 +2015,8 @@ impl Host {
     }
 
     /// Post a start that owns what it reads (P-058 P5-3, step 11 W9): a viewer's dispatch is a message to its session's
-    /// owner, run for `posted`'s tab and route mount while this thread waits; one begun by a thread with no viewer is a
-    /// message to the program's mailbox the same way (P-058 L8); where the kernel rules it runs where it is, the kernel
-    /// runs it here.
-    fn finish_sent(&self, start: orbital_core::runtime::kernel::viewer_dispatch::DispatchStart, posted: &Posted) -> Result<DispatchOutcomes, HostError> {
-        self.post_sent_by(start, posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().map_err(dispatch_host_error)
-    }
-
+    /// owner, run for `posted`'s tab and route mount; one begun by a thread with no viewer is a message to the program's
+    /// mailbox the same way (P-058 L8).
     /// Posted where `to` names (`RuntimeKernel::post_dispatch`) and not waited for, addressed to the keyed row `target`
     /// `(trait, row)` when it names one: with no viewer it is that row's owner's message (P-058 L8b).
     fn post_sent_by(
@@ -2127,17 +2085,6 @@ impl Host {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         raw_body: &str,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
-        self.deliver_inbound_for(&Posted::default(), name, headers, raw_body)
-    }
-
-    /// [`Self::deliver_inbound`] delivered inside the work of `posted`.
-    fn deliver_inbound_for<'a>(
-        &self,
-        posted: &Posted,
-        name: &str,
-        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
-        raw_body: &str,
-    ) -> orbital_core::runtime::inbound::InboundAnswer {
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
             Err(refused) => return refused,
@@ -2146,7 +2093,7 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return failed,
         };
-        match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential, None), posted) {
+        match self.post_sent_by(self.inbound_start(&route, headers, raw_body, credential), &Posted::default(), None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait() {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
             Err(error) => inbound_dispatch_failed(&error),
         }
@@ -2160,10 +2107,9 @@ impl Host {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         raw_body: &str,
         credential: Option<String>,
-        as_session: Option<String>,
     ) -> orbital_core::runtime::kernel::viewer_dispatch::DispatchStart {
         let headers: Vec<(String, String)> = headers.into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        orbital_core::runtime::kernel::inbound::inbound_start(Arc::clone(&self.kernel), route.clone(), headers, raw_body.to_string(), credential, as_session)
+        orbital_core::runtime::kernel::inbound::inbound_start(Arc::clone(&self.kernel), route.clone(), headers, raw_body.to_string(), credential, None)
     }
 
     /// [`Self::deliver_inbound`] for a host that serves one caller at a time (the `orb` command runner): a delivery
@@ -2177,21 +2123,6 @@ impl Host {
         raw_body: &str,
         timeout: Option<std::time::Duration>,
     ) -> orbital_core::runtime::inbound::InboundAnswer {
-        self.deliver_inbound_waiting(&Posted::default(), name, headers, raw_body, InboundHold { timeout, drive_ticks: true }, None)
-    }
-
-    /// [`Self::deliver_inbound_awaiting`] asked inside the work of `posted`; `hold.drive_ticks` false for a guest whose host drives its ticks,
-    /// which waits only on work the delivery caused.
-    fn deliver_inbound_waiting<'a>(
-        &self,
-        posted: &Posted,
-        name: &str,
-        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
-        raw_body: &str,
-        hold: InboundHold,
-        session: Option<&str>,
-    ) -> orbital_core::runtime::inbound::InboundAnswer {
-        let InboundHold { timeout, drive_ticks } = hold;
         let route = match self.kernel.inbound_route(name) {
             Ok(route) => route,
             Err(refused) => return refused,
@@ -2202,15 +2133,13 @@ impl Host {
         };
         let wait = self.kernel.await_inbound(&route);
         let lineage = wait.lineage();
-        let outcomes = match self.finish_sent(self.inbound_start(&route, headers, raw_body, credential, session.map(str::to_string)), &Posted { mount: Some(lineage.clone()), ..posted.in_session(self.kernel.inbound_session(&route, session)) }) {
+        let posted = Posted { mount: Some(lineage), ..Posted::default() };
+        let outcomes = match self.post_sent_by(self.inbound_start(&route, headers, raw_body, credential), &posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait() {
             Ok(outcomes) => outcomes,
             Err(error) => return inbound_dispatch_failed(&error),
         };
         if RuntimeKernel::inbound_answered(&route, &outcomes) {
             return RuntimeKernel::inbound_answer(&route, &outcomes);
-        }
-        if !drive_ticks {
-            return wait.answer(&outcomes, || false, timeout);
         }
         self.kernel.keep_clock();
         let kernel = Arc::clone(&self.kernel);
@@ -2223,8 +2152,7 @@ impl Host {
         )
     }
 
-    /// A guest's inbound delivery, answered through `done` with no wait: what [`Self::deliver_inbound_waiting`] answers
-    /// when the guest's host drives its ticks.
+    /// A guest's inbound delivery, which the kernel runs and answers through `done` with no wait.
     fn deliver_inbound_later(&self, posted: &Posted, asked: InboundAsk, done: Box<dyn FnOnce(orbital_core::runtime::inbound::InboundAnswer) + Send>) {
         let InboundAsk { name, headers, body, session } = asked;
         let route = match self.kernel.inbound_route(&name) {
@@ -2235,17 +2163,13 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return done(failed),
         };
-        let wait = self.kernel.await_inbound(&route);
-        let posted = Posted { mount: Some(wait.lineage()), ..posted.in_session(self.kernel.inbound_session(&route, session.as_deref())) };
-        let headers = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        let start = self.inbound_start(&route, headers, &body, credential, session);
-        self.post_sent_by(start, &posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).when_ready(move |landed| {
-            match landed {
-                Err(error) => done(inbound_dispatch_failed(&dispatch_host_error(error))),
-                Ok(outcomes) if RuntimeKernel::inbound_answered(&route, &outcomes) => done(RuntimeKernel::inbound_answer(&route, &outcomes)),
-                Ok(outcomes) => wait.answer_then(outcomes, || false, done),
-            }
-        });
+        post_inbound(
+            Arc::clone(&self.kernel),
+            posted.turn(&self.kernel),
+            InboundDelivery { route, headers, body, credential, session },
+            InboundPost { client: posted.origin.clone(), locale: posted.locale.clone(), to: orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer },
+            done,
+        );
     }
 
     /// The trait that handles `event` as an inbound hook in `orbital`, when a client route's request names
@@ -2548,7 +2472,7 @@ mod tests {
     #[test]
     fn a_closed_hosted_guest_frees_its_host_and_kernel() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine };
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         guest.register(freeable_guest_schema()).expect("registers");
         let kernel = Arc::downgrade(&guest.kernel());
@@ -2678,7 +2602,7 @@ mod tests {
 
     fn walking_guest() -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine };
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "walking", "typeContractVersion": 1,
@@ -2811,7 +2735,7 @@ mod tests {
     /// answers the weak handles of every guest kernel opened, after the close settled.
     fn open_then_close(program: serde_json::Value, open: serde_json::Value) -> Vec<std::sync::Weak<RuntimeKernel>> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }, opened: Mutex::default(), hosts: Mutex::default() });
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() }, opened: Mutex::default(), hosts: Mutex::default() });
         runtime.kernel.set_guest_hosting(recording.clone());
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -2883,7 +2807,7 @@ mod tests {
                 "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }] }] }]
         });
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }, opened: Mutex::default(), hosts: Mutex::default() });
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() }, opened: Mutex::default(), hosts: Mutex::default() });
         runtime.kernel.set_guest_hosting(recording.clone());
         let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Opener", "typeContractVersion": 1,
@@ -2951,7 +2875,7 @@ mod tests {
     #[test]
     fn a_guest_host_still_held_keeps_its_kernel() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine };
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
         let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
         guest.register(freeable_guest_schema()).expect("registers");
         let kernel = Arc::downgrade(&guest.kernel());
@@ -3047,7 +2971,7 @@ mod tests {
 
     fn expiring_guest(expiry: Option<std::time::Duration>) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, &[], false);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: expiry, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() }.open(GuestIntegrations::Live, None, &[], false);
         // The guest's kernel keeps its own clock, which wakes at the quiet session's expiry (EXEC-DIST-9).
         guest.kernel().keep_guest_clock(Arc::new(|_due: Vec<orbital_core::TickRef>| {}));
         drop(guest.kernel().program_turn().admit_request(Some("tab-a"), true, false).expect("a mount sets a fresh session up"));
@@ -3071,7 +2995,7 @@ mod tests {
     /// A guest whose program declares the credentials `HOME` and `ORB_GUEST_ONLY_CREDENTIAL`.
     fn guest_opened_with_env(env: &[(String, Option<String>)]) -> Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost> {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, env, false);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() }.open(GuestIntegrations::Live, None, env, false);
         let asks = |name: &str| serde_json::json!(["credential-status", { "credential": name, "scope": "app" }, { "emit": { "success": "DONE", "failure": "DONE" } }]);
         let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Declaring", "typeContractVersion": 1,
@@ -3107,7 +3031,7 @@ mod tests {
         let config = HostConfig { role, ..HostConfig::default() };
         let host = Host::with_config(Arc::new(super::super::store::DriverAdapter::memory()), config);
         assert_eq!(host.kernel().config().step_budget(), role.step_budget(), "the host's kernel runs under its role's budget");
-        let guests = HostGuests { substrate: None, unconnected_session_expiry: None, role };
+        let guests = HostGuests { substrate: None, unconnected_session_expiry: None, role, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
         guests.open(GuestIntegrations::Live, None, &[], false).kernel().config().step_budget()
     }
 
@@ -3214,7 +3138,7 @@ mod tests {
 
     fn guest_with_a_detached_child() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, i32) {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, &[], false);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() }.open(GuestIntegrations::Live, None, &[], false);
         let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Spawner", "typeContractVersion": 1,
             "orbitals": [{
@@ -3377,7 +3301,7 @@ mod tests {
 
     fn opened_keyed_guest() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, Arc<RuntimeKernel>) {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
-        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine }.open(GuestIntegrations::Live, None, &[], false);
+        let guest = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() }.open(GuestIntegrations::Live, None, &[], false);
         guest.register(keyed_guest_program()).unwrap();
         let kernel = guest.kernel();
         let _ = kernel.start_owners();
@@ -4280,7 +4204,7 @@ mod tests {
                 released.recv_timeout(std::time::Duration::from_secs(30)).expect("the finish is released");
                 progress
             });
-            host.finish_sent(held, &Posted::default()).map(|_| ()).map_err(|e| e.to_string())
+            host.post_sent_by(held, &Posted::default(), None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().map(|_| ()).map_err(|e| dispatch_host_error(e).to_string())
         });
         assert!(has_stepped.recv_timeout(std::time::Duration::from_secs(30)).unwrap(), "NOOP must complete before its finish");
         let first = trace_poll(&mut source);
@@ -5289,7 +5213,7 @@ mod tests {
             let lineage = wait.lineage();
             lineage_tx.send(lineage.clone()).unwrap();
             let posted = Posted { mount: Some(lineage), ..Posted::default() };
-            let outcomes = match delivering.finish_sent(delivering.inbound_start(&route, [], "{}", credential, None), &posted) {
+            let outcomes = match delivering.post_sent_by(delivering.inbound_start(&route, [], "{}", credential), &posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait() {
                 Ok(outcomes) => outcomes,
                 Err(error) => panic!("the delivering dispatch failed: {}", inbound_dispatch_failed(&error).body),
             };
@@ -5486,9 +5410,18 @@ mod tests {
     }
 
     fn hosted_relay(answer_in_cascade: bool) -> serde_json::Value {
-        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        runtime.register_schema(relay_program(answer_in_cascade)).unwrap();
-        ask(&runtime, "program/dispatch", &[serde_json::json!({ "inbound": "ask", "body": "{}", "headers": {} })]).unwrap()
+        use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
+        let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
+        guest.register(relay_program(answer_in_cascade)).expect("registers");
+        let asked: Value = serde_json::from_value(serde_json::json!({ "inbound": "ask", "body": "{}", "headers": {} })).unwrap();
+        let Value::Object(asked) = asked else { panic!("the delivery is an object: {asked:?}") };
+        let (tx, rx) = std::sync::mpsc::channel();
+        guest.inbound_later(&asked, Box::new(move |answer| {
+            let _ = tx.send(answer.map_err(|failure| failure.message));
+        }));
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the hosted delivery is answered").expect("the delivery is made");
+        serde_json::to_value(answer).unwrap()
     }
 
     #[test]
@@ -5798,10 +5731,33 @@ mod tests {
         host.register_schema(relaying_program()).unwrap();
         sign_in(&host, "tab-ana", "ana");
         let answer = leg_answer(&host, serde_json::json!({ "client": false, "stream": true, "orbital": "Vault", "targetTrait": "Teller", "event": "TELL", "clientId": "tab-ana" })).expect("the leg answers");
-        let items: Vec<&serde_json::Value> = answer["items"].as_array().expect("a stream").iter().filter(|item| item["type"] != "complete").collect();
-        let told = serde_json::to_string(&items).unwrap();
+        let (complete, items): (Vec<&serde_json::Value>, Vec<&serde_json::Value>) = answer["items"].as_array().expect("a stream").iter().partition(|item| item["type"] == "complete");
+        assert_eq!(complete.len(), 1, "{answer}");
+        for told in [serde_json::to_string(&items).unwrap(), serde_json::to_string(&complete).unwrap()] {
+            assert!(told.contains("row-ana"), "control: a row the asker may read: {told}");
+            assert!(!told.contains("row-bo"), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_non_wire_answer_naming_a_client_withholds_a_row_it_may_not_read() {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(relaying_program()).unwrap();
+        sign_in(&host, "tab-ana", "ana");
+        let answer = leg_answer(&host, serde_json::json!({ "client": false, "stream": false, "orbital": "Vault", "targetTrait": "Teller", "event": "TELL", "clientId": "tab-ana" })).expect("the leg answers");
+        let told = serde_json::to_string(&answer).unwrap();
         assert!(told.contains("row-ana"), "control: a row the asker may read: {told}");
         assert!(!told.contains("row-bo"), "{told}");
+    }
+
+    #[test]
+    fn control_a_non_wire_request_naming_no_client_is_answered_whole() {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(relaying_program()).unwrap();
+        let answer = leg_answer(&host, serde_json::json!({ "client": false, "stream": true, "orbital": "Vault", "targetTrait": "Teller", "event": "TELL" })).expect("the leg answers");
+        let complete: Vec<&serde_json::Value> = answer["items"].as_array().expect("a stream").iter().filter(|item| item["type"] == "complete").collect();
+        let told = serde_json::to_string(&complete).unwrap();
+        assert!(told.contains("row-ana") && told.contains("row-bo"), "{told}");
     }
 
     #[test]
@@ -8158,14 +8114,27 @@ mod tests {
 
     #[test]
     fn a_guest_opened_with_env_has_it_in_the_anchors_its_env_anchored_grants_resolve_from() {
-        let anchors = super::guest_anchors(None, &[("ORB_T_GUEST_HOST".to_string(), Some("store.local".to_string())), ("HOME".to_string(), None)]);
+        let opener = orbital_core::runtime::os_host::OsAnchors::of_process();
+        let anchors = super::guest_anchors(&opener, None, &[("ORB_T_GUEST_HOST".to_string(), Some("store.local".to_string())), ("HOME".to_string(), None)]);
         assert_eq!(anchors.env.get("ORB_T_GUEST_HOST"), Some("store.local"));
         assert_eq!(anchors.env.get("HOME"), None, "a null value unsets the variable");
     }
 
     #[test]
+    fn a_guests_commands_are_looked_up_on_its_openers_path_not_this_process() {
+        let exe = std::env::current_exe().expect("this test's executable");
+        let dir = exe.parent().and_then(std::path::Path::to_str).expect("a UTF-8 directory").to_string();
+        let name = exe.file_name().and_then(std::ffi::OsStr::to_str).expect("a UTF-8 name");
+        let process = orbital_core::runtime::os_host::OsAnchors::of_process();
+        let opener = orbital_core::runtime::os_host::OsAnchors { env: process.env.overlaid(&[("PATH".to_string(), Some(dir))]), ..process };
+        let anchors = super::guest_anchors(&opener, None, &[]);
+        assert_eq!(anchors.resolve_tool(name), Ok(exe.clone()));
+        assert_eq!(anchors.env.get("PATH"), None, "the guest reads no PATH");
+    }
+
+    #[test]
     fn a_guest_opened_without_cwd_or_env_starts_with_an_empty_environment() {
-        let anchors = super::guest_anchors(None, &[]);
+        let anchors = super::guest_anchors(&orbital_core::runtime::os_host::OsAnchors::of_process(), None, &[]);
         assert_eq!(anchors.env.pairs().count(), 0);
         assert_eq!(anchors.start, std::env::current_dir().ok());
     }
@@ -8744,6 +8713,79 @@ mod tests {
 
     fn guest_getenv_path(grants: serde_json::Value) -> String {
         guest_getenv("PATH", serde_json::json!(["PATH"]), serde_json::json!({ "route": "/", "declared": true, "integrations": "live", "grants": grants }))
+    }
+
+    /// What a guest declaring `env: [HOME, PATH]` and `exec` renders: both variables, and whether spawning `command` was
+    /// answered. Its opener holds `kernel: { guest: kinds }`, the command `sleep` and the variable `HOME`, and grants `HOME`.
+    fn guest_runs(kinds: serde_json::Value, exec: serde_json::Value, command: &str) -> String {
+        let read = |name: &str, ok: &str| serde_json::json!(["os/getenv", name, { "emit": { "success": ok, "failure": "FAILED" } }]);
+        let value = serde_json::json!([{ "name": "value", "type": "object", "properties": [{ "name": "value", "type": "string" }] }]);
+        let spawn = serde_json::json!(["os/spawn", command, ["0"], { "stdin": "null", "stdout": "null", "stderr": "null" }, { "emit": { "success": "RAN", "failure": "FAILED" } }]);
+        let shown = |result: serde_json::Value| serde_json::json!(["render-ui", "main", { "type": "typography", "content": ["str/concat", "home=", "@entity.home", " path=", "@entity.path", " command=", result] }]);
+        let guest = serde_json::json!({
+            "name": "CommandGuest", "typeContractVersion": 1,
+            "osGrants": { "env": ["HOME", "PATH"], "exec": exec },
+            "orbitals": [{
+                "name": "Commands",
+                "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "home", "type": "string" }, { "name": "path", "type": "string" }] },
+                "traits": [{
+                    "name": "Runner", "linkedEntity": "Doc",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "HOME_READ", "name": "Home", "payloadSchema": value.clone() }, { "key": "PATH_READ", "name": "Path", "payloadSchema": value }, { "key": "PATH_DENIED", "name": "Denied", "payloadSchema": [{ "name": "error", "type": "string" }] }, { "key": "RAN", "name": "Ran" }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [read("HOME", "HOME_READ")] },
+                            { "from": "idle", "to": "idle", "event": "HOME_READ", "effects": [["set", "@entity.home", ["default", "@payload.value.value", "unset"]], ["os/getenv", "PATH", { "emit": { "success": "PATH_READ", "failure": "PATH_DENIED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "PATH_READ", "effects": [["set", "@entity.path", ["default", "@payload.value.value", "unset"]], spawn.clone()] },
+                            { "from": "idle", "to": "idle", "event": "PATH_DENIED", "effects": [["set", "@entity.path", "denied"], spawn] },
+                            { "from": "idle", "to": "idle", "event": "RAN", "effects": [shown(serde_json::json!("ran"))] },
+                            { "from": "idle", "to": "idle", "event": "FAILED", "effects": [shown(serde_json::json!(["str/concat", "refused: ", "@payload.error"]))] }
+                        ]
+                    }
+                }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Runner" }] }]
+            }]
+        });
+        let open = serde_json::json!({ "route": "/", "declared": true, "integrations": "live", "grants": { "env": ["HOME"] } });
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "answer", "type": "string" }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": kinds }], "env": ["HOME"], "exec": ["sleep"] },
+                "traits": [{
+                    "name": "Opener", "linkedEntity": "Box",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", open, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value.rendered"]]] },
+                            { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "refused: ", "@payload.error"]]] }
+                        ]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        entity["answer"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_guest_runs_a_granted_command_without_being_granted_path() {
+        let answer = guest_runs(serde_json::json!(["spawn", "declared"]), serde_json::json!(["sleep"]), "sleep");
+        let home = std::env::var("HOME").unwrap();
+        assert!(answer.contains(&format!("home={home} path=unset command=ran")), "{answer}");
+    }
+
+    #[test]
+    fn a_guest_cannot_run_a_command_its_opener_does_not_hold() {
+        let answer = guest_runs(serde_json::json!(["spawn"]), serde_json::json!(["sleep", "ls"]), "ls");
+        assert!(answer.contains("command=refused: "), "{answer}");
     }
 
     #[test]
