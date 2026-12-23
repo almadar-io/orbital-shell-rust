@@ -2854,13 +2854,13 @@ mod tests {
     // late answers moved and the host keeps none of it (EXEC-CONC-16).
     #[test]
     fn g_cross_632_a_guest_whose_viewers_are_its_own_holds_no_late_answer_for_its_opener() {
-        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "split": true, "client": false, "declared": true })), 0);
+        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "integrations": "live","split": true, "client": false, "declared": true })), 0);
     }
 
     #[test]
     fn control_a_guest_its_opener_paints_holds_a_late_answer_until_the_opener_reads_it() {
-        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "declared": true })), 1, "one level, no split");
-        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "split": true, "declared": true })), 1, "split, its client program handed to the opener");
+        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "integrations": "live","declared": true })), 1, "one level, no split");
+        assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "integrations": "live","split": true, "declared": true })), 1, "split, its client program handed to the opener");
     }
 
     fn freeable_guest_program() -> serde_json::Value {
@@ -2869,7 +2869,7 @@ mod tests {
 
     #[test]
     fn a_split_guest_closed_through_program_close_frees_its_kernel() {
-        let opened = open_then_close(freeable_guest_program(), serde_json::json!({ "split": true, "declared": true }));
+        let opened = open_then_close(freeable_guest_program(), serde_json::json!({ "split": true, "declared": true, "integrations": "live" }));
         assert_eq!(opened.len(), 1, "one guest was hosted");
         assert!(opened.iter().all(|k| k.upgrade().is_none()), "a closed guest's kernel must be freed; strong refs left: {:?}", opened.iter().map(std::sync::Weak::strong_count).collect::<Vec<_>>());
     }
@@ -2930,7 +2930,7 @@ mod tests {
                             { "key": "FIN", "name": "Fin", "payloadSchema": [{ "name": "n", "type": "number", "required": true }] }, { "key": "FINISHED", "name": "Finished" },
                             { "key": "CLOSE", "name": "Close" }, { "key": "CLOSED", "name": "Closed" }, { "key": "CLOSE_FAILED", "name": "CloseFailed" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [
                                 ["set", "@entity.guest", "@payload.value.guest"],
                                 ["program/dispatch", "Binds.Binder.PRESENT", present_payload, options, { "key": "present", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
@@ -4882,6 +4882,7 @@ mod tests {
             "orbitals": [{
                 "name": "WhoHooked",
                 "entity": { "name": "WhoRun", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "number" }, { "name": "body", "type": "string" }, { "name": "got", "type": "string" }] },
+                "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{
                     "name": "Caller", "linkedEntity": "WhoRun",
                     "stateMachine": {
@@ -4937,9 +4938,11 @@ mod tests {
         let (state, answer) = go_who(Some("s-unknown"), None);
         assert_eq!(state, "done", "{answer}");
         assert_eq!(answer["body"], "anonymous", "edge: a session nobody signed in to is the anonymous viewer: {answer}");
-        let (state, refused) = go_who(Some("s-alice"), Some("s-mallory"));
-        assert_eq!(state, "failed", "edge: a viewer's own step may not name another session: {refused}");
-        assert!(refused.as_str().is_some_and(|e| e.contains("program-session")), "{refused}");
+        let mut ungranted = serde_json::to_value(who_hook_program(Some("s-alice"))).unwrap();
+        ungranted["orbitals"][0].as_object_mut().unwrap().remove("osGrants");
+        let (state, refused) = go_who_in(serde_json::from_value(ungranted).unwrap(), Some("s-mallory"));
+        assert_eq!(state, "failed", "edge: a step without the grant may not name another session: {refused}");
+        assert!(refused.as_str().is_some_and(|e| e.contains("needs the grant")), "{refused}");
     }
 
     #[test]
@@ -5286,6 +5289,7 @@ mod tests {
             "orbitals": [{
                 "name": "Relay",
                 "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{
                     "name": "Agent", "linkedEntity": "Run",
                     "emits": [{ "event": "ASK_ANSWERED" }],
@@ -5293,7 +5297,7 @@ mod tests {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "ASK", "inbound": { "name": "ask", "answers": "ASK_ANSWERED" } }, { "key": "ACTED" }, { "key": "ACT_FAILED" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.START", { "key": "k1" }, options, { "key": "act-1", "emit": { "success": "ACTED", "failure": "ACT_FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Relay.Worker.START", { "key": "k1" }, options,{ "key": "act-1", "emit": { "success": "ACTED", "failure": "ACT_FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "ACTED", "effects": [["emit", "ASK_ANSWERED", { "status": 200, "body": "@payload.value.reply.event" }]] },
                             { "from": "idle", "to": "idle", "event": "ACT_FAILED", "effects": [["emit", "ASK_ANSWERED", { "status": 500, "body": "@payload.error" }]] }]
                     }
@@ -5346,6 +5350,7 @@ mod tests {
             "orbitals": [{
                 "name": "Relay",
                 "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{
                     "name": "Agent", "linkedEntity": "Run",
                     "emits": [{ "event": "ASK_ANSWERED" }],
@@ -6232,7 +6237,18 @@ mod tests {
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                 "events": [{ "key": "ACT", "name": "Act", "input": input }], "transitions": [{ "from": "idle", "to": "idle", "event": "ACT", "effects": [] }] }
         }));
+        program["orbitals"][0]["osGrants"] = serde_json::json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] });
         program
+    }
+
+    /// `guest_open_answer` for a program whose `Seeder` names the `seed-x` session: the guest keeps the `proc` grant it
+    /// declares, which its opener holds.
+    fn naming_guest_open_answer(program: serde_json::Value) -> String {
+        guest_open_answer_with(
+            program,
+            serde_json::json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] }),
+            serde_json::json!({ "route": "/shelf", "declared": true, "integrations": "live" }),
+        )
     }
 
     /// `chained_shelf_program(true)` whose `Signer` answers only after a keyed `os/getenv` of its own, as std-dev-personas
@@ -6247,7 +6263,7 @@ mod tests {
                 { "from": "idle", "to": "idle", "event": "GOT", "effects": [["emit", "SIGNED_IN", {}]] },
                 { "from": "idle", "to": "idle", "event": "SIGNED_IN", "effects": [] }] });
         signer["emits"] = serde_json::json!([{ "event": "SIGNED_IN" }]);
-        program["orbitals"][0]["osGrants"] = serde_json::json!({ "env": ["HOME"] });
+        program["orbitals"][0]["osGrants"]["env"] = serde_json::json!(["HOME"]);
         program
     }
 
@@ -6264,7 +6280,7 @@ mod tests {
 
     #[test]
     fn a_hosted_guest_runs_the_mount_listener_it_also_seeds_before_any_seed_lifecycle() {
-        let answer = guest_open_answer(page_seeder_shelf_program());
+        let answer = naming_guest_open_answer(page_seeder_shelf_program());
         assert!(answer.contains("SEEN") && answer.contains("c1"), "the Seeder's $MOUNT work is not held for its own INIT (EXEC-SEED-7 precedes EXEC-SEED-2): {answer}");
     }
 
@@ -6272,8 +6288,8 @@ mod tests {
     fn a_hosted_guest_mounts_its_page_after_a_chain_whose_step_waits_on_a_keyed_os_ask() {
         let answer = guest_open_answer_with(
             env_chained_shelf_program(),
-            serde_json::json!({ "env": ["HOME"], "kernel": [{ "target": "guest", "kinds": ["spawn"] }] }),
-            serde_json::json!({ "route": "/shelf", "declared": true, "grants": { "env": ["HOME"] } }),
+            serde_json::json!({ "env": ["HOME"], "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] }),
+            serde_json::json!({ "route": "/shelf", "declared": true, "integrations": "live", "grants": { "env": ["HOME"] } }),
         );
         assert!(answer.contains("SEEN") && answer.contains("c1"), "the sign-in step's keyed os/getenv is part of the listener's lineage (EXEC-SEED-7): {answer}");
     }
@@ -6284,24 +6300,24 @@ mod tests {
     }
 
     fn guest_open_answer(program: serde_json::Value) -> String {
-        guest_open_answer_with(program, serde_json::json!({}), serde_json::json!({ "route": "/shelf" }))
+        guest_open_answer_with(program, serde_json::json!({}), serde_json::json!({ "route": "/shelf", "integrations": "live" }))
     }
 
     #[test]
     fn a_hosted_guest_mounts_its_page_after_a_chain_of_deferred_dispatches_its_mount_listener_made() {
-        let answer = guest_open_answer(chained_shelf_program(false));
+        let answer = naming_guest_open_answer(chained_shelf_program(false));
         assert!(answer.contains("SEEN") && answer.contains("c1"), "the page listed the row written after the listener's keyed sign-in step settled (EXEC-SEED-7): {answer}");
     }
 
     #[test]
     fn a_hosted_guest_mounts_its_page_after_a_chain_through_an_input_dispatch() {
-        let answer = guest_open_answer(chained_shelf_program(true));
+        let answer = naming_guest_open_answer(chained_shelf_program(true));
         assert!(answer.contains("SEEN") && answer.contains("c1"), "an input: true step is part of the listener's lineage too (EXEC-SEED-7): {answer}");
     }
 
     // The box's shape (project-friday-m1-2 on the launchpad): a viewer's opener asks its hosted guest for a step naming no
-    // session; that step is the guest program's own (EXEC-DIST-9), so it may name the session it signs out
-    // (EXEC-IDENTITY-3) instead of being refused "not-program-session" as the opener's session.
+    // session; that step is the guest program's own (EXEC-DIST-9), and it signs out the session it names under
+    // the `proc` mailbox post grant its opener passed it (EXEC-BOUND-7).
     #[test]
     fn a_viewer_openers_dispatch_into_its_hosted_guest_is_the_guests_program_step() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -6325,6 +6341,7 @@ mod tests {
             "orbitals": [{
                 "name": "Opener",
                 "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "answer", "type": "string" }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
@@ -6332,7 +6349,7 @@ mod tests {
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
                             { "key": "ASK", "name": "Ask" }, { "key": "OPENED", "name": "Opened" }, { "key": "ANSWERED", "name": "Answered" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "integrations": "live", "grants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] } }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                             { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Main.Signer.OUT", {}, { "guest": "@entity.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload"]]] },
@@ -6408,7 +6425,7 @@ mod tests {
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
                             { "key": "STEP", "name": "Step" }, { "key": "OPENED", "name": "Opened" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                             { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.answer", ["json/stringify", ["kernel/step", "@entity.guest", { "trait": "Counter", "from": "idle", "event": "BUMP" }]]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.answer", ["str/concat", "failed: ", ["json/stringify", "@payload"]]]] }]
@@ -7454,7 +7471,7 @@ mod tests {
             serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@entity.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]),
         );
         let mut transitions = vec![
-                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], boot] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "MOUNT_BEGUN", "effects": [
                             ["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "leg": "@payload.value.leg", "emit": { "success": "MOUNTED", "failure": "FAILED" } }]] }),
@@ -7474,7 +7491,7 @@ mod tests {
             "orbitals": [{
                 "name": "Opener",
                 "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "leg", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "stepped", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
-                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "events": events,
@@ -7550,7 +7567,7 @@ mod tests {
             serde_json::json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "lolo": "finish", "plain": true, "leg": "@entity.leg", "emit": { "success": "FINISHED", "failure": "FAILED" } }]),
         );
         let mut transitions = vec![
-            serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+            serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "mount": false, "kernel": "lolo", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
             serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"],
                 ["program/dispatch", "Gate.Writer.WRITE", {}, { "guest": "@entity.guest", "lolo": "begin", "plain": true, "emit": { "success": "BEGUN", "failure": "FAILED" } }]] }),
             serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], write] }),
@@ -7684,7 +7701,7 @@ mod tests {
                 ["program/dispatch", "", {}, { "guest": "@payload.value.guest", "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Viewer", "event": "INIT" }], "clientId": "tab-k", "key": "native", "emit": { "success": "FINISHED", "failure": "FAILED" } }]])
         };
         let mut transitions = vec![
-                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo", "integrations": "live" }) } else { serde_json::json!({ "split": true, "integrations": "live" }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": effects }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "BOOTED", "effects": [
                             ["program/dispatch", "", {}, { "guest": "@entity.guest", "wire": true, "client": false, "orbital": "Keep", "event": "INIT", "route": "/", "mount": [{ "trait": "Keeper", "event": "INIT" }], "clientId": "tab-k", "emit": { "success": "FINISHED", "failure": "FAILED" } }]] }),
@@ -7702,7 +7719,7 @@ mod tests {
             "orbitals": [{
                 "name": "Opener",
                 "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "leg", "type": "string" }, { "name": "legRow", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
-                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "events": events,
@@ -7929,7 +7946,7 @@ mod tests {
             serde_json::json!([["set", "@entity.guest", "@payload.value.guest"], ["program/dispatch", "", {}, native]])
         };
         let mut transitions = vec![
-                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo" }) } else { serde_json::json!({ "split": true }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
+                        serde_json::json!({ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", if lolo { serde_json::json!({ "split": true, "mount": false, "kernel": "lolo", "integrations": "live" }) } else { serde_json::json!({ "split": true, "integrations": "live" }) }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": opened }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "BEGUN", "effects": [["set", "@entity.leg", "@payload.value.leg"], ["set", "@entity.legRow", "@payload.value.run.entityId"], leg_step] }),
                         serde_json::json!({ "from": "idle", "to": "idle", "event": "FINISHED", "effects": [["set", "@entity.answer", ["json/stringify", "@payload.value"]]] }),
@@ -7945,7 +7962,7 @@ mod tests {
             "orbitals": [{
                 "name": "Opener",
                 "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "leg", "type": "string" }, { "name": "legRow", "type": "string" }, { "name": "answer", "type": "string" }, { "name": "boot", "type": "string" }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
-                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "events": events,
@@ -8088,7 +8105,7 @@ mod tests {
             "orbitals": [{
                 "name": "Opener",
                 "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "opened", "type": "string" }, { "name": "legs", "type": "array", "items": { "type": "string" }, "default": [] }, { "name": "failures", "type": "array", "items": { "type": "string" }, "default": [] }] },
-                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "traits": [{
                     "name": "Opener", "linkedEntity": "Box",
                     "stateMachine": {
@@ -8209,28 +8226,28 @@ mod tests {
 
     #[test]
     fn a_hook_posted_into_a_hosted_guest_reaches_its_inbound_route_and_answers_its_status_and_body() {
-        let (answer, failures) = hook_answer(serde_json::json!({ "split": true }), "ping");
+        let (answer, failures) = hook_answer(serde_json::json!({ "integrations": "live", "split": true }), "ping");
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!((answer["status"].as_i64(), answer["body"].as_str()), (Some(200), Some("pong")), "{answer}");
     }
 
     #[test]
     fn a_hook_posted_into_a_guest_holding_its_declared_grants_is_delivered_the_same() {
-        let (answer, failures) = hook_answer(serde_json::json!({ "split": true, "declared": true }), "ping");
+        let (answer, failures) = hook_answer(serde_json::json!({ "integrations": "live", "split": true, "declared": true }), "ping");
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!((answer["status"].as_i64(), answer["body"].as_str()), (Some(200), Some("pong")), "{answer}");
     }
 
     #[test]
     fn control_a_hook_the_guest_does_not_declare_answers_the_kernels_not_found() {
-        let (answer, failures) = hook_answer(serde_json::json!({ "split": true }), "nope");
+        let (answer, failures) = hook_answer(serde_json::json!({ "integrations": "live", "split": true }), "nope");
         assert!(failures.is_empty(), "an undeclared name is the kernel's answer, not a failure: {failures:?}");
         assert_eq!(answer["status"].as_i64(), Some(404), "{answer}");
     }
 
     #[test]
     fn a_split_guest_answers_its_client_program_and_leaves_the_page_mount_to_its_viewer() {
-        let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true }));
+        let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
         assert!(failures.is_empty(), "{failures:?}");
         let client = opened["client"]["orbitals"][0]["traits"].as_array().cloned().unwrap_or_default();
         assert!(client.iter().any(|t| t["name"] == "Face"), "the viewer's kernel is handed the client program: {opened}");
@@ -8241,7 +8258,7 @@ mod tests {
     // G-ORBITAL-CORE-083: the open names the hash of the client program it hands over.
     #[test]
     fn a_split_open_answers_the_hash_of_the_client_program_it_hands_over() {
-        let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true }));
+        let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
         assert!(failures.is_empty(), "{failures:?}");
         let handed: orbital_core::OrbitalSchema = serde_json::from_value(opened["client"].clone()).unwrap_or_else(|e| panic!("{e}: {opened}"));
         let digest = orbital_core::program_ref::ProgramDigest::of(&handed).unwrap().to_hex();
@@ -8270,7 +8287,7 @@ mod tests {
 
     #[test]
     fn a_split_guest_hands_its_viewer_no_lazy_program_when_it_opens() {
-        let (opened, _, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "split": true }), split_legs());
+        let (opened, _, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), split_legs());
         assert!(failures.is_empty(), "{failures:?}");
         assert!(opened["client"].get("lazyPrograms").is_none(), "a lazy page loads when the viewer needs it, not at open: {opened}");
         assert_eq!(opened["client"]["lazyPages"][0]["orbRef"], "lazy/Late.orb", "the viewer's program still declares the lazy page: {opened}");
@@ -8278,7 +8295,7 @@ mod tests {
 
     #[test]
     fn a_split_guests_viewer_loads_one_lazy_page_by_its_file() {
-        let (_, answers, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })]);
+        let (_, answers, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })]);
         assert!(failures.is_empty(), "{failures:?}");
         let answer = &answers[0];
         assert_eq!(answer["file"], "lazy/Late.orb", "{answer}");
@@ -8288,7 +8305,7 @@ mod tests {
 
     #[test]
     fn edge_a_split_guest_refuses_a_lazy_file_it_does_not_carry_naming_it() {
-        let (_, answers, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Nowhere.orb" })]);
+        let (_, answers, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), vec![serde_json::json!({ "lazyFile": "lazy/Nowhere.orb" })]);
         assert!(answers.is_empty(), "{answers:?}");
         assert!(failures.iter().any(|f| f.contains("lazy/Nowhere.orb") && f.contains("not-found")), "{failures:?}");
     }
@@ -8367,7 +8384,7 @@ mod tests {
     fn g_cross_732_a_guest_opened_by_path_reads_a_lazy_page_beside_its_program_when_first_needed() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let port = SubstratePort(Arc::new(ReadsSplitBeside(Arc::clone(&asked))));
-        let (_, answers, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })], Some(port));
+        let (_, answers, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "integrations": "live", "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })], Some(port));
         assert!(failures.is_empty(), "{failures:?}");
         let traits = answers[0]["program"]["orbitals"][0]["traits"].as_array().cloned().unwrap_or_default();
         assert!(traits.iter().any(|t| t["name"] == "LateFace"), "the viewer gets the lazy page read beside the program: {:?}", answers[0]);
@@ -8378,7 +8395,7 @@ mod tests {
     fn control_a_guest_opened_by_path_reads_no_lazy_page_before_one_is_needed() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let port = SubstratePort(Arc::new(ReadsSplitBeside(Arc::clone(&asked))));
-        let (_, _, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true }), vec![], Some(port));
+        let (_, _, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "integrations": "live", "route": "/", "split": true }), vec![], Some(port));
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(*asked.lock(), vec!["program/read apps/split/app.orb".to_string()]);
     }
@@ -8399,10 +8416,10 @@ mod tests {
     #[test]
     fn a_split_guest_opened_by_path_off_the_dispatch_answers_its_legs_as_one_opened_by_value() {
         let (port, asked) = reading_split();
-        let (_, legs, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true, "key": "open" }), split_legs(), Some(port));
+        let (_, legs, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "integrations": "live", "route": "/", "split": true, "key": "open" }), split_legs(), Some(port));
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(*asked.lock(), vec!["program/read apps/split/app.orb".to_string()], "the host read the program once");
-        let (_, by_value, _) = split_guest_answers(serde_json::json!({ "route": "/", "split": true }));
+        let (_, by_value, _) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
         assert_eq!(legs.len(), by_value.len(), "{legs:?}");
         for (path, value) in legs.iter().zip(&by_value) {
             for field in ["success", "transitioned", "states", "clientEffectsByTrait"] {
@@ -8414,7 +8431,7 @@ mod tests {
     #[test]
     fn control_an_unkeyed_open_by_path_answers_in_place_as_one_by_value() {
         let (port, _) = reading_split();
-        let (_, legs, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true }), split_legs(), Some(port));
+        let (_, legs, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "integrations": "live", "route": "/", "split": true }), split_legs(), Some(port));
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(legs.len(), split_legs().len(), "{legs:?}");
     }
@@ -8423,7 +8440,7 @@ mod tests {
     #[test]
     fn a_path_open_with_program_declared_gives_no_program_port_to_a_guest_that_declares_none() {
         let (port, asked) = reading_split();
-        let (_, legs, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "route": "/", "split": true, "key": "open", "program": "declared" }), split_legs(), Some(port));
+        let (_, legs, failures) = split_guest_answers_hosted(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "integrations": "live", "route": "/", "split": true, "key": "open", "program": "declared" }), split_legs(), Some(port));
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(legs.len(), split_legs().len(), "{legs:?}");
         assert_eq!(*asked.lock(), vec!["program/read apps/split/app.orb".to_string()], "only the open read the program: the guest got no program port");
@@ -8432,21 +8449,21 @@ mod tests {
     #[test]
     fn edge_program_is_true_false_or_declared() {
         let (port, _) = reading_split();
-        let message = open_failure(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "split": true, "program": "yes" }), port);
+        let message = open_failure(serde_json::Value::Null, serde_json::json!({ "path": "apps/split/app.orb", "integrations": "live", "split": true, "program": "yes" }), port);
         assert!(message.contains("`program` is true, false or"), "{message}");
     }
 
     #[test]
     fn edge_a_path_the_host_cannot_read_fails_the_open_naming_it() {
         let (port, _) = reading_split();
-        let message = open_failure(serde_json::Value::Null, serde_json::json!({ "path": "apps/none/app.orb", "split": true, "key": "open" }), port);
+        let message = open_failure(serde_json::Value::Null, serde_json::json!({ "path": "apps/none/app.orb", "integrations": "live", "split": true, "key": "open" }), port);
         assert!(message.contains("apps/none/app.orb"), "{message}");
     }
 
     #[test]
     fn edge_a_program_value_and_a_path_together_are_refused() {
         let (port, asked) = reading_split();
-        let message = open_failure(split_program(), serde_json::json!({ "path": "apps/split/app.orb", "split": true }), port);
+        let message = open_failure(split_program(), serde_json::json!({ "path": "apps/split/app.orb", "integrations": "live", "split": true }), port);
         assert!(message.contains("not both"), "{message}");
         assert!(asked.lock().is_empty(), "nothing was read");
     }
@@ -8454,7 +8471,7 @@ mod tests {
     #[test]
     fn a_split_guest_naming_its_lazy_source_reads_a_lazy_page_from_its_host_only_when_asked() {
         let (port, asked) = resolving_late();
-        let (opened, answers, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })], Some(port));
+        let (opened, answers, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })], Some(port));
         assert!(failures.is_empty(), "{failures:?}");
         let traits = answers[0]["program"]["orbitals"][0]["traits"].as_array().cloned().unwrap_or_default();
         assert!(traits.iter().any(|t| t["name"] == "LateFace"), "{}", answers[0]);
@@ -8465,7 +8482,7 @@ mod tests {
     #[test]
     fn control_a_split_guest_naming_its_lazy_source_asks_its_host_for_nothing_when_it_opens() {
         let (port, asked) = resolving_late();
-        let (_, _, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true }), vec![], Some(port));
+        let (_, _, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), vec![], Some(port));
         assert!(failures.is_empty(), "{failures:?}");
         assert!(asked.lock().is_empty(), "no lazy page is read until one is needed: {:?}", asked.lock());
     }
@@ -8473,28 +8490,28 @@ mod tests {
     #[test]
     fn edge_a_lazy_file_its_host_has_no_page_for_is_refused_naming_it() {
         let (port, _) = resolving_late();
-        let (_, answers, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Nowhere.orb" })], Some(port));
+        let (_, answers, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), vec![serde_json::json!({ "lazyFile": "lazy/Nowhere.orb" })], Some(port));
         assert!(answers.is_empty(), "{answers:?}");
         assert!(failures.iter().any(|f| f.contains("lazy/Nowhere.orb") && f.contains("not-found")), "{failures:?}");
     }
 
     #[test]
     fn edge_a_host_without_a_program_port_cannot_read_a_named_lazy_source() {
-        let (_, answers, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })], None);
+        let (_, answers, failures) = split_guest_answers_hosted(split_program_with_lazy_source(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })], None);
         assert!(answers.is_empty(), "{answers:?}");
         assert!(failures.iter().any(|f| f.contains("pkg/site") && f.contains("unsupported")), "{failures:?}");
     }
 
     #[test]
     fn control_a_guest_that_is_not_split_refuses_a_lazy_page_ask() {
-        let (_, answers, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/" }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })]);
+        let (_, answers, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "integrations": "live" }), vec![serde_json::json!({ "lazyFile": "lazy/Late.orb" })]);
         assert!(answers.is_empty(), "{answers:?}");
         assert!(failures.iter().any(|f| f.contains("program/lazy") && f.contains("invalid")), "its viewer runs nothing, so it loads nothing: {failures:?}");
     }
 
     #[test]
     fn control_a_split_guest_without_lazy_programs_hands_no_lazy_client_programs() {
-        let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true }));
+        let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
         assert!(failures.is_empty(), "{failures:?}");
         assert!(opened["client"].get("lazyPrograms").is_none(), "{opened}");
     }
@@ -8503,7 +8520,7 @@ mod tests {
     fn a_split_guests_leg_without_wire_answers_the_whole_response_as_a_served_request_does() {
         let mut legs = split_legs();
         legs[1]["wire"] = serde_json::json!(false);
-        let (_, guest, failures) = split_guest_answers_with(serde_json::json!({ "route": "/", "split": true }), legs.clone());
+        let (_, guest, failures) = split_guest_answers_with(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), legs.clone());
         assert!(failures.is_empty(), "{failures:?}");
         let served = split_served_answers_with(legs);
         assert_eq!(guest[1].get("states"), served[1].get("states"), "guest {} served {}", guest[1], served[1]);
@@ -8512,7 +8529,7 @@ mod tests {
 
     #[test]
     fn control_a_guest_that_is_not_split_mounts_and_paints_its_page_itself() {
-        let (opened, legs, failures) = split_guest_answers(serde_json::json!({ "route": "/" }));
+        let (opened, legs, failures) = split_guest_answers(serde_json::json!({ "route": "/", "integrations": "live" }));
         assert!(opened.get("client").is_none(), "{opened}");
         assert!(opened["rendered"].to_string().contains("face"), "the guest runs its [client] traits when no viewer does: {opened}");
         assert!(legs.is_empty() && failures.len() == 2 && failures.iter().all(|f| f.contains("split: true")), "a wire leg is refused by a guest that is not split: {failures:?}");
@@ -8522,7 +8539,7 @@ mod tests {
     /// listener is a program-session trait that makes a keyed ask (std-mock-seed under std-app-layout).
     fn shelf_mount_leg_answers(listening: bool) -> (Vec<serde_json::Value>, Vec<String>) {
         let leg = serde_json::json!({ "wire": true, "client": true, "orbital": "Shelf", "event": "INIT", "clientId": "tab-shelf", "route": "/shelf", "mount": [{ "trait": "Shelf", "event": "INIT" }] });
-        let (_, legs, failures) = split_guest_answers_of(shelf_program(listening), serde_json::json!({ "route": "/shelf", "split": true }), vec![leg]);
+        let (_, legs, failures) = split_guest_answers_of(shelf_program(listening), serde_json::json!({ "integrations": "live", "route": "/shelf", "split": true }), vec![leg]);
         (legs, failures)
     }
 
@@ -8545,7 +8562,7 @@ mod tests {
     /// the leg carrying `lolo: null`.
     fn launchpad_shelf_mount_leg_answers(listening: bool) -> (Vec<serde_json::Value>, Vec<String>) {
         let leg = serde_json::json!({ "wire": true, "client": true, "lolo": null, "orbital": "Shelf", "event": "INIT", "clientId": "tab-shelf", "route": "/shelf", "mount": [{ "trait": "Shelf", "event": "INIT" }] });
-        let (_, legs, failures) = split_guest_answers_of(shelf_program(listening), serde_json::json!({ "route": "/shelf", "split": true, "grants": {} }), vec![leg]);
+        let (_, legs, failures) = split_guest_answers_of(shelf_program(listening), serde_json::json!({ "integrations": "live", "route": "/shelf", "split": true, "grants": {} }), vec![leg]);
         (legs, failures)
     }
 
@@ -8566,7 +8583,7 @@ mod tests {
 
     #[test]
     fn a_split_guests_wire_legs_answer_as_the_served_program_answers_them() {
-        let (_, legs, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true }));
+        let (_, legs, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
         assert!(failures.is_empty(), "{failures:?}");
         let served = split_served_answers();
         assert_eq!(legs.len(), served.len(), "every leg answered: {legs:?}");
@@ -8633,7 +8650,7 @@ mod tests {
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] },
                             { "key": "OPENED", "name": "Opened" }, { "key": "FAILED", "name": "Failed" }, { "key": "TICKED", "name": "Ticked" }, { "key": "DISPATCHED", "name": "Dispatched" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "declared": true, "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": opened_effects },
                             { "from": "idle", "to": "idle", "event": "TICKED", "effects": [["set", "@entity.items", ["array/concat", "@entity.items", [["json/stringify", "@payload.value.rendered"]]]]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failed", ["json/stringify", "@payload"]]] },
@@ -9295,7 +9312,7 @@ mod tests {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "ANSWERED", "name": "Answered", "payloadSchema": [{ "name": "value", "type": "object" }] }, { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }] }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "grants": {}, "program": asked }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "integrations": "live", "grants": {}, "program": asked }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["program/dispatch", "ASK", {}, { "guest": "@payload.value.guest", "emit": { "success": "ANSWERED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.seen", "@payload.value"]] },
                             { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.refused", "@payload.error"]] }
@@ -9974,7 +9991,7 @@ mod tests {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "OPEN", "name": "Open", "payloadSchema": [{ "name": "program", "type": "object", "required": true }] }, { "key": "OPENED", "name": "Opened" }, { "key": "RETURN", "name": "Return" }, { "key": "RETURNED", "name": "Returned" }, { "key": "FAILED", "name": "Failed" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "route": "/", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["set", "@entity.ask", ["object/get", ["array/first", "@payload.value.hostAsks"], "ask", ""]]] },
                             { "from": "idle", "to": "idle", "event": "RETURN", "effects": [["program/dispatch", returned, {}, { "guest": "@entity.guest", "emit": { "success": "RETURNED", "failure": "FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "RETURNED", "effects": [["set", "@entity.painted", ["json/stringify", "@payload.value.rendered"]]] },
@@ -11210,6 +11227,7 @@ mod tests {
         let mut program = serde_json::to_value(store_bound_program()).unwrap();
         program["orbitals"].as_array_mut().unwrap().push(serde_json::json!({
             "name": "Caller", "pages": [],
+            "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
             "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "string" }] },
             "traits": [{ "name": "Route", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
