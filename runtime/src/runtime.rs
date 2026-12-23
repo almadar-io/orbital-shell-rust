@@ -631,10 +631,11 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
     }
 
     fn dispatch_later(&self, ask: orbital_core::runtime::kernel::guest_hosting::GuestDispatch<'_>) {
-        let orbital_core::runtime::kernel::guest_hosting::GuestDispatch { trait_name, row, event, payload, viewer, cost, done } = ask;
+        let orbital_core::runtime::kernel::guest_hosting::GuestDispatch { trait_name, row, event, payload, viewer, cost, program, done } = ask;
         let host = &self.host;
         let target = row.map(|row| (trait_name, row));
         let start = orbital_core::runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned());
+        let start = orbital_core::runtime::kernel::guest_hosting::under_authority(start, program);
         let start = if cost { orbital_core::runtime::kernel::viewer_dispatch::measured_start(start) } else { start };
         host.post_sent_by(start, &self.posted(), target, host.guest_post())
             .when_ready(move |landed| done(landed.map_err(|e| dispatch_host_error(e).to_string())));
@@ -688,11 +689,21 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         let host = &self.host;
+        let mut completions = host.drain_completions();
+        let failed = completions.iter().enumerate().find_map(|(at, completion)| completion.outcomes.as_ref().err().map(|error| (at, format!("the completion {} failed: {error}", completion.event))));
+        if let Some((at, failure)) = failed {
+            completions.remove(at);
+            // The rest stay for the next pass.
+            if let Some(tap) = host.completion_tap.lock().as_mut() {
+                drop(tap.splice(0..0, completions));
+            }
+            return Err(failure);
+        }
         let mut outcomes = DispatchOutcomes::new();
         if let Some(ran) = host.lolo_ticks.lock().as_mut() {
             outcomes.extend(std::mem::take(ran));
         }
-        outcomes.extend(host.drain_completions().into_iter().filter_map(|completion| completion.outcomes.ok()).flatten());
+        outcomes.extend(completions.into_iter().filter_map(|completion| completion.outcomes.ok()).flatten());
         Ok(outcomes)
     }
 }
@@ -1905,12 +1916,9 @@ impl Host {
     fn finish_leg_for(&self, posted: &Posted, begun: &LegBegun, outcomes: Vec<(String, ProcessEventResult)>) -> Result<Value, LegFailure> {
         let turn = posted.in_session(begun.runs_in()).turn(&self.kernel);
         let response = turn.finish_request(&begun.open, &outcomes);
-        let client = match begun.plan {
-            RequestPlan::Input { .. } => None,
-            _ => begun.request.client_id.as_deref(),
-        };
+        let client = begun.request.client_id.as_deref();
         self.broadcast_persisted(&response, client);
-        self.respond_leg(&outcomes, response, begun.flags, begun.request.client_id.as_deref())
+        self.respond_leg(&outcomes, response, begun.flags, client)
     }
 
     /// A leg's response as its options ask for it: stream items, the browser's client view (`wire`), and framed bytes
@@ -2061,7 +2069,21 @@ impl Host {
         }));
     }
 
-    /// Process an event for a specific entity, in `session` (`None`: the program).
+    /// Where an outside call steps: the session it names; naming none, the scratch session the kernel admits the signed-out
+    /// visitor to, held for as long as the returned hold (EXEC-DIST-19).
+    fn outside_call(&self, session: Option<&str>) -> Result<(Posted, Option<orbital_core::runtime::kernel::RequestSession>), HostError> {
+        if session.is_some() {
+            return Ok((Posted::default().in_session(session), None));
+        }
+        let admitted = self.kernel.program_turn().admit_or_refuse(None, false, true).map_err(|failure| HostError::Configuration(failure.into_parts().0))?;
+        let orbital_core::runtime::kernel::RequestSession::Scratch(entry) = &admitted else {
+            return Err(HostError::Configuration("an outside call naming no session was admitted outside a scratch session".to_string()));
+        };
+        let posted = Posted::default().in_session(entry.scratch_id());
+        Ok((posted, Some(admitted)))
+    }
+
+    /// Process an event for a specific entity, in `session` (`None`: a signed-out visitor).
     pub fn process_event(
         &self,
         session: Option<&str>,
@@ -2070,7 +2092,7 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<ProcessEventResult, HostError> {
-        let outcomes = self.dispatch_continuing_for(&Posted::default().in_session(session), DispatchAsk { trait_name, entity_id, event_name, payload, delivery: None, log: None })?;
+        let outcomes = self.dispatch_continuing(session, DispatchAsk { trait_name, entity_id, event_name, payload, delivery: None, log: None })?;
         outcomes
             .into_iter()
             .next()
@@ -2094,7 +2116,8 @@ impl Host {
             Ok(credential) => credential,
             Err(failed) => return failed,
         };
-        match self.post_sent_by(self.inbound_start(&route, headers, raw_body, credential), &Posted::default(), None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait() {
+        let posted = Posted { mount: Some(Default::default()), ..Posted::default() };
+        match self.post_sent_by(self.inbound_start(&route, headers, raw_body, credential), &posted, None, orbital_core::runtime::kernel::viewer_dispatch::PostTo::Viewer).wait() {
             Ok(outcomes) => RuntimeKernel::inbound_answer(&route, &outcomes),
             Err(error) => inbound_dispatch_failed(&error),
         }
@@ -2188,7 +2211,7 @@ impl Host {
     /// `RuntimeKernel::dispatch`): the target trait plus every trait that listens for
     /// the event (and any it emits). Returns one outcome per processed trait so the
     /// route merges them into a single response — so a button's `CREATE` reaches the
-    /// modal trait that listens for it. The dispatch steps in `session` (`None`: the program).
+    /// modal trait that listens for it. The dispatch steps in `session` (`None`: a signed-out visitor).
     pub fn dispatch(
         &self,
         session: Option<&str>,
@@ -2202,7 +2225,8 @@ impl Host {
 
     /// [`Self::dispatch`] for a request carrying a client-begun dispatch's `delivery` / `dispatch_log`.
     pub fn dispatch_continuing(&self, session: Option<&str>, ask: DispatchAsk<'_>) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.dispatch_continuing_for(&Posted::default().in_session(session), ask)
+        let (posted, _visitor) = self.outside_call(session)?;
+        self.dispatch_continuing_for(&posted, ask)
     }
 
     /// [`Self::dispatch_continuing`] for `posted`'s tab and route mount.
@@ -2258,7 +2282,8 @@ impl Host {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, HostError> {
-        self.dispatch_each_for(&Posted::default().in_session(session), traits, entity_id, event_name, payload)
+        let (posted, _visitor) = self.outside_call(session)?;
+        self.dispatch_each_for(&posted, traits, entity_id, event_name, payload)
     }
 
     /// [`Self::dispatch_each`] for `posted`'s tab and route mount.
@@ -2493,7 +2518,73 @@ mod tests {
     }
 
     fn dispatched(guest: &dyn orbital_core::runtime::kernel::guest_hosting::GuestHost, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, String> {
-        landed(guest, |done| guest.dispatch_later(orbital_core::runtime::kernel::guest_hosting::GuestDispatch { trait_name, row, event, payload, viewer: None, cost: false, done }))
+        landed(guest, |done| guest.dispatch_later(orbital_core::runtime::kernel::guest_hosting::GuestDispatch { trait_name, row, event, payload, viewer: None, cost: false, program: false, done }))
+    }
+
+    /// Whether a guest dispatch holding program authority, or none, created a row only the program may create.
+    fn program_only_create_refused(program: bool) -> bool {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
+        let guest = hosting.open(GuestIntegrations::Live, None, &[], false);
+        let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Kept", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Kept",
+                "entity": { "name": "Doc", "persistence": "persistent", "collection": "docs", "read_policy": true, "create_policy": ["=", "@user.program", true], "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Keeper", "linkedEntity": "Doc",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "KEEP", "name": "Keep" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "KEEP", "effects": [["persist", "create", "Doc", {}]] }]
+                    }
+                }]
+            }]
+        }))
+        .expect("schema");
+        guest.register(schema).expect("registers");
+        let outcomes = landed(guest.as_ref(), |done| {
+            guest.dispatch_later(orbital_core::runtime::kernel::guest_hosting::GuestDispatch { trait_name: "Keeper", row: None, event: "KEEP", payload: Value::Null, viewer: None, cost: false, program, done })
+        })
+        .expect("the dispatch lands");
+        assert!(!outcomes.is_empty(), "the dispatch stepped");
+        outcomes.iter().any(|(_, step)| step.effect_results.iter().any(|result| result.error.is_some()))
+    }
+
+    #[test]
+    fn a_guest_dispatch_holding_program_authority_steps_as_the_program() {
+        assert!(!program_only_create_refused(true));
+    }
+
+    #[test]
+    fn control_a_guest_dispatch_without_program_authority_is_refused() {
+        assert!(program_only_create_refused(false));
+    }
+
+    #[test]
+    fn c55_a_failed_completion_reaches_the_guests_opener() {
+        let (guest, failure) = guest_with_completions(vec![Err("the trait is gone".to_string()), Ok(DispatchOutcomes::new())]);
+        let refused = orbital_core::runtime::kernel::guest_hosting::GuestHost::tick_pass(&guest).expect_err("the failure is reported");
+        assert!(refused.contains("DONE") && refused.contains(&failure), "{refused}");
+        assert_eq!(guest.host.drain_completions().len(), 1, "the other completion stays for the next pass");
+    }
+
+    #[test]
+    fn control_c55_successful_completions_are_returned() {
+        let (guest, _) = guest_with_completions(vec![Ok(DispatchOutcomes::new())]);
+        assert!(orbital_core::runtime::kernel::guest_hosting::GuestHost::tick_pass(&guest).is_ok());
+    }
+
+    /// A guest whose host holds one delivered completion per entry, and the first failure's text.
+    fn guest_with_completions(results: Vec<Result<DispatchOutcomes, String>>) -> (GuestOf, String) {
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.tap_completions();
+        let failure = results.iter().find_map(|result| result.as_ref().err().cloned()).unwrap_or_default();
+        if let Some(tap) = host.completion_tap.lock().as_mut() {
+            tap.extend(results.into_iter().map(|outcomes| orbital_core::step_replay::StepCompletion { event: "DONE".to_string(), payload: Value::Null, failed: outcomes.is_err(), outcomes }));
+        }
+        let live = Mutex::new(host.subscribe_live());
+        (GuestOf { host, live }, failure)
     }
 
     /// One step outside a tick, a held completion and a frame: in `leg`, or in no leg.
@@ -3863,6 +3954,8 @@ mod tests {
                 "name": "Live",
                 "entity": { "name": "Feed", "persistence": "runtime", "read_policy": true, "fields": [
                     { "name": "id", "type": "string" }, { "name": "seen", "type": "string", "default": "" }, { "name": "error", "type": "string" }] },
+                "osGrants": { "proc": [{ "target": "introspect", "kinds": ["read"] }] },
+                "pages": [{ "name": "Screen", "path": "/", "traits": [{ "ref": "Screen" }] }],
                 "traits": [{
                     "name": "Watch", "linkedEntity": "Feed",
                     "stateMachine": {
@@ -3870,17 +3963,47 @@ mod tests {
                         "events": [{ "key": "OPEN", "name": "Open" }, { "key": "OPEN_UNKEYED", "name": "Open unkeyed" }, { "key": "STOP", "name": "Stop" },
                             { "key": "ITEM", "name": "Item" }, { "key": "LIVE_FAILED", "name": "Live failed" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/live", {}, { "key": "feed", "emit": { "onMessage": "ITEM", "failure": "LIVE_FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/live", { "clientId": "tab-live" }, { "key": "feed", "emit": { "onMessage": "ITEM", "failure": "LIVE_FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "OPEN_UNKEYED", "effects": [["program/live", {}, { "emit": { "onMessage": "ITEM", "failure": "LIVE_FAILED" } }]] },
                             { "from": "idle", "to": "idle", "event": "STOP", "effects": [["cancel-call", "feed"]] },
                             { "from": "idle", "to": "idle", "event": "ITEM", "effects": [["set", "@entity.seen", ["str/concat", "@entity.seen", "@payload.value.event"]]] },
                             { "from": "idle", "to": "idle", "event": "LIVE_FAILED", "effects": [["set", "@entity.error", "@payload.error"]] }
                         ]
                     }
+                }, {
+                    "name": "Screen", "linkedEntity": "Feed",
+                    "listens": [
+                        { "event": "E1", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Watch" } },
+                        { "event": "E2", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Watch" } },
+                        { "event": "E3", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Watch" } },
+                        { "event": "DELTA", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Watch" } }
+                    ],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "HEARD", "name": "Heard" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "feed" }]] },
+                            { "from": "idle", "to": "idle", "event": "HEARD" }
+                        ]
+                    }
                 }]
             }]
         }))
         .expect("the program parses")
+    }
+
+    /// The page of `client` mounts `trait_name`: its `listens` lines are what a pushed emit reaches that client by.
+    fn mount_trait(runtime: &Host, orbital: &str, trait_name: &str, client: &str) {
+        leg_answer(runtime, serde_json::json!({ "wire": true, "client": false, "orbital": orbital, "event": "INIT", "clientId": client, "mount": [{ "trait": trait_name, "event": "INIT" }] })).expect("the page mounts");
+    }
+
+    fn open_feed(runtime: &Host, event: &str) {
+        mount_trait(runtime, "Live", "Screen", "tab-live");
+        runtime.dispatch(Some("tab-live"), "Watch", "default", event, Value::Null).unwrap();
+    }
+
+    fn feed_entity(runtime: &Host) -> serde_json::Value {
+        serde_json::to_value(&runtime.kernel.host_turn(Some("tab-live")).snapshot_trait("Watch", Some("default")).entity).unwrap()
     }
 
     fn broadcast(runtime: &Host, event: &str) {
@@ -3898,7 +4021,7 @@ mod tests {
     fn feed(runtime: &Host, until: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Watch", Some("default")).entity).unwrap();
+            let entity = feed_entity(runtime);
             if until(&entity) || std::time::Instant::now() > deadline {
                 return entity;
             }
@@ -3910,12 +4033,12 @@ mod tests {
     fn a_keyed_live_subscribe_receives_each_broadcast_in_order_until_cancelled() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
-        runtime.dispatch(None, "Watch", "default", "OPEN", Value::Null).unwrap();
+        open_feed(&runtime, "OPEN");
         broadcast(&runtime, "E1");
         broadcast(&runtime, "E2");
         let entity = feed(&runtime, |e| e["seen"] == "E1E2");
         assert_eq!(entity["seen"], "E1E2", "both broadcasts arrived, in order: {entity}");
-        runtime.dispatch(None, "Watch", "default", "STOP", Value::Null).unwrap();
+        runtime.dispatch(Some("tab-live"), "Watch", "default", "STOP", Value::Null).unwrap();
         broadcast(&runtime, "E3");
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(feed(&runtime, |_| true)["seen"], "E1E2", "cancel-call stopped the stream");
@@ -3924,7 +4047,7 @@ mod tests {
     fn idle_feed() -> Arc<Host> {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
-        runtime.dispatch(None, "Watch", "default", "OPEN", Value::Null).unwrap();
+        open_feed(&runtime, "OPEN");
         std::thread::sleep(std::time::Duration::from_millis(200));
         runtime
     }
@@ -3932,7 +4055,7 @@ mod tests {
     fn seen_within(runtime: &Host, wanted: &str, wait: std::time::Duration) -> serde_json::Value {
         let deadline = std::time::Instant::now() + wait;
         loop {
-            let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Watch", Some("default")).entity).unwrap();
+            let entity = feed_entity(runtime);
             if entity["seen"] == wanted || std::time::Instant::now() > deadline {
                 return entity;
             }
@@ -3973,12 +4096,15 @@ mod tests {
         use orbital_core::runtime::os_host::completion::StreamPoll;
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
-        let mut source = host_live_stream(&runtime, None, None);
+        mount_trait(&runtime, "Live", "Screen", "tab-live");
+        let mut source = host_live_stream(&runtime, Some("tab-live".to_string()), None);
+        let mut anonymous = host_live_stream(&runtime, None, None);
         let item = delta_item();
         live_send(&runtime.kernel, &runtime.live_tx, item);
         let StreamPoll::Item(first) = source() else { panic!("the reader gets the item") };
         assert_ne!(orbital_core::json_value::value_to_json(&first)["type"], "resync");
         assert!(matches!(source(), StreamPoll::Waiting));
+        assert!(matches!(anonymous(), StreamPoll::Waiting), "a stream naming no client is pushed no item (EXEC-DIST-9)");
     }
 
     #[test]
@@ -4130,7 +4256,8 @@ mod tests {
         runtime.register_schema(live_program()).unwrap();
         let mut source = trace_source(&runtime, serde_json::json!({ "traits": ["Watch"] }));
         trace_poll(&mut source);
-        runtime.dispatch(None, "Watch", "default", "OPEN", Value::Null).unwrap();
+        mount_trait(&runtime, "Live", "Screen", "tab-live");
+        runtime.dispatch(Some("tab-live"), "Watch", "default", "OPEN", Value::Null).unwrap();
         let open = trace_poll(&mut source);
         assert_eq!(open["dispatch"]["outcomes"][0]["event"], "OPEN");
         assert_eq!(open["dispatch"]["asks"].as_array().unwrap().len(), 1, "the opening dispatch keeps its own I/O ask");
@@ -4274,7 +4401,7 @@ mod tests {
     fn control_an_unkeyed_live_subscribe_is_refused() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
-        runtime.dispatch(None, "Watch", "default", "OPEN_UNKEYED", Value::Null).unwrap();
+        open_feed(&runtime, "OPEN_UNKEYED");
         broadcast(&runtime, "E1");
         let entity = feed(&runtime, |e| e["error"].is_string());
         assert!(entity["error"].as_str().unwrap_or_default().contains("give it a key"), "{entity}");
@@ -4324,17 +4451,16 @@ mod tests {
         orbital_core::Calendar { minute: 0, hour: 12, day: 1, month: 1, weekday: 1, minute_key: 1 }
     }
 
-    /// Whether a peer's live window is sent the relayed firing of a background tick over an entity declaring `access`.
-    fn a_peer_is_sent_the_relayed_tick(access: serde_json::Value) -> bool {
+    // A tick reaches a peer only through what it emits.
+    #[test]
+    fn c50_a_background_tick_with_no_emit_reaches_no_peer() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        let mut entity = serde_json::json!({ "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] });
-        entity.as_object_mut().unwrap().extend(access.as_object().unwrap().clone());
         let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
             "name": "Clock",
             "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Clock",
-                "entity": entity,
+                "entity": { "name": "Note", "persistence": "runtime", "read_policy": true, "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{
                     "name": "Pulse", "linkedEntity": "Note",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
@@ -4344,26 +4470,21 @@ mod tests {
         }))
         .expect("the program parses");
         runtime.register_schema(schema).unwrap();
-        assert!(runtime.kernel.keep_clock(), "the kernel's clock closes the relay window");
+        assert!(runtime.kernel.keep_clock(), "the kernel's clock runs");
         mount_session(&runtime, "tab-peer");
         let mut peer = runtime.kernel.open_live_stream("tab-peer", None).expect("the peer's stream opens");
         let mut live = runtime.subscribe_live();
         runtime.kernel.send_due_tick("Pulse", "beat");
+        runtime.kernel.settle_host_work();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(live.try_recv().is_err(), "nothing is released to the broadcast");
         let event = orbital_core::tick_event_key("beat");
-        assert!(!items_of(&mut live, &event).is_empty(), "the window's close releases the firing");
-        // The kernel fills the clients' windows before it releases an item to the broadcast.
-        std::iter::from_fn(|| peer.next(&runtime.kernel).expect("the viewer is judged")).any(|frame| frame.item.event == event)
-    }
-
-    // EXEC-TICK-7: a tick the server fires reaches a peer with no host deciding to relay it.
-    #[test]
-    fn a_background_server_tick_reaches_a_peer_at_the_relay_window() {
-        assert!(a_peer_is_sent_the_relayed_tick(serde_json::json!({ "read_policy": true })));
+        assert!(std::iter::from_fn(|| peer.next(&runtime.kernel).expect("the viewer is judged")).all(|frame| frame.item.event != event), "the peer's window holds no firing");
     }
 
     #[test]
-    fn control_a_read_server_emitters_relayed_tick_is_withheld_from_a_peer() {
-        assert!(!a_peer_is_sent_the_relayed_tick(serde_json::json!({ "access_waivers": { "read_server": "server only" } })));
+    fn control_c50_a_background_ticks_emit_is_released() {
+        assert_eq!(peer_item_of_a_saving_tick("string").event, "NOTE_SAVED");
     }
 
     /// The peers' `NOTE_SAVED` item of a background tick's persist, whose contract declares `title` as `title_type`.
@@ -4402,11 +4523,19 @@ mod tests {
             "orbitals": [{
                 "name": "Clock",
                 "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["=", "@entity.ownerId", "@user.id"], "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
+                "pages": [{ "name": "Notes", "path": "/", "traits": [{ "ref": "Screen" }] }],
                 "traits": [{
                     "name": "Pulse", "linkedEntity": "Note",
                     "emits": [{ "event": "NOTE_SAVED", "payloadSchema": [{ "name": "ownerId", "type": "string" }] }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
                     "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["persist", "create", "Note", { "ownerId": "u1" }, { "emit": { "success": "NOTE_SAVED" } }]] }]
+                }, {
+                    "name": "Screen", "linkedEntity": "Note",
+                    "listens": [{ "event": "NOTE_SAVED", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Pulse" } }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }, { "key": "HEARD", "name": "Heard" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "notes" }]] },
+                            { "from": "idle", "to": "idle", "event": "HEARD" }] }
                 }]
             }]
         }))
@@ -4416,6 +4545,8 @@ mod tests {
         runtime.persistence.create("Note", &serde_json::from_value(serde_json::json!({ "ownerId": "seed" })).unwrap()).unwrap();
         sign_in(&runtime, "tab-own", "u1");
         sign_in(&runtime, "tab-peer", "u2");
+        mount_trait(&runtime, "Clock", "Screen", "tab-own");
+        mount_trait(&runtime, "Clock", "Screen", "tab-peer");
         let mut owner =runtime.kernel.open_live_stream("tab-own", None).expect("the owner's stream opens");
         let mut peer = runtime.kernel.open_live_stream("tab-peer", None).expect("the peer's stream opens");
         let mut live = runtime.subscribe_live();
@@ -4928,6 +5059,54 @@ mod tests {
     }
 
     #[test]
+    fn q1_a_hook_with_no_client_is_judged_signed_out() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(who_hook_program(None)).unwrap();
+        sign_in(&runtime, "s-alice", "alice");
+        let answer = runtime.deliver_inbound("who", [], "{}");
+        assert_eq!((answer.status, answer.body.as_str()), (200, "anonymous"));
+    }
+
+    /// `Notes.SAVE`, an input of `tab-1` that persists a note: the pushed `NOTE_SAVED` item.
+    fn pushed_item_of_an_input() -> LiveBroadcastItem {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let schema: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Desk",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+                "traits": [{
+                    "name": "Notes", "linkedEntity": "Note",
+                    "emits": [{ "event": "NOTE_SAVED", "payloadSchema": [{ "name": "title", "type": "string" }] }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "SAVE", "name": "Save", "input": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE", "effects": [["persist", "create", "Note", { "title": "t" }, { "emit": { "success": "NOTE_SAVED" } }]] }]
+                    }
+                }]
+            }]
+        }))
+        .expect("the program parses");
+        runtime.register_schema(schema).unwrap();
+        mount_session(&runtime, "tab-1");
+        let mut live = runtime.subscribe_live();
+        dispatch_request(&runtime, serde_json::json!({ "orbital": "Desk", "targetTrait": "Notes", "event": "SAVE", "input": true, "clientId": "tab-1" })).unwrap();
+        items_of(&mut live, "NOTE_SAVED").into_iter().next().expect("the input's write is pushed")
+    }
+
+    #[test]
+    fn q14_an_input_dispatch_is_attributed_to_its_client() {
+        let item = pushed_item_of_an_input();
+        assert_eq!(item.origin_client_id.as_deref(), Some("tab-1"), "{item:?}");
+    }
+
+    #[test]
+    fn control_c18_an_inputs_row_writes_reach_other_clients() {
+        assert!(pushed_item_of_an_input().addressed_to(Some("tab-2")));
+    }
+
+    #[test]
     fn an_inbound_delivery_naming_a_session_runs_as_that_sessions_identity() {
         let (state, answer) = go_who(Some("s-alice"), None);
         assert_eq!(state, "done", "{answer}");
@@ -5202,7 +5381,10 @@ mod tests {
         use orbital_core::runtime::kernel::schedule::Schedule;
         use std::sync::mpsc;
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        host.register_schema(relay_program(false)).unwrap();
+        let mut program = serde_json::to_value(relay_program(false)).unwrap();
+        // The turns held below are the program's: a `page boot` trait is what states that (EXEC-DIST-9).
+        program["orbitals"][0]["pages"] = serde_json::json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Agent" }, { "ref": "Worker" }] }]);
+        host.register_schema(serde_json::from_value(program).expect("the program parses")).unwrap();
         let schedule = Schedule::new();
         schedule.pick_runnables();
         host.kernel.follow_schedule(schedule.clone(), "relay");
@@ -5231,24 +5413,35 @@ mod tests {
             assert!(lineage.open_tickets() > 0, "{when}: the lineage holds no open ticket while the answer is still coming");
             assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "{when}: the wait ended before the answer could have come");
         };
-        schedule.await_at("pick:program");
+        // Whichever mailbox the turn is for: the delivery's visitor asks the later ones, so not all are the program's.
+        let held = || schedule.await_parked(1).remove(0);
+        // An allowed turn stays listed as parked until its scheduler thread takes it up.
+        let release = |point: String| {
+            let picked = || schedule.passed().iter().filter(|passed| passed.starts_with("pick:")).count();
+            let before = picked();
+            schedule.allow(&point);
+            while picked() == before {
+                std::thread::yield_now();
+            }
+        };
+        let delivering_turn = held();
         holding("the delivering dispatch's turn, held at its pick");
-        schedule.allow("pick:program");
+        release(delivering_turn);
         sent_rx.recv().expect("the delivering dispatch's reply was sent");
         holding("after the delivering dispatch's reply, before the work dispatch runs");
-        schedule.await_at("pick:program");
+        let work_turn = held();
         holding("the keyed work dispatch's turn, held at its pick");
         if withdraw {
             let keys = host.open_calls();
             assert_eq!(keys.len(), 1, "the keyed ask is the one open call: {keys:?}");
             assert!(host.handles.completions.cancel(&keys[0]), "the booked ask was still pending");
-            schedule.allow("pick:program");
+            schedule.allow(&work_turn);
             schedule.run_free();
         } else {
-            schedule.allow("pick:program");
-            schedule.await_at("pick:program");
+            release(work_turn);
+            let completion_turn = held();
             holding("the work dispatch's reply sent, the completion mailed and not yet run");
-            schedule.allow("pick:program");
+            schedule.allow(&completion_turn);
             schedule.run_free();
         }
         let answer = done_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the wait gave an answer");
@@ -5714,22 +5907,16 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_stamped_request_reaches_a_peer_only_when_admitted_and_its_step_ran() {
+    fn c50_a_tick_stamped_post_reaches_no_peer_unless_an_emit_does() {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(relaying_program()).unwrap();
-        assert!(host.kernel.keep_clock(), "the kernel's clock closes the relay window");
-        for tab in ["tab-refused", "tab-guard", "tab-ran"] {
-            mount_session(&host, tab);
-        }
+        assert!(host.kernel.keep_clock(), "the kernel's clock runs");
+        mount_session(&host, "tab-ran");
         let mut live = host.subscribe_live();
-        let post = |target: &str, tab: &str, locale: &str| {
-            leg_answer(&host, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": target, "event": "GO", "tick": "beat", "clientId": tab, "locale": locale }))
-        };
-        assert!(post("Watcher", "tab-refused", "xx").is_err(), "refused before admission");
-        post("Shut", "tab-guard", "en").expect("a guard rejection is an answer");
-        post("Watcher", "tab-ran", "en").expect("the step runs");
-        let origins: Vec<Option<String>> = items_of(&mut live, "GO").into_iter().map(|item| item.origin_client_id).collect();
-        assert_eq!(origins, [Some("tab-ran".to_string())]);
+        leg_answer(&host, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Watcher", "event": "GO", "tick": "beat", "clientId": "tab-ran", "locale": "en" })).expect("control: the step runs");
+        host.kernel.settle_host_work();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(std::iter::from_fn(|| live.try_recv().ok()).all(|item| item.event != "GO"), "the post itself is not relayed");
     }
 
     #[test]
@@ -5758,13 +5945,14 @@ mod tests {
     }
 
     #[test]
-    fn control_a_non_wire_request_naming_no_client_is_answered_whole() {
+    fn a_non_wire_request_naming_no_client_is_answered_as_the_signed_out_visitor() {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(relaying_program()).unwrap();
         let answer = leg_answer(&host, serde_json::json!({ "client": false, "stream": true, "orbital": "Vault", "targetTrait": "Teller", "event": "TELL" })).expect("the leg answers");
         let complete: Vec<&serde_json::Value> = answer["items"].as_array().expect("a stream").iter().filter(|item| item["type"] == "complete").collect();
         let told = serde_json::to_string(&complete).unwrap();
-        assert!(told.contains("row-ana") && told.contains("row-bo"), "{told}");
+        assert!(told.contains("TOLD"), "control: the step ran and its emits are answered: {told}");
+        assert!(!told.contains("row-ana") && !told.contains("row-bo"), "no row's `@read` admits the visitor: {told}");
     }
 
     #[test]
@@ -10232,14 +10420,20 @@ mod tests {
         assert!(emitted.contains(&"SHOWN"), "the page trait's emit for the browser rides the push: {frame}");
     }
 
+    /// A request naming no session is a visitor's throwaway one (EXEC-SEED-5): what it is pushed reaches no tab.
+    fn reaches_no_tab(items: &[LiveBroadcastItem]) -> bool {
+        items.iter().filter(|item| item.dispatch.is_some()).all(|item| !item.addressed_to(None) && !item.addressed_to(Some("tab-1")))
+    }
+
     #[test]
-    fn control_a_boot_traits_completion_no_tab_asked_for_pushes_no_dispatch() {
+    fn control_a_boot_traits_completion_no_tab_asked_for_pushes_no_tab_a_dispatch() {
         let dir = scratch_dir();
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(boot_upload_to_a_page_trait(&dir)).unwrap();
         let mut live = runtime.subscribe_live();
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Main", "targetTrait": "Panel", "event": "GO" })).unwrap();
-        assert!(items_of(&mut live, "DONE").iter().all(|item| item.dispatch.is_none()), "no tab asked: no dispatch is pushed");
+        let pushed = items_of(&mut live, "DONE");
+        assert!(reaches_no_tab(&pushed), "no tab asked: no tab is sent the dispatch: {pushed:?}");
     }
 
     // G-CROSS-855: the host sends the items the kernel function makes, numbered by the kernel's frames, so the node host
@@ -10631,7 +10825,8 @@ mod tests {
         runtime.register_schema(deferred_reader(&dir)).unwrap();
         let mut live = runtime.subscribe_live();
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ" })).unwrap();
-        assert!(items_of(&mut live, "READ_DONE").is_empty());
+        let pushed = items_of(&mut live, "READ_DONE");
+        assert!(reaches_no_tab(&pushed), "{pushed:?}");
     }
     fn deferred_counter_reader(dir: &std::path::Path, done_rewrites_list: bool) -> orbital_core::OrbitalSchema {
         let mut program = serde_json::to_value(deferred_reader(dir)).unwrap();
@@ -10755,7 +10950,8 @@ mod tests {
     #[test]
     fn control_a_tool_dispatch_with_no_asking_tab_pushes_to_no_one() {
         let (_runtime, mut live) = tool_painter_asked_by(None);
-        assert!(items_of(&mut live, "SHOW").is_empty());
+        let pushed = items_of(&mut live, "SHOW");
+        assert!(reaches_no_tab(&pushed), "{pushed:?}");
     }
 
     #[test]
@@ -11054,7 +11250,8 @@ mod tests {
 
     #[test]
     fn control_a_tool_dispatched_from_a_completion_with_no_asking_tab_pushes_to_no_one() {
-        assert!(later_event_asked_by(None, "LATE_DONE").is_empty());
+        let pushed = later_event_asked_by(None, "LATE_DONE");
+        assert!(reaches_no_tab(&pushed), "{pushed:?}");
     }
 
     #[test]
@@ -11070,7 +11267,8 @@ mod tests {
 
     #[test]
     fn control_what_a_tool_dispatch_defers_with_no_asking_tab_pushes_to_no_one() {
-        assert!(later_read_asked_by(None).is_empty());
+        let pushed = later_read_asked_by(None);
+        assert!(reaches_no_tab(&pushed), "{pushed:?}");
     }
 
     fn completion_row(done_rewrites_list: bool) -> serde_json::Value {
@@ -11489,11 +11687,12 @@ mod tests {
     }
 
     #[test]
-    fn control_an_ask_naming_no_client_and_no_wire_runs_in_the_program_session() {
+    fn an_outside_ask_naming_no_client_and_no_wire_is_its_own_scratch_session() {
         let runtime = session_host(false);
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), serde_json::json!({})).unwrap();
         let read = session_dispatch(&runtime, "Viewer", "READ_BACK", None, serde_json::json!({})).unwrap();
-        assert_eq!(frames_in(&read)["Viewer"]["seen"], "app");
+        assert_ne!(frames_in(&read)["Viewer"]["seen"], "app", "an ask naming no client left a frame behind");
+        assert!(runtime.kernel.frame_sessions().is_empty(), "a scratch session outlived its dispatch: {:?}", runtime.kernel.frame_sessions());
     }
 
     #[test]
@@ -12011,7 +12210,7 @@ mod tests {
         let mut program = serde_json::json!({
             "name": name, "typeContractVersion": 1,
             "orbitals": [{ "name": "Notes", "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Noter", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }], "pages": [] }]
+                "traits": [{ "name": format!("Noter_{}", name.replace('-', "_")), "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }], "pages": [] }]
         });
         if let Some(locales) = locales {
             program["locales"] = serde_json::json!(locales);
