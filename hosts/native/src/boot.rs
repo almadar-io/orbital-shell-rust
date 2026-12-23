@@ -395,16 +395,16 @@ mod composed_tests {
         let emitter = serde_json::json!({ "name": "Emitter", "linkedEntity": "Note",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", {}]] }] },
-            "emits": [{ "event": "PING" }] });
+            "emits": [{ "event": "PING", "scope": "external" }] });
         let hear = serde_json::json!({ "name": "Hear", "linkedEntity": "Memo",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
                 "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD" }] },
-            "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Emitter" } }] });
+            "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "orbital", "orbital": "Main", "trait": "Emitter" } }] });
         let main = serde_json::json!({
             "name": "app", "typeContractVersion": 1,
             "orbitals": [orbital("Main", "Note", emitter)],
             "lazyPages": [{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb",
-                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Emitter" } }] }] }]
+                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "orbital", "orbital": "Main", "trait": "Emitter" } }] }] }]
         });
         std::fs::write(dir.join("app.orb"), main.to_string()).unwrap();
         if with_lazy_file {

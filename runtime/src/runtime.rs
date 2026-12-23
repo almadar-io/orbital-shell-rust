@@ -2778,15 +2778,16 @@ mod tests {
 
     fn wait_then_finish_with(options: serde_json::Value, finish: bool) -> Result<serde_json::Value, String> {
         let runtime = replying_host(&options);
-        runtime.dispatch(None, "Asker", "default", "GO", Value::Null).unwrap();
+        mount_session(&runtime, "tab");
+        runtime.dispatch(Some("tab"), "Asker", "default", "GO", Value::Null).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         if finish {
             let payload = args_of(&[serde_json::json!({ "key": "k1" })]).remove(0);
-            runtime.dispatch(None, "Work", "default", "FINISH", payload).unwrap();
+            runtime.dispatch(Some("tab"), "Work", "default", "FINISH", payload).unwrap();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Asker", Some("default")).entity).unwrap();
+            let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab")).snapshot_trait("Asker", Some("default")).entity).unwrap();
             if let Some(failed) = entity["failed"].as_str().filter(|f| !f.is_empty()) {
                 return Err(failed.to_string());
             }
@@ -2917,11 +2918,12 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        mount_session(&runtime, "tab-g");
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut asked = false;
         loop {
-            let opener = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+            let opener = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some("default")).entity).unwrap();
             assert!(opener["failed"].as_str().is_none_or(str::is_empty), "the open was refused: {opener}");
             let host = recording.hosts.lock().first().and_then(std::sync::Weak::upgrade);
             if let Some(host) = host {
@@ -3039,17 +3041,18 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        let snapshot = || serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        mount_session(&runtime, "tab-g");
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let snapshot = || serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         let settled = |e: &serde_json::Value| e["reply"].is_string() || e["failed"].as_str().is_some_and(|f| !f.is_empty());
         std::thread::sleep(std::time::Duration::from_millis(200));
         match then {
             Then::Nothing => {}
             Then::Finish(n) => {
-                runtime.dispatch(None, "Opener", "default", "FIN", serde_json::from_value(serde_json::json!({ "n": n })).unwrap()).unwrap();
+                runtime.dispatch(Some("tab-g"), "Opener", "default", "FIN", serde_json::from_value(serde_json::json!({ "n": n })).unwrap()).unwrap();
             }
             Then::Close => {
-                runtime.dispatch(None, "Opener", "default", "CLOSE", Value::Null).unwrap();
+                runtime.dispatch(Some("tab-g"), "Opener", "default", "CLOSE", Value::Null).unwrap();
             }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3633,6 +3636,8 @@ mod tests {
                     "entity": {
                         "name": "User",
                         "collection": "users",
+                        "read_policy": true,
+                        "create_policy": true,
                         "fields": [
                             { "name": "id", "type": "string", "primaryKey": true },
                             { "name": "email", "type": "string", "required": true },
@@ -3736,13 +3741,14 @@ mod tests {
         let schema = create_test_schema();
         runtime.register_schema(schema).unwrap();
 
+        mount_session(&runtime, "tab");
         runtime
-            .process_event(None, "UserManagement", "user-1", "REGISTER", Value::Null)
+            .process_event(Some("tab"), "UserManagement", "user-1", "REGISTER", Value::Null)
             .unwrap();
 
         let result = runtime
             .process_event(
-                None,
+                Some("tab"),
                 "UserManagement",
                 "user-1",
                 "SAVE",
@@ -3762,8 +3768,9 @@ mod tests {
         let schema = create_test_schema();
         runtime.register_schema(schema).unwrap();
 
+        mount_session(&runtime, "tab");
         runtime
-            .process_event(None, "UserManagement", "user-1", "REGISTER", Value::Null)
+            .process_event(Some("tab"), "UserManagement", "user-1", "REGISTER", Value::Null)
             .unwrap();
 
         let mut inner_data = ValueMap::new();
@@ -3778,7 +3785,7 @@ mod tests {
         payload.insert("data".to_string().into(), Value::Object(inner_data.into()));
 
         let result = runtime
-            .process_event(None, "UserManagement", "user-1", "SAVE", Value::Object(payload.into()))
+            .process_event(Some("tab"), "UserManagement", "user-1", "SAVE", Value::Object(payload.into()))
             .unwrap();
 
         assert!(result.executed);
@@ -3794,11 +3801,12 @@ mod tests {
         let schema = create_test_schema();
         runtime.register_schema(schema).unwrap();
 
+        mount_session(&runtime, "tab");
         runtime
-            .process_event(None, "UserManagement", "user-1", "REGISTER", Value::Null)
+            .process_event(Some("tab"), "UserManagement", "user-1", "REGISTER", Value::Null)
             .unwrap();
 
-        let state = runtime.get_state(None, "UserManagement", "user-1");
+        let state = runtime.get_state(Some("tab"), "UserManagement", "user-1");
         assert!(state.is_some());
         assert_eq!(state.unwrap().current_state, "registering");
     }
@@ -3971,7 +3979,7 @@ mod tests {
                         ]
                     }
                 }, {
-                    "name": "Screen", "linkedEntity": "Feed",
+                    "name": "Screen", "linkedEntity": "Feed", "dispatch": "client",
                     "listens": [
                         { "event": "E1", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Watch" } },
                         { "event": "E2", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Watch" } },
@@ -4010,12 +4018,17 @@ mod tests {
         runtime.broadcast_live(LiveBroadcastItem {
             event: event.to_string(),
             payload: None,
-            source: orbital_core::effects::BusEventSource::from_trait("Watch".to_string()),
+            source: watch_source(),
             origin_client_id: None,
             target: orbital_core::effects::LiveTarget::Peers,
             dispatch: None,
             ran_as_ref: None,
         });
+    }
+
+    /// The source the kernel stamps on an emit of `Live.Watch`.
+    fn watch_source() -> orbital_core::effects::BusEventSource {
+        orbital_core::effects::BusEventSource { orbital: Some("Live".to_string()), ..orbital_core::effects::BusEventSource::from_trait("Watch".to_string()) }
     }
 
     fn feed(runtime: &Host, until: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
@@ -4034,6 +4047,8 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(live_program()).unwrap();
         open_feed(&runtime, "OPEN");
+        // The tab's own connection: cancelling the feed must not be the session's last stream, which ends it (EXEC-DIST-9).
+        let _connection = host_live_stream(&runtime, Some("tab-live".to_string()), None);
         broadcast(&runtime, "E1");
         broadcast(&runtime, "E2");
         let entity = feed(&runtime, |e| e["seen"] == "E1E2");
@@ -4064,7 +4079,7 @@ mod tests {
     }
 
     fn delta_item() -> LiveBroadcastItem {
-        let source = Some(orbital_core::effects::BusEventSource::from_trait("Watch".to_string()));
+        let source = Some(watch_source());
         LiveBroadcastItem::program_wide_completion(vec![orbital_core::EmittedEvent { external: None, event: "DELTA".to_string(), payload: None, source }], None).remove(0)
     }
 
@@ -4530,7 +4545,7 @@ mod tests {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] },
                     "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["persist", "create", "Note", { "ownerId": "u1" }, { "emit": { "success": "NOTE_SAVED" } }]] }]
                 }, {
-                    "name": "Screen", "linkedEntity": "Note",
+                    "name": "Screen", "linkedEntity": "Note", "dispatch": "client",
                     "listens": [{ "event": "NOTE_SAVED", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Pulse" } }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }, { "key": "HEARD", "name": "Heard" }],
                         "transitions": [
@@ -5038,7 +5053,7 @@ mod tests {
         .expect("the program parses")
     }
 
-    /// Run `Caller.GO` of [`who_hook_program`] in the program session, or in `asker`'s session when given, after
+    /// Run `Caller.GO` of [`who_hook_program`] in `asker`'s mounted session (else a signed-out `s-caller`), after
     /// signing `s-alice` in as alice.
     fn go_who(client: Option<&str>, asker: Option<&str>) -> (String, serde_json::Value) {
         go_who_in(who_hook_program(client), asker)
@@ -5048,13 +5063,15 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(program).unwrap();
         sign_in(&runtime, "s-alice", "alice");
+        let asker = asker.unwrap_or("s-caller");
+        mount_session(&runtime, asker);
         let (tx, rx) = std::sync::mpsc::channel();
-        let (inner, thread_asker) = (Arc::clone(&runtime), asker.map(str::to_string));
+        let (inner, thread_asker) = (Arc::clone(&runtime), asker.to_string());
         std::thread::spawn(move || {
-            let _ = tx.send(inner.dispatch(thread_asker.as_deref(), "Caller", "default", "GO", Value::object(ValueMap::default())).map(|_| ()));
+            let _ = tx.send(inner.dispatch(Some(&thread_asker), "Caller", "default", "GO", Value::object(ValueMap::default())).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
-        let snapshot = runtime.kernel.host_turn(asker).snapshot_trait("Caller", Some("default"));
+        let snapshot = runtime.kernel.host_turn(Some(asker)).snapshot_trait("Caller", Some("default"));
         (snapshot.state.clone(), answered(&snapshot))
     }
 
@@ -5139,7 +5156,7 @@ mod tests {
             "name": "Sample", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Notes",
-                "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["!=", "@user.id", ""],
+                "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["or", ["=", "@user.program", true], ["!=", "@user.id", ""]],
                     "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
                 "traits": [{ "name": "NoteList", "linkedEntity": "Note",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
@@ -5169,13 +5186,30 @@ mod tests {
             persistence.create("Note", &row).unwrap();
         }
         let runtime = Host::new(persistence).shared();
-        runtime.register_schema(store_sample_program()).unwrap();
-        runtime.dispatch(asker, "Sampler", "default", "SAMPLE", Value::object(ValueMap::default())).unwrap();
-        let turn = match asker {
-            Some(asker) => runtime.kernel.host_turn(Some(asker)),
-            None => runtime.kernel.program_turn(),
+        let mut program = serde_json::to_value(store_sample_program()).unwrap();
+        if asker.is_none() {
+            let probe = &mut program["orbitals"][1];
+            probe["pages"] = serde_json::json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Sampler" }] }]);
+            probe["traits"][0]["config"] = serde_json::json!({ "stepOwner": { "type": "string", "default": "program" } });
+            probe["traits"][0]["listens"] = serde_json::json!([{ "event": "ASKED", "triggers": "SAMPLE", "source": { "kind": "trait", "trait": "Entry" } }]);
+            probe["traits"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": "Entry", "linkedEntity": "Run", "emits": [{ "event": "ASKED", "scope": "external" }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "GO", "name": "Go" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASKED", {}]] }] }
+            }));
+        }
+        runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
+        if let Some(asker) = asker {
+            mount_session(&runtime, asker);
+        }
+        let (target, event) = if asker.is_none() { ("Entry", "GO") } else { ("Sampler", "SAMPLE") };
+        runtime.dispatch(asker, target, "default", event, Value::object(ValueMap::default())).unwrap();
+        // A delivery that names no row steps the program-wide instance's singleton row.
+        let (turn, row) = match asker {
+            Some(asker) => (runtime.kernel.host_turn(Some(asker)), Some("default")),
+            None => (runtime.kernel.program_turn(), None),
         };
-        serde_json::to_value(&turn.snapshot_trait("Sampler", Some("default")).entity).unwrap()
+        serde_json::to_value(&turn.snapshot_trait("Sampler", row).entity).unwrap()
     }
 
     #[test]
@@ -5192,14 +5226,15 @@ mod tests {
     fn go_hook(hook: &str) -> (String, serde_json::Value) {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(hooked_program()).unwrap();
+        mount_session(&runtime, "tab");
         let (tx, rx) = std::sync::mpsc::channel();
         let (inner, hook) = (Arc::clone(&runtime), hook.to_string());
         std::thread::spawn(move || {
             let payload: Value = serde_json::from_value(serde_json::json!({ "hook": hook })).unwrap();
-            let _ = tx.send(inner.dispatch(None, "Caller", "default", "GO", payload).map(|_| ()));
+            let _ = tx.send(inner.dispatch(Some("tab"), "Caller", "default", "GO", payload).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
-        let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
+        let snapshot = runtime.kernel.host_turn(Some("tab")).snapshot_trait("Caller", Some("default"));
         (snapshot.state.clone(), answered(&snapshot))
     }
 
@@ -5207,14 +5242,15 @@ mod tests {
     fn an_inbound_program_dispatch_answers_the_handlers_headers() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(hooked_program()).unwrap();
+        mount_session(&runtime, "tab");
         let (tx, rx) = std::sync::mpsc::channel();
         let inner = Arc::clone(&runtime);
         std::thread::spawn(move || {
             let payload: Value = serde_json::from_value(serde_json::json!({ "hook": "hook" })).unwrap();
-            let _ = tx.send(inner.dispatch(None, "Caller", "default", "GO", payload).map(|_| ()));
+            let _ = tx.send(inner.dispatch(Some("tab"), "Caller", "default", "GO", payload).map(|_| ()));
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the nested delivery returns").unwrap();
-        let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
+        let snapshot = runtime.kernel.host_turn(Some("tab")).snapshot_trait("Caller", Some("default"));
         let row = serde_json::to_value(&snapshot.entity).unwrap();
         assert_eq!(snapshot.state, "done", "{row}");
         assert_eq!(row["location"], "/runs/1", "the handler's headers reach the caller: {row}");
@@ -5254,11 +5290,12 @@ mod tests {
     fn go_keyed_hook(hook: &str) -> (String, serde_json::Value) {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(keyed_hooked_program()).unwrap();
+        mount_session(&runtime, "tab");
         let payload: Value = serde_json::from_value(serde_json::json!({ "hook": hook })).unwrap();
-        runtime.dispatch(None, "Caller", "default", "GO", payload).unwrap();
+        runtime.dispatch(Some("tab"), "Caller", "default", "GO", payload).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let snapshot = runtime.kernel.program_turn().snapshot_trait("Caller", Some("default"));
+            let snapshot = runtime.kernel.host_turn(Some("tab")).snapshot_trait("Caller", Some("default"));
             let answer = answered(&snapshot);
             let recorded = if snapshot.state == "done" { !answer["status"].is_null() } else { !answer.is_null() };
             if snapshot.state != "idle" && recorded {
@@ -8277,6 +8314,7 @@ mod tests {
                 serde_json::json!(["program/dispatch", address, {}, options, { "emit": { "success": "LEGGED", "failure": "FAILED" } }])
             })
             .collect::<Vec<serde_json::Value>>();
+        let posted = legs.len();
         let opened_effects: Vec<serde_json::Value> = std::iter::once(serde_json::json!(["set", "@entity.opened", ["json/stringify", "@payload"]])).chain(legs).collect();
         let opened_program = if program.is_null() { serde_json::Value::Null } else { serde_json::json!("@payload.program") };
         let open_routes = match open.get("key").cloned() {
@@ -8331,7 +8369,13 @@ mod tests {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
                     let entity = settled();
-                    let done = entity["opened"].as_str().is_some_and(|o| !o.is_empty()) || entity["failures"].as_array().is_some_and(|f| !f.is_empty());
+                    // A keyed open commits `opened` before its legs answer.
+                    let answered_legs = entity["legs"].as_array().map_or(0, Vec::len);
+                    let failed = entity["failures"].as_array().map_or(0, Vec::len);
+                    let done = match entity["opened"].as_str().is_some_and(|o| !o.is_empty()) {
+                        true => answered_legs + failed >= posted,
+                        false => failed > 0,
+                    };
                     if done || std::time::Instant::now() > deadline {
                         break entity;
                     }
@@ -8906,8 +8950,8 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        runtime.dispatch(Some("tab-t"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-t")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
     }
 
@@ -8961,8 +9005,8 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        runtime.dispatch(Some("tab-t"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-t")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
     }
 
@@ -9025,8 +9069,8 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        runtime.dispatch(Some("tab-t"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-t")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
     }
 
@@ -9135,11 +9179,12 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        mount_session(&runtime, "tab-g");
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
         if dispatch_keyed {
             assert_eq!(super::super::run::hold(&runtime, &super::super::run::Stop::default()), super::super::run::RunEnd::Idle);
         }
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
     }
 
@@ -9192,8 +9237,9 @@ mod tests {
         let (done, ended) = std::sync::mpsc::channel();
         let asker = runtime.clone();
         std::thread::spawn(move || {
-            let _ = asker.dispatch(None, "Desk", "default", "SAVE", serde_json::from_value(serde_json::json!({})).unwrap());
-            let entity = serde_json::to_value(&asker.kernel.program_turn().snapshot_trait("Desk", Some("default")).entity).unwrap();
+            mount_session(&asker, "tab-d");
+            let _ = asker.dispatch(Some("tab-d"), "Desk", "default", "SAVE", serde_json::from_value(serde_json::json!({})).unwrap());
+            let entity = serde_json::to_value(&asker.kernel.host_turn(Some("tab-d")).snapshot_trait("Desk", Some("default")).entity).unwrap();
             let _ = done.send(entity["answer"].as_str().unwrap_or_default().to_string());
         });
         ended.recv_timeout(std::time::Duration::from_secs(10)).ok()
@@ -9323,14 +9369,15 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest, "token": token })).unwrap()).unwrap();
-        let handle = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
+        mount_session(&runtime, "tab-o");
+        runtime.dispatch(Some("tab-o"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest, "token": token })).unwrap()).unwrap();
+        let handle = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-o")).snapshot_trait("Opener", Some("default")).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
         for _ in 0..25 {
             let _ = runtime.kernel.guest_live_pass(&handle);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        runtime.dispatch(None, "Opener", "default", "NAV", serde_json::from_value(serde_json::json!({})).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        runtime.dispatch(Some("tab-o"), "Opener", "default", "NAV", serde_json::from_value(serde_json::json!({})).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-o")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
     }
 
@@ -9433,8 +9480,9 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        mount_session(&runtime, "tab-g");
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         let handle = entity["guest"].as_str().unwrap_or_default().to_string();
         let mut seen = Vec::new();
         for _ in 0..100 {
@@ -9511,8 +9559,8 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        runtime.dispatch(Some("tab-t"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-t")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         if entity["refused"].as_str().is_some_and(|text| !text.is_empty()) {
             return vec!["OPEN_REFUSED".to_string(), entity["refused"].as_str().unwrap_or_default().to_string()];
         }
@@ -9586,8 +9634,8 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        runtime.dispatch(Some("tab-t"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-t")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         entity["answer"].as_str().unwrap_or_default().to_string()
     }
 
@@ -9753,9 +9801,9 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        runtime.dispatch(None, "Opener", "default", "INSPECT", serde_json::from_value(serde_json::json!({})).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        runtime.dispatch(Some("tab-t"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        runtime.dispatch(Some("tab-t"), "Opener", "default", "INSPECT", serde_json::from_value(serde_json::json!({})).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-t")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         let answer = entity["answer"].as_str().unwrap_or_default();
         serde_json::from_str(answer).unwrap_or(serde_json::Value::String(answer.to_string()))
     }
@@ -9880,8 +9928,9 @@ mod tests {
         }))
         .unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": read_after_a_completion() })).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        mount_session(&runtime, "tab-g");
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": read_after_a_completion() })).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         let handle = entity["guest"].as_str().unwrap_or_default().to_string();
         let mut seen = Vec::new();
         for _ in 0..100 {
@@ -9903,8 +9952,9 @@ mod tests {
         std::thread::spawn(move || {
             let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
             runtime.register_schema(deferred_store_driver(replies)).unwrap();
-            let outcome = runtime.dispatch(None, "Desk", "default", "LOOK", serde_json::from_value(serde_json::json!({})).unwrap());
-            let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Desk", Some("default")).entity).unwrap();
+            mount_session(&runtime, "tab-d");
+            let outcome = runtime.dispatch(Some("tab-d"), "Desk", "default", "LOOK", serde_json::from_value(serde_json::json!({})).unwrap());
+            let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-d")).snapshot_trait("Desk", Some("default")).entity).unwrap();
             tx.send(format!("{:?} {}", outcome.err().map(|e| e.to_string()), entity["title"])).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the dispatch parked on the driver's reply must end")
@@ -10187,9 +10237,10 @@ mod tests {
                     } }] }]
         })).unwrap();
         runtime.register_schema(opener).unwrap();
-        runtime.dispatch(None, "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
-        runtime.dispatch(None, "Opener", "default", "RETURN", serde_json::from_value(form).unwrap()).unwrap();
-        let entity = serde_json::to_value(&runtime.kernel.program_turn().snapshot_trait("Opener", Some("default")).entity).unwrap();
+        mount_session(&runtime, "tab-g");
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "RETURN", serde_json::from_value(form).unwrap()).unwrap();
+        let entity = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some("default")).entity).unwrap();
         assert!(entity["failed"].is_null() || entity["failed"] == "", "the open and the return succeed: {}", entity["failed"]);
         (entity["ask"].as_str().unwrap_or_default().to_string(), entity["painted"].as_str().unwrap_or_default().to_string())
     }
@@ -10815,7 +10866,10 @@ mod tests {
         let mut live = runtime.subscribe_live();
         mount_session(&runtime, "tab-1");
         dispatch_request(&runtime, serde_json::json!({ "orbital": "Reader", "targetTrait": "Files", "event": "READ", "clientId": "tab-1" })).unwrap();
-        assert!(items_of(&mut live, "SEEN").is_empty(), "SEEN already ran on the server; it is inside the dispatch item");
+        mount_session(&runtime, "tab-2");
+        let seen = items_of(&mut live, "SEEN");
+        assert!(seen.iter().all(|item| !item.addressed_to(Some("tab-1"))), "SEEN already ran on the server; it is inside the dispatch item: {seen:?}");
+        assert!(seen.iter().all(|item| runtime.kernel.live_item_for(item, "tab-2").is_none()), "no page listens to SEEN, so no other client is sent it: {seen:?}");
     }
 
     #[test]
@@ -11440,10 +11494,11 @@ mod tests {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
         mount_session(&runtime, "tab-1");
-        runtime.dispatch(None, "Route", "default", "GO", Value::Null).unwrap();
+        mount_session(&runtime, "tab-r");
+        runtime.dispatch(Some("tab-r"), "Route", "default", "GO", Value::Null).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let snapshot = runtime.kernel.program_turn().snapshot_trait("Route", Some("default"));
+            let snapshot = runtime.kernel.host_turn(Some("tab-r")).snapshot_trait("Route", Some("default"));
             if snapshot.state != "idle" {
                 let got = serde_json::to_value(&snapshot.entity).unwrap()["got"].as_str().unwrap_or_default().to_string();
                 return (snapshot.state, serde_json::from_str(&got).unwrap_or(serde_json::Value::String(got)));
