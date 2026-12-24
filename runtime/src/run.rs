@@ -243,6 +243,13 @@ mod tests {
         host
     }
 
+    /// Fire what the kernel's clock has due at `now`, waiting for each.
+    fn wake(host: &Host, now: u64) {
+        for orbital_core::TickRef { trait_name, tick } in host.kernel().due_ticks_at(now, || orbital_core::Calendar::at(host.kernel().clock_now() as i64)) {
+            host.kernel().fire_due_tick(&trait_name, &tick, None);
+        }
+    }
+
     #[test]
     fn a_boot_mount_and_a_background_tick_share_the_runtime_entity_s_frame() {
         let host = ticking_host();
@@ -250,7 +257,7 @@ mod tests {
         assert_eq!(state(&host, "Starter").as_deref(), Some("waiting"));
         let start = host.monotonic_ms();
         for step in 0..5 {
-            host.tick_pass(start + step * 20, orbital_core::Calendar::at(host.kernel().clock_now() as i64));
+            wake(&host, start + step * 20);
         }
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"), "the tick read the frame INIT wrote");
     }
@@ -261,7 +268,7 @@ mod tests {
         mount_init(&host, ProtocolSide::Server).unwrap();
         let start = host.monotonic_ms();
         for step in 0..5 {
-            host.tick_pass(start + step * 20, orbital_core::Calendar::at(host.kernel().clock_now() as i64));
+            wake(&host, start + step * 20);
         }
         assert_eq!(state(&host, "Starter").as_deref(), Some("started"), "a boot trait is endpoint-mounted (EXEC-ENDPOINT-3)");
     }

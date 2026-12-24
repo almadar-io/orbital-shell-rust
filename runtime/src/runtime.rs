@@ -83,14 +83,8 @@ use super::store::PersistenceAdapter;
 /// Host configuration
 #[derive(Clone)]
 pub struct HostConfig {
-    /// Maximum entities per collection
-    pub max_entities_per_collection: usize,
-    /// Enable event history
-    pub enable_event_history: bool,
     /// The rows of `[runtime]` entities live in the kernel and are never an adapter call (EXEC-TICK-5, D-5).
     pub runtime_rows_in_kernel: bool,
-    /// Maximum event history size
-    pub max_event_history: usize,
     /// The host of the substrate operators (`program/*`, `behavior/*`): `orb` installs its own; without one they fail.
     pub substrate: Option<SubstratePort>,
     /// The dispatch stamp source every `@now` reads (`KernelConfig::clock`); `None` is the wall clock.
@@ -111,10 +105,7 @@ pub struct HostConfig {
 impl std::fmt::Debug for HostConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostConfig")
-            .field("max_entities_per_collection", &self.max_entities_per_collection)
-            .field("enable_event_history", &self.enable_event_history)
             .field("runtime_rows_in_kernel", &self.runtime_rows_in_kernel)
-            .field("max_event_history", &self.max_event_history)
             .field("substrate", &self.substrate)
             .field("clock", &self.clock.as_ref().map(|_| "pinned"))
             .field("anchors", &self.anchors)
@@ -709,10 +700,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            max_entities_per_collection: 10000,
-            enable_event_history: true,
             runtime_rows_in_kernel: true,
-            max_event_history: 1000,
             substrate: None,
             clock: None,
             anchors: None,
@@ -727,9 +715,6 @@ impl From<HostConfig> for KernelConfig {
     fn from(config: HostConfig) -> Self {
         let mut kernel = KernelConfig::for_role(config.role);
         kernel.environment = RuntimeEnvironment::Server;
-        kernel.max_entities_per_collection = config.max_entities_per_collection;
-        kernel.enable_event_history = config.enable_event_history;
-        kernel.max_event_history = config.max_event_history;
         // A Server-env kernel never delegates (persist/fetch/call-service
         // execute locally) — only a client-role kernel is configured with
         // `runtime::server_leg::ServerLegCollector` (orbital-core B3/B4).
@@ -1686,46 +1671,9 @@ impl Host {
         self.credential_store_failure.as_deref()
     }
 
-    /// The kernel's monotonic clock ([`RuntimeKernel::monotonic_ms`]): a pass this host runs itself reads the timeline the
-    /// kernel's own clock reads.
+    /// The kernel's monotonic clock ([`RuntimeKernel::monotonic_ms`]).
     pub fn monotonic_ms(&self) -> u64 {
         self.kernel.monotonic_ms()
-    }
-
-    /// One tick pass at `now_ms` (a monotonic clock): every due `[background]` tick runs over its rows, selected as
-    /// `EmbeddedServer::tick_pass` selects it. A tick that is not `[background]` runs only where a client mounts its trait (the client's frame
-    /// clock asks for it), so this server, which tracks no mounts, never fires one; a guest's host, whose kernel runs its
-    /// `[client]` traits itself (EXEC-ENDPOINT-3a), fires those of the traits its page holds. Answers the `(trait, tick)` pairs that ran.
-    pub fn tick_pass(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<(String, String)> {
-        self.tick_pass_ran(now_ms, calendar).into_iter().map(|(ran, _)| ran).collect()
-    }
-
-    /// [`Self::tick_pass`] with what each tick that ran moved: each due tick is the one due-tick message the timer
-    /// sends (P-058 P1), waited on for its program session's outcomes, which are broadcast.
-    pub fn tick_pass_ran(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<((String, String), DispatchOutcomes)> {
-        let mut ran = Vec::new();
-        let posted_ticks: Vec<_> = self
-            .due_ticks(now_ms, calendar)
-            .into_iter()
-            .filter_map(|orbital_core::TickRef { trait_name, tick }| self.kernel.post_fired_tick(&trait_name, &tick, None).1.map(|reply| (trait_name, tick, reply)))
-            .collect();
-        for (trait_name, tick, reply) in posted_ticks {
-            match reply.wait() {
-                Ok(outcomes) => {
-                    let response = orbital_core::EventResponse::from_process_results(&outcomes, "", &orbital_core::tick_event_key(&tick));
-                    self.broadcast_persisted(&response, None);
-                    ran.push(((trait_name.to_string(), tick.to_string()), outcomes));
-                }
-                Err(error) => tracing::error!(target: orbital_core::logging::ns::SERVER_DATA, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
-            }
-        }
-        ran
-    }
-
-    /// The ticks the kernel's clock has due at `now_ms` ([`RuntimeKernel::due_ticks_at`]); none while a `.lolo` kernel runs
-    /// this host's ticks, which holds each that runs instead.
-    fn due_ticks(&self, now_ms: u64, calendar: orbital_core::Calendar) -> Vec<orbital_core::TickRef> {
-        self.hold_for_lolo(self.kernel.due_ticks_at(now_ms, || calendar))
     }
 
     /// The ticks of `due` no `.lolo` kernel holds: while one runs this host's ticks it holds each instead.
@@ -4563,6 +4511,30 @@ mod tests {
         orbital_core::Calendar { minute: 0, hour: 12, day: 1, month: 1, weekday: 1, minute_key: 1 }
     }
 
+    /// The ticks the kernel's clock has due at `now`, each fired as the program's message and waited for: the pairs that ran.
+    fn fired_at(host: &Host, now: u64) -> Vec<(String, String)> {
+        let posted: Vec<_> = host
+            .kernel()
+            .due_ticks_at(now, noon)
+            .into_iter()
+            .filter_map(|orbital_core::TickRef { trait_name, tick }| host.kernel().post_fired_tick(&trait_name, &tick, None).1.map(|reply| (trait_name.to_string(), tick.to_string(), reply)))
+            .collect();
+        posted
+            .into_iter()
+            .map(|(trait_name, tick, reply)| {
+                reply.wait().expect("the due tick runs");
+                (trait_name, tick)
+            })
+            .collect()
+    }
+
+    /// The due ticks sent as the kernel's kept clock sends them, so each is reported and published as the program's message.
+    fn sent_at(host: &Host, now: u64) {
+        for orbital_core::TickRef { trait_name, tick } in host.kernel().due_ticks_at(now, noon) {
+            host.kernel().send_due_tick(&trait_name, &tick);
+        }
+    }
+
     // A tick reaches a peer only through what it emits.
     #[test]
     fn c50_a_background_tick_with_no_emit_reaches_no_peer() {
@@ -4620,8 +4592,8 @@ mod tests {
         runtime.register_schema(schema).unwrap();
         runtime.persistence.create("Note", &serde_json::from_value(serde_json::json!({ "title": "seed" })).unwrap()).unwrap();
         let mut live = runtime.subscribe_live();
-        runtime.tick_pass(0, noon());
-        assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
+        sent_at(&runtime, 0);
+        sent_at(&runtime, 1000);
         items_of(&mut live, "NOTE_SAVED").into_iter().next().expect("the persisted push")
     }
 
@@ -4662,8 +4634,8 @@ mod tests {
         let mut owner =runtime.kernel.open_live_stream("tab-own", None).expect("the owner's stream opens");
         let mut peer = runtime.kernel.open_live_stream("tab-peer", None).expect("the peer's stream opens");
         let mut live = runtime.subscribe_live();
-        runtime.tick_pass(0, noon());
-        assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
+        sent_at(&runtime, 0);
+        sent_at(&runtime, 1000);
         // The kernel fills the clients' windows before it releases an item to the broadcast.
         assert!(!items_of(&mut live, "NOTE_SAVED").is_empty(), "the persisted push is released");
         let saved = |stream: &mut orbital_core::runtime::kernel::LiveStream| loop {
@@ -4684,33 +4656,16 @@ mod tests {
         assert_eq!(title, Some("the-claims"), "{item:?}");
     }
 
-    #[test]
-    fn a_tick_pass_runs_the_due_background_tick_and_never_a_client_mounted_one() {
-        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        runtime.register_schema(ticking_program()).unwrap();
-        runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
-        assert!(runtime.tick_pass(0, noon()).is_empty(), "the first pass only captures the clock");
-        assert!(runtime.tick_pass(400, noon()).is_empty(), "control: not yet due");
-        assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())], "control: `screen` is a client's tick");
-        let ns: Vec<f64> =
-            runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect();
-        assert_eq!(ns.iter().filter(|n| **n == 1.0).count(), 1, "{ns:?}");
-        assert!(!ns.contains(&2.0), "{ns:?}");
-    }
-
     // P-058 L4: the timer's pass only finds the due ticks; each runs as the program's own message and is reported as an
-    // owner's message is, and what it does lands as the in-place pass's does.
+    // owner's message is.
     #[test]
     fn the_timers_pass_sends_each_due_tick_as_the_programs_message() {
         let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
         runtime.register_schema(ticking_program()).unwrap();
         runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
         runtime.tap_completions();
-        for now in [0, 1000] {
-            for orbital_core::TickRef { trait_name, tick } in runtime.due_ticks(now, noon()) {
-                runtime.kernel.send_due_tick(&trait_name, &tick);
-            }
-        }
+        sent_at(&runtime, 0);
+        sent_at(&runtime, 1000);
         let beats = || -> Vec<f64> {
             runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect()
         };
@@ -4726,21 +4681,6 @@ mod tests {
         assert_eq!(reported, [orbital_core::tick_event_key("beat")], "the tick was not run and reported as the program's message");
     }
 
-    // P-058: a tick pass a host's thread runs itself (`tick_pass`) fires each due tick as the program's
-    // mailbox's message: the thread steps no owner's state and nothing steps in place, and the pass answers and lands what
-    // the in-place pass did.
-    #[test]
-    fn a_host_threads_tick_pass_fires_its_due_ticks_as_the_programs_messages() {
-        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
-        runtime.register_schema(ticking_program()).unwrap();
-        runtime.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 0 })).unwrap()).unwrap();
-        let _ = runtime.kernel.start_owners();
-        assert!(runtime.tick_pass(0, noon()).is_empty(), "the first pass only captures the clock");
-        assert_eq!(runtime.tick_pass(1000, noon()), [("Pulse".to_string(), "beat".to_string())]);
-        let ns: Vec<f64> = runtime.persistence.list("Beat").unwrap().iter().filter_map(|r| serde_json::to_value(r).unwrap()["n"].as_f64()).collect();
-        assert_eq!(ns.iter().filter(|n| **n == 1.0).count(), 1, "{ns:?}");
-    }
-
     #[test]
     fn the_embedded_servers_tick_pass_selects_what_the_native_hosts_does() {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
@@ -4748,23 +4688,23 @@ mod tests {
         let server = orbital_core::embed::EmbeddedServer::new(ticking_program()).unwrap();
         let due = |now: u64| -> Vec<(String, String)> { server.tick_pass(now).into_iter().flat_map(|(_, fired)| fired).map(|f| (f.trait_name, f.tick)).collect() };
         for now in [0, 400] {
-            assert!(host.tick_pass(now, noon()).is_empty() && due(now).is_empty(), "now {now}");
+            assert!(fired_at(&host, now).is_empty() && due(now).is_empty(), "now {now}");
         }
         assert_eq!(
             due(1000),
-            host.tick_pass(1000, noon()),
+            fired_at(&host, 1000),
             "with no mount the same background tick fires on both, and `screen` (a client's tick) on neither"
         );
         server.mount_client("tab-1", "Clock", vec!["Pulse".to_string()]);
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "wire": true, "client": false, "orbital": "Clock", "event": "INIT", "clientId": "tab-1", "mount": [{ "trait": "Pulse", "event": "INIT" }] })).unwrap() else { panic!() };
         host.begin_leg(&serde_json::from_value(serde_json::json!({})).unwrap(), &options).unwrap_or_else(|f| panic!("the mount leg begins: {}", f.0));
-        assert_eq!(due(2000), host.tick_pass(2000, noon()), "the first pass after a mount only captures the client's tick");
+        assert_eq!(due(2000), fired_at(&host, 2000), "the first pass after a mount only captures the client's tick");
         assert_eq!(
             due(3000),
             [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())],
             "control: a mounted trait's client tick is the server's too"
         );
-        assert_eq!(host.tick_pass(3000, noon()), [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())], "the native host records the client's mount as the embedded server does (EXEC-TICK-6)");
+        assert_eq!(fired_at(&host, 3000), [("Pulse".to_string(), "beat".to_string()), ("Pulse".to_string(), "screen".to_string())], "the native host records the client's mount as the embedded server does (EXEC-TICK-6)");
         server.tick_pause();
         assert!(server.tick_paused() && due(9000).is_empty());
         server.tick_resume();
@@ -7322,6 +7262,12 @@ mod tests {
         serde_json::json!({ "name": "Clock", "typeContractVersion": 1, "orbitals": [{ "name": "Clock", "entity": entity, "traits": [pulse] }, { "name": "Logs", "entity": { "name": "Log", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "logs", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] }, "traits": [] }] })
     }
 
+    /// One wake of a hosted guest's clock at `now`, through the guest's own door: a `.lolo` kernel holds what it runs.
+    fn guest_woke(guest: &GuestOf, now: u64) {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
+        guest.due(guest.host.kernel.due_ticks_at(now, noon));
+    }
+
     /// The sorted `n` of every Beat row, and what the guest's next pass reports, after one due tick of `Pulse` over the
     /// `stored` rows: run by the host, or held, handed out on a pass and run by a `.lolo` leg (begin { run } answers the
     /// rows; one committed tick step per row; finish).
@@ -7338,12 +7284,13 @@ mod tests {
         }
         // The passes are on the process's monotonic clock, which the guest's own pass below reads.
         let base = host.monotonic_ms();
-        assert!(host.tick_pass(base, noon()).is_empty(), "the first pass only captures the clock");
-        let ran = host.tick_pass(base + 1000, noon());
-        let mut reported = ran.len();
+        guest_woke(&guest, base);
+        guest_woke(&guest, base + 1000);
+        owner_work_drained(&host);
+        let mut reported = 0;
         if lolo {
-            assert!(ran.is_empty(), "a .lolo-driven host runs no tick itself");
-            assert_eq!(host.tick_pass(base + 2000, noon()), Vec::new(), "a held tick is not held again while its leg is open");
+            assert!(host.persistence.list("Log").unwrap().is_empty(), "a .lolo-driven host runs no tick itself");
+            guest_woke(&guest, base + 2000);
             let runs: Vec<serde_json::Value> = guest.take_parked_runs().iter().map(orbital_core::json_value::value_to_json).collect();
             assert_eq!(runs.len(), 1, "the due tick is handed out once: {runs:?}");
             assert_eq!((runs[0]["kind"].as_str(), runs[0]["trait"].as_str(), runs[0]["tick"].as_str()), (Some("tick"), Some("Pulse"), Some("beat")));
@@ -7548,8 +7495,8 @@ mod tests {
         host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         guest.drive_by_lolo().unwrap();
-        host.tick_pass(0, noon());
-        host.tick_pass(1000, noon());
+        guest_woke(&guest, 0);
+        guest_woke(&guest, 1000);
         let runs: Vec<serde_json::Value> = guest.take_parked_runs().iter().map(orbital_core::json_value::value_to_json).collect();
         assert_eq!(runs.len(), 1, "control: the due tick is handed out");
         let Value::Object(options) = serde_json::from_value::<Value>(serde_json::json!({ "run": runs[0]["run"] })).unwrap() else { panic!() };
@@ -7567,8 +7514,8 @@ mod tests {
         host.persistence.create("Beat", &serde_json::from_value(serde_json::json!({ "n": 1 })).unwrap()).unwrap();
         let guest = GuestOf { host: Arc::clone(&host), live: Mutex::new(host.subscribe_live()) };
         guest.drive_by_lolo().unwrap();
-        host.tick_pass(0, noon());
-        host.tick_pass(1000, noon());
+        guest_woke(&guest, 0);
+        guest_woke(&guest, 1000);
         let site = orbital_core::runtime::resumable::CallSite {
             orbital: Some("Clock".to_string()),
             trait_name: "Pulse".to_string(),
@@ -7597,10 +7544,10 @@ mod tests {
     fn a_lolo_tick_leg_abandoned_comes_due_again_as_a_failed_native_tick_does() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHost as _;
         let (guest, host, id) = begun_tick_leg();
-        host.tick_pass(2000, noon());
+        guest_woke(&guest, 2000);
         assert!(guest.take_parked_runs().is_empty(), "control: an open tick leg holds its tick");
         guest.abandon_leg(&id, "the .lolo kernel failed").unwrap();
-        host.tick_pass(3000, noon());
+        guest_woke(&guest, 3000);
         let runs: Vec<serde_json::Value> = guest.take_parked_runs().iter().map(orbital_core::json_value::value_to_json).collect();
         assert_eq!(runs.len(), 1, "the abandoned tick is due again: {runs:?}");
         assert_eq!(runs[0]["tick"], "beat");
@@ -12086,7 +12033,7 @@ mod tests {
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "kept inside the expiry");
         std::thread::sleep(std::time::Duration::from_millis(60));
-        runtime.tick_pass(1000, orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
+        runtime.kernel().due_ticks_at(1000, || orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
         let (_, errors) = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")).unwrap_err();
         assert_eq!(errors[0]["code"], "SESSION_ENDED", "{errors}");
     }
@@ -12097,7 +12044,7 @@ mod tests {
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(60));
-        runtime.tick_pass(1000, orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
+        runtime.kernel().due_ticks_at(1000, || orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
         assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()));
     }
 
@@ -12247,7 +12194,7 @@ mod tests {
             Some(Ending::StreamDropped) => drop(a_stream.take()),
             Some(Ending::UnconnectedExpiry) => {
                 runtime.kernel.set_unconnected_session_expiry(Some(std::time::Duration::ZERO));
-                runtime.tick_pass(1000, orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
+                runtime.kernel().due_ticks_at(1000, || orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
             }
         }
         owner_work_drained(runtime);
