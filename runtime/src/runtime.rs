@@ -155,8 +155,7 @@ impl SelfSubstrate {
         let (this, op, args) = (Arc::clone(self), op.to_string(), args.to_vec());
         // In a program step the asking session is the step's asker (EXEC-FIELD-3), not the program session.
         let session = asker.session().map(str::to_string);
-        // A completion's thread serves no tab of its own; the client session it runs in is the asking tab's (EXEC-DIST-9).
-        let posted = Posted { origin: asker.client().or(asker.session()).map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: asker.locale().map(str::to_string) };
+        let posted = Posted::asked(asker);
         Box::new(move || {
             let runtime = this.shared();
             let _turn = runtime.as_ref().zip(session.as_deref()).map(|(runtime, session)| runtime.kernel.host_turn(Some(session)));
@@ -260,7 +259,7 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
 
     /// The op for the asking dispatch's tab, in its route mount (the kernel's sink names both on the asker).
     fn run_as(&self, asker: &orbital_core::runtime::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
-        self.run_for(&Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: asker.locale().map(str::to_string) }, op, args)
+        self.run_for(&Posted::asked(asker), op, args)
     }
 }
 
@@ -330,10 +329,9 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
         if program {
             config.substrate = self.substrate.clone();
         }
-        config.anchors = Some(guest_anchors(&self.anchors, cwd, env));
         config.unconnected_session_expiry = self.unconnected_session_expiry;
         config.role = self.role;
-        let host = Host::build(Arc::new(super::store::DriverAdapter::memory()), config, OperatorStore::Withheld);
+        let host = Host::build(Arc::new(super::store::DriverAdapter::memory()), config, OperatorStore::Withheld(guest_anchors(&self.anchors, cwd, env)));
         let host = match integrations {
             GuestIntegrations::Live => host,
             GuestIntegrations::Mock => host.holding_no_credentials(),
@@ -398,10 +396,10 @@ fn guest_anchors(opener: &orbital_core::runtime::os_host::OsAnchors, cwd: Option
 }
 
 /// Whether a host's credentials read the operator's store: a guest's never do.
-#[derive(Clone, Copy)]
+/// A guest's host is built from its own anchors, so the process environment is never its credential source.
 enum OperatorStore {
     Layered,
-    Withheld,
+    Withheld(orbital_core::runtime::os_host::OsAnchors),
 }
 
 /// A guest's host, and its live stream: the dispatches it ran on its own for a viewer wait there for the next tick pass.
@@ -907,6 +905,11 @@ enum PostedFor {
 }
 
 impl Posted {
+    /// The work a run's ask begins: its tab is the one the asking dispatch serves, never one named after its session.
+    fn asked(asker: &orbital_core::runtime::resumable::Asker) -> Self {
+        Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: asker.locale().map(str::to_string) }
+    }
+
     /// The turn the work steps in.
     fn turn<'k>(&self, kernel: &'k RuntimeKernel) -> orbital_core::runtime::kernel::Turn<'k> {
         match &self.of {
@@ -1189,7 +1192,7 @@ pub struct Host {
     /// on the next send.
     live_tx: LiveSink,
     substrate: Arc<SelfSubstrate>,
-    /// Why the encrypted credential store a master key asks for could not be opened (the environment answers instead).
+    /// Why the encrypted credential store a master key asks for could not be opened: no program registers.
     credential_store_failure: Option<String>,
     /// The completions delivered since [`Self::tap_completions`], for a host that reports them (`program/step` live).
     completion_tap: Arc<Mutex<Option<Vec<orbital_core::step_replay::StepCompletion>>>>,
@@ -1401,7 +1404,14 @@ impl Host {
         Self::build(persistence, config, OperatorStore::Layered)
     }
 
-    fn build(persistence: Arc<dyn PersistenceAdapter>, config: HostConfig, operator_store: OperatorStore) -> Self {
+    fn build(persistence: Arc<dyn PersistenceAdapter>, mut config: HostConfig, operator_store: OperatorStore) -> Self {
+        let layered = match operator_store {
+            OperatorStore::Layered => true,
+            OperatorStore::Withheld(anchors) => {
+                config.anchors = Some(anchors);
+                false
+            }
+        };
         if let Some(cache) = &config.compile_islands {
             static COMPILER: std::sync::Once = std::sync::Once::new();
             COMPILER.call_once(|| {
@@ -1445,9 +1455,10 @@ impl Host {
             Some(anchors) => Credentials::from_env(anchors.env.pairs().map(|(name, value)| (name.to_string(), value.to_string())).collect()),
             None => Credentials::from_process_env(),
         };
-        let (secrets, credential_store_failure) = match operator_store {
-            OperatorStore::Layered => credentials_with_rows(environment, rows),
-            OperatorStore::Withheld => (environment, None),
+        let opened = if layered { credentials_with_rows(environment, rows) } else { Ok(environment) };
+        let (secrets, credential_store_failure) = match opened {
+            Ok(secrets) => (secrets, None),
+            Err(error) => (Credentials::default(), Some(error)),
         };
         let egress_of = Arc::clone(&kernel);
         let clock_of = Arc::clone(&kernel);
@@ -1632,6 +1643,9 @@ impl Host {
     }
 
     pub fn register_schema(&self, schema: orbital_core::OrbitalSchema) -> Result<(), HostError> {
+        if let Some(error) = &self.credential_store_failure {
+            return Err(host_error(KernelError::Internal(format!("the credential store could not be opened: {error}"))));
+        }
         self.declare_capabilities(&schema);
         self.handles.kv.name_program(&schema);
         self.kernel.set_os_anchors(self.handles.anchors.clone());
@@ -3167,7 +3181,7 @@ mod tests {
     }
 
     #[test]
-    fn a_guest_opened_with_no_env_holds_none_of_the_hosts_credentials() {
+    fn c64_a_guest_reads_no_process_env_credential() {
         assert!(std::env::var("HOME").is_ok(), "the test process holds HOME");
         let guest = guest_opened_with_env(&[]);
         assert_eq!(guest.credential_of("HOME").unwrap(), None);
@@ -3230,6 +3244,31 @@ mod tests {
         assert_eq!(host.credentials().secret_of("ORB_GUEST_ONLY_CREDENTIAL", None).unwrap().as_deref(), Some("operator-secret"), "control: the host reads its store");
         let guest = guest_opened_with_env(&[]);
         assert_eq!(guest.credential_of("ORB_GUEST_ONLY_CREDENTIAL").unwrap(), None);
+    }
+
+    const BROKEN_STORE_CHILD: &str = "ORB_T_BROKEN_STORE_CHILD";
+
+    /// The master key and store file are process settings, so the body runs in a process of its own. The store file is
+    /// a directory: it cannot be read.
+    #[test]
+    fn c64_a_store_that_cannot_open_answers_no_env_value() {
+        if std::env::var(BROKEN_STORE_CHILD).is_err() {
+            let name = std::thread::current().name().unwrap().to_string();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact"])
+                .env(BROKEN_STORE_CHILD, "1")
+                .env("ALMADAR_CREDENTIAL_MASTER_KEY", "11".repeat(32))
+                .env("ALMADAR_CREDENTIALS_FILE", std::env::temp_dir())
+                .status()
+                .unwrap();
+            assert!(status.success(), "the child process failed");
+            return;
+        }
+        use orbital_core::runtime::secret_source::SecretSource;
+        let host = Host::new(Arc::new(DriverAdapter::memory()));
+        let refused = host.register_schema(serde_json::from_value(guest_with_secrets_and_a_refused_read()).unwrap());
+        assert!(refused.is_err_and(|error| error.to_string().contains("credential store")), "a host whose store cannot open boots no program");
+        assert_eq!(host.credentials().secret_of("PATH", None).unwrap(), None);
     }
 
     fn guest_with_a_detached_child() -> (Arc<dyn orbital_core::runtime::kernel::guest_hosting::GuestHost>, i32) {
@@ -3920,6 +3959,57 @@ mod tests {
             answer => answer.to_string(),
         };
         (runtime, snapshot.state, text("got"), text("title"))
+    }
+
+    #[test]
+    fn c38_a_dispatch_a_session_starts_is_addressed_to_that_session_alone() {
+        let dir = scratch_dir();
+        let mut program = serde_json::to_value(deferred_reader(&dir)).unwrap();
+        let traits = program["orbitals"][0]["traits"].as_array_mut().unwrap();
+        traits[0]["stateMachine"]["events"][0] = serde_json::json!({ "key": "READ", "name": "Read", "input": true });
+        traits.push(serde_json::json!({
+            "name": "Caller", "linkedEntity": "Doc",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "GO", "name": "Go" }, { "key": "ASKED", "name": "Asked" }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", "Reader.Files.READ", {}, { "key": "k1", "emit": { "success": "ASKED", "failure": "ASKED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "ASKED" }]
+            }
+        }));
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
+        mount_session(&runtime, "s-a");
+        mount_session(&runtime, "s-b");
+        let mut live = runtime.subscribe_live();
+        runtime.dispatch(Some("s-a"), "Caller", "default", "GO", Value::object(ValueMap::default())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut sent = Vec::new();
+        while std::time::Instant::now() < deadline {
+            match live.try_recv() {
+                Ok(item) => sent.push(item),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        for event in ["READ_DONE", "ASKED"] {
+            assert!(sent.iter().any(|item| item.event == event), "{event} is sent: {sent:?}");
+        }
+        assert!(sent.iter().all(|item| item.origin_client_id.as_deref() == Some("s-a")), "the session is its client id (EXEC-DIST-19), never another's: {sent:?}");
+    }
+
+    #[test]
+    fn control_c38_two_openers_read_their_own_user() {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(dispatching_program()).unwrap();
+        for (session, admitted) in [("u1", true), ("u2", false)] {
+            sign_in(&runtime, session, session);
+            runtime.dispatch(Some(session), "Agent", "default", "GO", Value::Null).unwrap();
+            let snapshot = runtime.kernel.host_turn(Some(session)).snapshot_trait("Agent", Some("default"));
+            let entity = serde_json::to_value(&snapshot.entity).unwrap();
+            let got = entity["got"].as_str().map_or_else(|| entity["got"].to_string(), str::to_string);
+            let answer: serde_json::Value = serde_json::from_str(&got).unwrap();
+            assert_eq!(answer["ok"], admitted, "{session}: {answer}");
+        }
     }
 
     #[test]
