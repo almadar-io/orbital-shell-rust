@@ -893,6 +893,8 @@ struct Posted {
     of: Option<PostedFor>,
     /// The locale the request that began the work entered in: its dispatch runs in it on every turn, resumes included (EXEC-SEED-1).
     locale: Option<String>,
+    /// The kernel's record of the outside request the work serves (`RequestRun::posted_to`), handed back to it unread.
+    posted_to: Option<Arc<[String]>>,
 }
 
 /// Who posted work steps for (P-058 step 11 B3): a request's session, the run that asked, or the run whose deferred ask a
@@ -907,17 +909,18 @@ enum PostedFor {
 impl Posted {
     /// The work a run's ask begins: its tab is the one the asking dispatch serves, never one named after its session.
     fn asked(asker: &orbital_core::runtime::resumable::Asker) -> Self {
-        Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: asker.locale().map(str::to_string) }
+        Posted { origin: asker.client().map(str::to_string), mount: asker.lineage().cloned(), of: Some(PostedFor::Asked(asker.clone())), locale: asker.locale().map(str::to_string), posted_to: None }
     }
 
     /// The turn the work steps in.
     fn turn<'k>(&self, kernel: &'k RuntimeKernel) -> orbital_core::runtime::kernel::Turn<'k> {
-        match &self.of {
+        let turn = match &self.of {
             None => kernel.program_turn(),
             Some(PostedFor::Session(session)) => kernel.host_turn(Some(session)),
             Some(PostedFor::Asked(asker)) => kernel.asked_turn(asker),
             Some(PostedFor::Parked(requester)) => kernel.requester_turn(requester),
-        }
+        };
+        turn.posted_to(self.posted_to.clone())
     }
 
     /// The same work stepping for `session` when it names one: a request's own session over where it began.
@@ -1843,7 +1846,11 @@ impl Host {
             (None, LegOf::Completion(parked)) => (parked.requester.client_id.clone(), Some(PostedFor::Parked(Arc::clone(&parked.requester))), None),
             (None, LegOf::Plain { .. } | LegOf::Tick { .. }) => (None, None, None),
         };
-        Ok(Posted { origin, mount: Some(open.lineage.clone()), of, locale })
+        let posted_to = match (held, &open.begun) {
+            (None, LegOf::Request(begun)) => begun.open.posted_to(),
+            _ => None,
+        };
+        Ok(Posted { origin, mount: Some(open.lineage.clone()), of, locale, posted_to })
     }
 
     /// The rows one firing of a tick of `trait_name` covers, listed through this host as a tick's run lists them.
@@ -1873,7 +1880,7 @@ impl Host {
     /// [`Self::run_leg_for`] up to its dispatch: posted, not waited for.
     fn post_leg_for(&self, outer: &Posted, begun: &LegBegun) -> LegPost {
         let RequestRun { request, entity_id, payload, plan, .. } = &begun.open;
-        let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: begun.locale().map(str::to_string).or_else(|| outer.locale.clone()), ..outer.in_session(begun.runs_in()) };
+        let posted = &Posted { origin: request.client_id.clone().or_else(|| outer.origin.clone()), locale: begun.locale().map(str::to_string).or_else(|| outer.locale.clone()), posted_to: begun.open.posted_to().or_else(|| outer.posted_to.clone()), ..outer.in_session(begun.runs_in()) };
         match plan {
             RequestPlan::Input { trait_name } => LegPost::Posted(self.post_continuing_for(posted, DispatchAsk { trait_name, entity_id, event_name: &request.event, payload: payload.clone(), delivery: None, log: None })),
             RequestPlan::Targeted { trait_name, delivery } => {
