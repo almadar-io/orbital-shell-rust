@@ -1,13 +1,15 @@
 use super::{TraceAsk, TraceEntry, TRACE_CAPACITY};
-use orbital_core::runtime::dispatch_trace::DispatchTraceRecord;
+use orbital_core::runtime::dispatch_trace::{DispatchTraceRecord, TraceSwitch};
+use orbital_core::runtime::kernel::HopFeed;
 use orbital_core::runtime::native_host::SubstrateSource;
 use orbital_core::runtime::os_host::completion::StreamPoll;
 use orbital_core::runtime::resumable::{IoAnswer, IoRequest};
 use orbital_core::{Value, ValueMap};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -39,17 +41,24 @@ pub(super) struct TraceJournal {
     instance: String,
     seq: AtomicU64,
     next_subscriber: AtomicU64,
-    subscribers: Arc<Mutex<Vec<Subscription>>>,
+    subscribers: Mutex<Vec<Subscription>>,
+    switch: OnceLock<Arc<TraceSwitch>>,
+    hop_feed: OnceLock<Arc<HopFeed>>,
+    /// Held across reading the consumers and setting the switch, never taken under `subscribers` or `pending_asks`.
+    switching: Mutex<()>,
 }
 
 struct TraceConnection {
     id: u64,
-    subscribers: Arc<Mutex<Vec<Subscription>>>,
+    journal: std::sync::Weak<TraceJournal>,
 }
 
 impl Drop for TraceConnection {
     fn drop(&mut self) {
-        self.subscribers.lock().retain(|s| s.id != self.id);
+        if let Some(journal) = self.journal.upgrade() {
+            journal.subscribers.lock().retain(|s| s.id != self.id);
+            journal.refresh();
+        }
     }
 }
 
@@ -70,8 +79,39 @@ impl TraceJournal {
             ),
             seq: AtomicU64::new(0),
             next_subscriber: AtomicU64::new(0),
-            subscribers: Arc::default(),
+            subscribers: Mutex::default(),
+            switch: OnceLock::new(),
+            hop_feed: OnceLock::new(),
+            switching: Mutex::default(),
         }
+    }
+
+    pub fn connect(&self, switch: Arc<TraceSwitch>) {
+        // The kernel installs this journal's observer once; a second switch is never handed.
+        let _ = self.switch.set(switch);
+        self.refresh();
+    }
+
+    pub fn connect_hops(&self, feed: Arc<HopFeed>) {
+        let _ = self.hop_feed.set(feed);
+    }
+
+    /// Whether any consumer records dispatches now.
+    pub fn wanted(&self) -> bool {
+        self.switch.get().is_some_and(|switch| switch.wanted())
+    }
+
+    pub fn set_on(&self, on: bool) {
+        self.on.store(on, Ordering::SeqCst);
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        let Some(switch) = self.switch.get() else {
+            return;
+        };
+        let _switching = self.switching.lock();
+        switch.want(self.needs_completion());
     }
 
     pub fn enabled(&self) -> bool {
@@ -96,6 +136,9 @@ impl TraceJournal {
         let Some(dispatch_id) = dispatch_id else {
             return;
         };
+        if !self.wanted() {
+            return;
+        }
         if self.enabled() {
             self.pending_asks
                 .lock()
@@ -105,14 +148,18 @@ impl TraceJournal {
                     request: format!("{request:?}"),
                     answer: format!("{answer:?}"),
                 });
+            self.refresh();
         }
     }
 
     pub fn take_asks(&self, dispatch_id: u64) -> Vec<TraceAsk> {
-        self.pending_asks
+        let asks = self
+            .pending_asks
             .lock()
             .remove(&dispatch_id)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.refresh();
+        asks
     }
 
     pub fn source(self: &Arc<Self>, options: &ValueMap) -> SubstrateSource {
@@ -133,6 +180,13 @@ impl TraceJournal {
             _ => Vec::new(),
         };
         let instance = options.get("instance").and_then(Value::as_str);
+        let hops = options.get("hops").and_then(Value::as_bool).unwrap_or(false);
+        let capacity = options
+            .get("capacity")
+            .and_then(Value::as_int)
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(NonZeroUsize::new);
+        let hops_only = hops && !options.contains_key("traits");
         let reason = if options
             .get("instance")
             .is_some_and(|v| v.as_str().is_none())
@@ -145,7 +199,11 @@ impl TraceJournal {
             Some("trace cost must be a boolean when supplied")
         } else if options.get("steps").is_some_and(|v| v.as_bool().is_none()) {
             Some("trace steps must be a boolean when supplied")
-        } else if traits.is_empty() {
+        } else if options.get("hops").is_some_and(|v| v.as_bool().is_none()) {
+            Some("trace hops must be a boolean when supplied")
+        } else if hops && capacity.is_none() {
+            Some("trace hops requires a positive integer capacity")
+        } else if traits.is_empty() && !hops_only {
             Some("trace subscription requires explicit traits")
         } else if instance.is_some_and(|i| i != self.instance) {
             Some("selected instance is no longer running")
@@ -165,39 +223,71 @@ impl TraceJournal {
         if cost {
             orbital_core::alloc_meter::set_metering(true);
         }
-        let mut subscribers = self.subscribers.lock();
-        let _ = sender.send(wire(serde_json::json!({ "type": "trace-attached", "instance": self.instance, "programVersion": self.version.load(Ordering::SeqCst), "nextSeq": self.seq.load(Ordering::SeqCst) })));
-        subscribers.push(Subscription {
-            id,
-            traits,
-            cost,
-            steps: options.get("steps").and_then(Value::as_bool).unwrap_or(false),
-            entity: options
-                .get("seedEntityId")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            sender,
+        let attached = || wire(serde_json::json!({ "type": "trace-attached", "instance": self.instance, "programVersion": self.version.load(Ordering::SeqCst), "nextSeq": self.seq.load(Ordering::SeqCst) }));
+        let hop_stream = capacity.filter(|_| hops).map(|capacity| {
+            let feed = self.hop_feed.get().expect("the hop feed is connected when the host is built");
+            feed.subscribe(capacity, Box::new(orbital_core::runtime::os_host::stream_pump::wake_streams))
         });
-        drop(subscribers);
+        // A hops-only stream is in no dispatch list; its sender is held here so the channel stays open.
+        let held = if hops_only {
+            let _ = sender.send(attached());
+            Some(sender)
+        } else {
+            let mut subscribers = self.subscribers.lock();
+            let _ = sender.send(attached());
+            subscribers.push(Subscription {
+                id,
+                traits,
+                cost,
+                steps: options.get("steps").and_then(Value::as_bool).unwrap_or(false),
+                entity: options
+                    .get("seedEntityId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                sender,
+            });
+            None
+        };
+        self.refresh();
         let connection = TraceConnection {
             id,
-            subscribers: self.subscribers.clone(),
+            journal: Arc::downgrade(self),
         };
         let host = self.alive.clone();
         let instance = self.instance.clone();
         let mut disconnected = false;
+        // Records and hop batches take turns, so neither starves the other.
+        let mut hops_turn = false;
         Box::new(move || {
-            let _connection = &connection;
-            match receiver.try_recv() {
-                Ok(item) => StreamPoll::Item(item),
-                Err(mpsc::TryRecvError::Empty) if host.upgrade().is_some() => StreamPoll::Waiting,
-                Err(_) if !disconnected => {
+            let _connection = (&connection, &held);
+            let batch = || {
+                let batch = hop_stream.as_ref().and_then(|hops| hops.take_all())?;
+                Some(StreamPoll::Item(wire(serde_json::to_value(&batch).expect("a hop batch serializes"))))
+            };
+            if std::mem::take(&mut hops_turn) {
+                if let Some(item) = batch() {
+                    return item;
+                }
+            }
+            let error = match receiver.try_recv() {
+                Ok(item) => {
+                    hops_turn = true;
+                    return StreamPoll::Item(item);
+                }
+                Err(error) => error,
+            };
+            if let Some(item) = batch() {
+                return item;
+            }
+            match error {
+                mpsc::TryRecvError::Empty if host.upgrade().is_some() => StreamPoll::Waiting,
+                _ if !disconnected => {
                     disconnected = true;
                     StreamPoll::Item(wire(
                         serde_json::json!({ "type": "trace-disconnected", "instance": instance, "reason": "host stopped" }),
                     ))
                 }
-                Err(_) => StreamPoll::Ended,
+                _ => StreamPoll::Ended,
             }
         })
     }
@@ -272,6 +362,9 @@ impl TraceJournal {
             log.pop_front();
         }
         log.push_back(entry);
+        drop(log);
+        drop(subscribers);
+        self.refresh();
     }
 }
 
