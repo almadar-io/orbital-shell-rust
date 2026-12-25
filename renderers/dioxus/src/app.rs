@@ -17,6 +17,12 @@ use orbital_core::client::helpers::{resolve_row_set_markers, SlotContent};
 use orbital_core::runtime::theme::resolve_preset_key;
 use orbital_core::{slot_role, SlotRole, ThemeMode, ThemePresets, Value, ValueMap};
 use std::cell::RefCell;
+#[cfg(any(
+    test,
+    all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))),
+    all(any(target_os = "android", target_os = "ios"), feature = "native-http")
+))]
+use orbital_core::runtime::kernel::page_circuit::HostCredential;
 #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
 fn spawn_server_leg<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
@@ -62,7 +68,9 @@ fn pump(version: Signal<u32>) {
         tracing::info!(target: "almadar::client", ?return_to, "the program opened the host's sign-in screen");
         #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
         desktop_port_sign_in(version);
-        #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        mobile_port_sign_in();
+        #[cfg(not(any(feature = "native-sign-in", target_os = "android", target_os = "ios")))]
         tracing::error!(target: "almadar::client", "this host has no sign-in");
     }
     if let Some(bridge) = bridge {
@@ -778,7 +786,10 @@ fn desktop_identity_ask(ask: Reply, version: Signal<u32>) {
     );
 }
 
-#[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+#[cfg(any(
+    all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))),
+    all(any(target_os = "android", target_os = "ios"), feature = "native-http")
+))]
 std::thread_local! {
     static PORT_SIGN_IN_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -816,7 +827,7 @@ fn desktop_port_sign_in(version: Signal<u32>) {
                     desktop::keep_fresh(site, kernel, tokens, flag);
                     APP.with(|cell| {
                         if let Some(state) = cell.borrow_mut().as_mut() {
-                            state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held, subject: None });
+                            tell_credential(&mut state.core, HostCredential::Held, None);
                         }
                     });
                     pump(version);
@@ -846,7 +857,7 @@ fn desktop_restore_sign_in() {
             desktop::keep_fresh(site, kernel, renewed.tokens, flag);
             APP.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
-                    state.core.post(ClientIn::Credential { credential: orbital_core::runtime::kernel::page_circuit::HostCredential::Held, subject: None });
+                    tell_credential(&mut state.core, HostCredential::Held, None);
                 }
             });
         }
@@ -854,6 +865,24 @@ fn desktop_restore_sign_in() {
             tracing::warn!(%error, "sign-in: the remembered viewer could not be renewed; starting signed out");
             desktop::forget(&site);
         }
+    }
+}
+
+/// The one place a host tells the kernel whether it holds a credential (`ClientIn::Credential`).
+#[cfg(any(
+    test,
+    all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))),
+    all(any(target_os = "android", target_os = "ios"), feature = "native-http")
+))]
+fn tell_credential(core: &mut ClientCore, credential: HostCredential, subject: Option<String>) {
+    core.post(ClientIn::Credential { credential, subject });
+}
+
+/// What the mobile platform side reported, told to the kernel as the desktop host tells it.
+#[cfg(any(test, all(any(target_os = "android", target_os = "ios"), feature = "native-http")))]
+fn tell_sign_in(core: &mut ClientCore, events: &[crate::mobile_sign_in::SignInEvent]) {
+    for (credential, subject) in events.iter().filter_map(crate::mobile_sign_in::SignInEvent::credential) {
+        tell_credential(core, credential, subject);
     }
 }
 
@@ -867,7 +896,7 @@ std::thread_local! {
 /// [`mobile_identity_events`]; a second ask while one waits is refused.
 #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
 fn mobile_identity_ask(ask: Reply, version: Signal<u32>) {
-    if MOBILE_IDENTITY_ASK.with(|cell| cell.borrow().is_some()) {
+    if MOBILE_IDENTITY_ASK.with(|cell| cell.borrow().is_some()) || (ask.op == "auth/sign-in" && PORT_SIGN_IN_OPEN.with(std::cell::Cell::get)) {
         let error = HostAskFailure { kind: "unavailable", error: "a sign-in is already in progress".into() };
         return answer_host_ask(ask, Err(error), version);
     }
@@ -885,7 +914,22 @@ fn mobile_identity_ask(ask: Reply, version: Signal<u32>) {
     }
 }
 
-/// Apply what the platform side reported: the bearer follows every token, and a waiting ask is answered.
+/// The kernel's port opened the host's own sign-in screen (`ClientCore.sign_in`): on a phone that is the platform's
+/// sign-in sheet. Its report reaches the kernel through [`mobile_identity_events`].
+#[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
+fn mobile_port_sign_in() {
+    let asked = MOBILE_IDENTITY_ASK.with(|cell| cell.borrow().as_ref().is_some_and(|ask| ask.op == "auth/sign-in"));
+    if asked || PORT_SIGN_IN_OPEN.with(|open| open.replace(true)) {
+        return;
+    }
+    if let Err(error) = crate::mobile_sign_in::request_sign_in() {
+        PORT_SIGN_IN_OPEN.with(|open| open.set(false));
+        tracing::error!(target: "almadar::client", %error, "sign-in: the platform sign-in did not start");
+    }
+}
+
+/// Apply what the platform side reported: the bearer follows every token, a waiting ask is answered, then the kernel is
+/// told of the credential.
 #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native-http"))]
 fn mobile_identity_events(version: Signal<u32>) {
     use crate::mobile_sign_in::SignInEvent;
@@ -894,7 +938,7 @@ fn mobile_identity_events(version: Signal<u32>) {
         return;
     }
     let kernel = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge()));
-    for event in events {
+    for event in events.iter().cloned() {
         match event {
             SignInEvent::Token(token) => {
                 if let Some(kernel) = &kernel {
@@ -906,13 +950,17 @@ fn mobile_identity_events(version: Signal<u32>) {
                     kernel.set_bearer(Some(id_token));
                 }
                 let viewer = crate::sign_in::Viewer { uid, email, display_name, expires_at_secs: 0 };
+                PORT_SIGN_IN_OPEN.with(|open| open.set(false));
                 if let Some(ask) = MOBILE_IDENTITY_ASK.with(|cell| cell.borrow_mut().take()) {
                     answer_host_ask(ask, Ok(viewer.answer()), version);
                 }
             }
             SignInEvent::Failed { kind, message } => {
+                PORT_SIGN_IN_OPEN.with(|open| open.set(false));
                 if let Some(ask) = MOBILE_IDENTITY_ASK.with(|cell| cell.borrow_mut().take()) {
-                    answer_host_ask(ask, Err(HostAskFailure { kind, error: message }), version);
+                    answer_host_ask(ask, Err(HostAskFailure { kind: kind.as_str(), error: message }), version);
+                } else {
+                    tracing::error!(target: "almadar::client", kind = kind.as_str(), %message, "sign-in: the viewer did not sign in");
                 }
             }
             SignInEvent::SignedOut => {
@@ -925,6 +973,11 @@ fn mobile_identity_events(version: Signal<u32>) {
             }
         }
     }
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            tell_sign_in(&mut state.core, &events);
+        }
+    });
 }
 
 fn effective_theme(core: &ClientCore, host_theme: Option<&str>) -> (String, ThemeMode) {
@@ -1638,5 +1691,82 @@ mod tests {
                 assert_ne!(route_of(op), HostAskRoute::Unanswered, "{op} is listed as unanswered but is not refused with a reason");
             }
         }
+    }
+
+    /// A core over a program with one gated page, `/vault`, opened before the host has said anything.
+    fn gated_core() -> crate::client_core::ClientCore {
+        let shows = |title: &str| {
+            json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": title }]] }
+            ] })
+        };
+        let program = json!({
+            "name": "App", "typeContractVersion": 1,
+            "site": { "signIn": orbital_core::schema::types::HOST_SIGN_IN_ROUTE },
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Open", "dispatch": "client", "stateMachine": shows("open") },
+                    { "name": "Gated", "dispatch": "client", "stateMachine": shows("gated") }
+                ],
+                "pages": [
+                    { "name": "Home", "path": "/", "traits": [{ "ref": "Open" }] },
+                    { "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "Gated" }] }
+                ]
+            }]
+        });
+        let schema = orbital_core::schema::parse_schema(&program.to_string()).expect("the program parses");
+        let mut core = crate::client_core::ClientCore::new(schema, None);
+        core.start(Some("/vault"));
+        core.run_blocking();
+        core
+    }
+
+    fn told(core: &mut crate::client_core::ClientCore, event: crate::mobile_sign_in::SignInEvent) {
+        super::tell_sign_in(core, &[event]);
+        core.run_blocking();
+    }
+
+    #[test]
+    fn a_mobile_token_opens_the_gated_page_waiting_on_the_credential() {
+        use crate::mobile_sign_in::SignInEvent;
+        let mut core = gated_core();
+        assert!(core.page_main_contents().is_empty(), "control: with no word yet nothing mounts");
+        told(&mut core, SignInEvent::Token(Some("id-token".into())));
+        assert_eq!(core.current_page.as_deref(), Some("Vault"));
+        assert!(!core.page_main_contents().is_empty());
+    }
+
+    #[test]
+    fn a_mobile_report_of_nobody_signed_in_closes_the_gated_page() {
+        use crate::mobile_sign_in::SignInEvent;
+        for gone in [SignInEvent::SignedOut, SignInEvent::Token(None)] {
+            let mut core = gated_core();
+            told(&mut core, SignInEvent::Token(Some("id-token".into())));
+            assert!(!core.page_main_contents().is_empty(), "control: held shows the gated page");
+            assert_eq!(core.sign_in.take(), None);
+            told(&mut core, gone);
+            assert!(core.page_main_contents().is_empty(), "a signed-out viewer is shown the gated page");
+            assert_eq!(core.sign_in.take(), Some(Some("/vault".to_string())));
+        }
+    }
+
+    #[test]
+    fn a_mobile_sign_in_names_its_subject_and_a_failure_says_nothing_of_the_credential() {
+        use crate::mobile_sign_in::SignInEvent;
+        use orbital_core::runtime::kernel::page_circuit::HostCredential;
+        let signed = SignInEvent::SignedIn { uid: "u1".into(), email: None, display_name: None, id_token: "t".into() };
+        assert_eq!(signed.credential(), Some((HostCredential::Held, Some("u1".to_string()))));
+        assert_eq!(SignInEvent::Failed { kind: orbital_core::failure::FailureKind::Cancelled, message: "no".into() }.credential(), None);
+    }
+
+    #[test]
+    fn a_platform_failure_keeps_the_kind_the_template_names() {
+        use crate::mobile_sign_in::kind_of;
+        for named in ["cancelled", "denied", "invalid", "io", "failed", "unavailable"] {
+            assert_eq!(kind_of(named).as_str(), named);
+        }
+        assert_eq!(kind_of("no-such-kind").as_str(), "unavailable", "control");
     }
 }

@@ -4,10 +4,13 @@
 //! refresh arrives on the platform's thread; each is queued and the layout woken, so the Dioxus loop drains it on its
 //! own thread, where the client kernel lives.
 
-#![cfg(any(target_os = "android", target_os = "ios"))]
-
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use std::collections::VecDeque;
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use std::sync::Mutex;
+
+use orbital_core::failure::FailureKind;
+use orbital_core::runtime::kernel::page_circuit::HostCredential;
 
 /// What the platform side reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,12 +18,26 @@ pub enum SignInEvent {
     /// The current ID token (a sign-in or a refresh), or `None` once nobody is signed in.
     Token(Option<String>),
     SignedIn { uid: String, email: Option<String>, display_name: Option<String>, id_token: String },
-    Failed { kind: &'static str, message: String },
+    Failed { kind: FailureKind, message: String },
     SignedOut,
 }
 
+impl SignInEvent {
+    /// What this report says of the host's credential (EXEC-IDENTITY-4), with the subject when the report names one.
+    pub fn credential(&self) -> Option<(HostCredential, Option<String>)> {
+        match self {
+            SignInEvent::Token(Some(_)) => Some((HostCredential::Held, None)),
+            SignInEvent::SignedIn { uid, .. } => Some((HostCredential::Held, Some(uid.clone()))),
+            SignInEvent::Token(None) | SignInEvent::SignedOut => Some((HostCredential::Absent, None)),
+            SignInEvent::Failed { .. } => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
 static EVENTS: Mutex<VecDeque<SignInEvent>> = Mutex::new(VecDeque::new());
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn push(event: SignInEvent) {
     if let Ok(mut events) = EVENTS.lock() {
         events.push_back(event);
@@ -29,26 +46,29 @@ fn push(event: SignInEvent) {
 }
 
 /// Everything reported since the last call, in order.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn drain() -> Vec<SignInEvent> {
     EVENTS.lock().map(|mut events| events.drain(..).collect()).unwrap_or_default()
 }
 
-fn kind_of(kind: &str) -> &'static str {
-    match kind {
-        "cancelled" => "cancelled",
-        "denied" => "denied",
-        "invalid" => "invalid",
-        _ => "unavailable",
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+pub(crate) fn kind_of(kind: &str) -> FailureKind {
+    use FailureKind::{Cancelled, Denied, Failed, Invalid, Io, Unavailable};
+    match FailureKind::from_name(kind) {
+        Some(kind @ (Cancelled | Denied | Failed | Invalid | Io | Unavailable)) => kind,
+        _ => Unavailable,
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn signed_in(uid: Option<String>, email: Option<String>, display_name: Option<String>, id_token: Option<String>) {
     match (uid, id_token) {
         (Some(uid), Some(id_token)) => push(SignInEvent::SignedIn { uid, email, display_name, id_token }),
-        _ => push(SignInEvent::Failed { kind: "unavailable", message: "the signed-in user has no id or token".into() }),
+        _ => push(SignInEvent::Failed { kind: FailureKind::Unavailable, message: "the signed-in user has no id or token".into() }),
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub use platform::{request_sign_in, request_sign_out};
 
 #[cfg(target_os = "android")]

@@ -28,7 +28,7 @@ pub(crate) mod timer;
 #[path = "../../../runtime/dioxus/src/shell.rs"]
 pub mod shell;
 /// The mobile native-gpu hosts' sign-in bridge to the templates' `OrbitalSignIn` (platform SDKs + Firebase Auth).
-#[cfg(all(any(target_os = "android", target_os = "ios"), feature = "native"))]
+#[cfg(any(all(any(target_os = "android", target_os = "ios"), feature = "native"), test))]
 pub mod mobile_sign_in;
 #[cfg(test)]
 pub(crate) static EVENT_CONVERTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
