@@ -10893,6 +10893,57 @@ mod tests {
         assert!(heard, "tab-1's Model is never sent the unmounted Loop's REPLIED; answer: {answer}; sent: {sent:?}");
     }
 
+    /// `tab-1` (`u1`) and `tab-2` (`u2`), each its own session mounting `Model` on `program`, `tab-2`'s live stream open.
+    fn two_replying_tabs(program: orbital_core::OrbitalSchema) -> (Arc<Host>, broadcast::Receiver<LiveBroadcastItem>, orbital_core::runtime::kernel::LiveStream) {
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        runtime.register_schema(program).unwrap();
+        let live = runtime.subscribe_live();
+        for (tab, subject) in [("tab-1", "u1"), ("tab-2", "u2")] {
+            sign_in(&runtime, tab, subject);
+            dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": tab, "mount": [{ "trait": "Model", "event": "INIT" }] })).unwrap();
+        }
+        let other = runtime.kernel.open_live_stream("tab-2", None).expect("tab-2 opens its live stream");
+        (runtime, live, other)
+    }
+
+    /// Whether `stream` has been sent `REPLIED`, once the host's work has settled.
+    fn stream_hears_replied(runtime: &Host, stream: &mut orbital_core::runtime::kernel::LiveStream) -> bool {
+        runtime.kernel.settle_host_work();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let frames: Vec<_> = std::iter::from_fn(|| stream.next(&runtime.kernel).expect("the viewer is judged")).collect();
+        frames.iter().any(|frame| frame.item.event == "REPLIED" || frame.item.dispatch.as_ref().is_some_and(|d| d.response.emitted_events.iter().any(|e| e.event == "REPLIED")))
+    }
+
+    fn say_from_tab_1(runtime: &Host, event: &str) -> serde_json::Value {
+        dispatch_request(runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Llm", "event": event, "clientId": "tab-1" })).unwrap()
+    }
+
+    // EXEC-DIST-9: a session trait's row-less emit is its own session's, in the answer and in a completion.
+    #[test]
+    fn a_session_traits_server_emit_does_not_reach_another_tab() {
+        for event in ["SAY", "GO"] {
+            let (runtime, mut live, mut other) = two_replying_tabs(replying_program());
+            let answer = say_from_tab_1(&runtime, event);
+            let (heard, sent) = if answers_replied(&answer) { (true, Vec::new()) } else { asking_tab_hears_replied(&runtime, &mut live) };
+            assert!(heard, "{event}: tab-1 is sent its own REPLIED; answer: {answer}; sent: {sent:?}");
+            assert!(!stream_hears_replied(&runtime, &mut other), "{event}: tab-2 is sent tab-1's REPLIED");
+        }
+    }
+
+    #[test]
+    fn control_a_boot_page_traits_emit_reaches_both_tabs() {
+        let mut program = serde_json::to_value(replying_program()).unwrap();
+        program["orbitals"][0]["pages"] = serde_json::json!([
+            { "name": "DeskPage", "path": "/desk", "traits": [{ "ref": "Model" }, { "ref": "Deaf" }] },
+            { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Llm" }, { "ref": "Loop" }] }
+        ]);
+        let (runtime, mut live, mut other) = two_replying_tabs(serde_json::from_value(program).unwrap());
+        let answer = say_from_tab_1(&runtime, "SAY");
+        let (heard, sent) = if answers_replied(&answer) { (true, Vec::new()) } else { asking_tab_hears_replied(&runtime, &mut live) };
+        assert!(heard, "tab-1 is sent REPLIED; answer: {answer}; sent: {sent:?}");
+        assert!(stream_hears_replied(&runtime, &mut other), "tab-2's Model listens to the program's REPLIED");
+    }
+
     #[test]
     fn control_the_same_emit_in_the_requests_own_answer_reaches_the_tab() {
         let (runtime, _live) = replying_tab(&["Llm", "Loop", "Model"]);
