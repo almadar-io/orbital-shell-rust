@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
     let schema = orbital_core::schema::parse_schema_file(std::path::Path::new("resolved.orb"))?;
     let title = schema.name.clone();
     let css = orbital_client_dioxus::styles::compiled_stylesheets_beside(std::path::Path::new("resolved.orb")).map_err(anyhow::Error::msg)?;
-    orbital_client_dioxus::shell::mount(schema, Arc::new(SyncServerBridge::new(server_url)) as Arc<dyn ServerBridge>, None)
+    orbital_client_dioxus::shell::mount(schema, Arc::new(SyncServerBridge::new(server_url)) as Arc<dyn ServerBridge>, None, orbital_core::runtime::config::ProgramHalves::Split)
         .map_err(anyhow::Error::msg)?;
     orbital_client_dioxus::native::open_window(css, &title);
     Ok(())

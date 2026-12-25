@@ -10,6 +10,7 @@ use orbital_core::client::client_kernel::ClientIn;
 use orbital_core::client::http::SyncServerBridge;
 use orbital_core::client::render_probe::{GameCanvasOutcome, RenderTarget};
 use orbital_core::desktop_protocol::{CaptureViewport, DesktopProgram, DesktopReply, DesktopRequest, RENDERERS};
+use orbital_core::runtime::config::ProgramHalves;
 use orbital_core::shell_protocol::{ShellFailure, CODE_BAD_REQUEST, CODE_GENERATE_FAILED};
 use orbital_core::OrbitalSchema;
 use std::path::{Path, PathBuf};
@@ -61,8 +62,8 @@ fn kernel(schema: &OrbitalSchema) -> Result<Arc<dyn ServerBridge>, String> {
 }
 
 /// The client-role circuit over `bridge`; the core paints a program the kernel refuses as an error-state.
-fn circuit(schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>) -> Result<ClientCore, String> {
-    Ok(ClientCore::reading(schema.clone(), Some(bridge), None))
+fn circuit(schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>, halves: ProgramHalves) -> Result<ClientCore, String> {
+    Ok(ClientCore::reading(schema.clone(), Some(bridge), None, halves))
 }
 
 /// One mounted app on one renderer: drive its circuit, capture what it shows.
@@ -72,8 +73,8 @@ enum Surface {
 }
 
 impl Surface {
-    fn mount(renderer: Renderer, schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>, themes_css: Option<&str>) -> Result<Self, String> {
-        let core = circuit(schema, bridge)?;
+    fn mount(renderer: Renderer, schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>, halves: ProgramHalves, themes_css: Option<&str>) -> Result<Self, String> {
+        let core = circuit(schema, bridge, halves)?;
         Ok(match renderer {
             Renderer::Dioxus => {
                 let themes = themes_css.ok_or("the dioxus renderer paints the program's compiled themes sheet: the request needs `themesCss` (themes.css, written by `orb compile`)")?;
@@ -113,7 +114,7 @@ impl Surface {
 /// Every orbital, initialised, captured once.
 fn screenshot(renderer: Renderer, item: &str, schema: &OrbitalSchema, out_dir: &Path, viewport: CaptureViewport, themes_css: Option<&str>) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let mut surface = Surface::mount(renderer, schema, kernel(schema)?, themes_css)?;
+    let mut surface = Surface::mount(renderer, schema, kernel(schema)?, ProgramHalves::Whole, themes_css)?;
     let mut written = Vec::new();
     for idx in 0..schema.orbitals.len().max(1) {
         surface.drive(|core| {
@@ -137,11 +138,11 @@ fn screenshot_route(
     themes_css: Option<&str>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let (schema, bridge): (OrbitalSchema, Arc<dyn ServerBridge>) = match server {
-        Some(url) => (client_schema(schema)?, Arc::new(SyncServerBridge::new(url))),
-        None => (schema.clone(), kernel(schema)?),
+    let (schema, bridge, halves): (OrbitalSchema, Arc<dyn ServerBridge>, ProgramHalves) = match server {
+        Some(url) => (client_schema(schema)?, Arc::new(SyncServerBridge::new(url)), ProgramHalves::Split),
+        None => (schema.clone(), kernel(schema)?, ProgramHalves::Whole),
     };
-    let mut surface = Surface::mount(renderer, &schema, bridge, themes_css)?;
+    let mut surface = Surface::mount(renderer, &schema, bridge, halves, themes_css)?;
     let painted = surface.drive(|core| {
         // The window's first mount already opened the program's first page; another route is opened as navigation.
         if core.page_path.as_deref() != Some(route) {
@@ -243,11 +244,11 @@ impl DesktopProgram for Desktop {
                 let schema = orbital_core::schema::parse_schema(&json).map_err(|e| e.to_string())?;
                 let title = schema.name.clone();
                 let css = orbital_client_dioxus::styles::compiled_stylesheets_beside(schema_path)?;
-                let (circuit_schema, bridge): (OrbitalSchema, Arc<dyn ServerBridge>) = match server {
-                    Some(url) => (client_schema(&schema)?, Arc::new(SyncServerBridge::new(url))),
-                    None => (schema.clone(), kernel(&schema)?),
+                let (circuit_schema, bridge, halves): (OrbitalSchema, Arc<dyn ServerBridge>, ProgramHalves) = match server {
+                    Some(url) => (client_schema(&schema)?, Arc::new(SyncServerBridge::new(url)), ProgramHalves::Split),
+                    None => (schema.clone(), kernel(&schema)?, ProgramHalves::Whole),
                 };
-                dioxus::mount_circuit(circuit(&circuit_schema, bridge)?);
+                dioxus::mount_circuit(circuit(&circuit_schema, bridge, halves)?);
                 orbital_client_dioxus::native::open_window(css, &title);
                 Ok(())
             }

@@ -7,6 +7,7 @@ use orbital_core::schema::parse_schema_file;
 use std::path::Path;
 use std::sync::Arc;
 
+pub use orbital_core::runtime::config::ProgramHalves;
 pub use orbital_core::runtime::FileLazySource;
 
 /// Tracing is an operator's choice, and the trace holds program data (every emit's payload, never a credential):
@@ -86,6 +87,7 @@ pub fn boot_app(
             unconnected_session_expiry,
             compile_islands,
             role: orbital_core::runtime::config::KernelRole::Served,
+            halves: ProgramHalves::Split,
             ..HostConfig::default()
         },
     )?;
@@ -97,11 +99,12 @@ pub fn boot_app(
     Ok(runtime)
 }
 
-/// A program a host embeds (the Node and Python kernel add-ons): parsed from `program_json`, on the kernel's in-memory
-/// store, its ticks driven.
+/// A program a host embeds (the compiled server's `main`): parsed from `program_json`, on the kernel's in-memory
+/// store, its ticks driven. `halves` is the embedder's statement of whether another kernel runs the other half (EXEC-TICK-3).
 pub fn boot_embedded(
     program_json: &str,
     env: &BootEnv,
+    halves: ProgramHalves,
 ) -> anyhow::Result<Arc<Host>> {
     let schema = orbital_core::schema::parse_schema(program_json).map_err(|e| anyhow::anyhow!("parse the program: {e}"))?;
     if schema.lazy_pages.as_ref().is_some_and(|pages| !pages.is_empty()) {
@@ -113,7 +116,7 @@ pub fn boot_embedded(
         Arc::new(DriverAdapter::memory()),
         env,
         false,
-        HostConfig::default(),
+        HostConfig { halves, ..HostConfig::default() },
     )?;
     release_boot_memory();
     runtime.kernel().keep_clock();
@@ -471,7 +474,7 @@ mod composed_tests {
     fn edge_an_embedded_program_that_lists_lazy_pages_is_refused() {
         let dir = lazy_files("embedded", true);
         let json = std::fs::read_to_string(dir.join("app.orb")).unwrap();
-        let error = boot_embedded(&json, &Default::default()).err().expect("refused");
+        let error = boot_embedded(&json, &Default::default(), ProgramHalves::Whole).err().expect("refused");
         assert!(error.to_string().contains("lazy pages"), "{error}");
     }
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
 use orbital_core::client::client_kernel::PortKeeper;
+use orbital_core::runtime::config::ProgramHalves;
 use orbital_core::runtime::LazySource;
 use orbital_core::{OrbitalSchema, Value};
 
@@ -38,17 +39,19 @@ pub fn mount_schema(
     keep: Option<Arc<dyn PortKeeper>>,
 ) -> Result<(usize, usize), String> {
     let server = KernelBridge::new(schema.clone()).map_err(|e| format!("server bridge: {e}"))?;
-    Ok(mount_circuit(client_circuit(schema, Arc::new(server), lazy, keep)))
+    Ok(mount_circuit(client_circuit(schema, Arc::new(server), lazy, keep, ProgramHalves::Whole)))
 }
 
 /// [`mount_core`] over a caller's bridge (a live server, or a seeded kernel): the circuit is a client-role kernel
-/// whose server legs go to `bridge`, so its ticks run through the kernel's frame loop.
+/// whose server legs go to `bridge`, so its ticks run through the kernel's frame loop. `halves` is `Split` for a
+/// bridge to a server that runs the other half (EXEC-TICK-3).
 pub fn mount(
     schema: OrbitalSchema,
     bridge: Arc<dyn ServerBridge>,
     lazy: Option<Arc<dyn LazySource>>,
+    halves: ProgramHalves,
 ) -> Result<(usize, usize), String> {
-    Ok(mount_circuit(client_circuit(schema, bridge, lazy, None)))
+    Ok(mount_circuit(client_circuit(schema, bridge, lazy, None, halves)))
 }
 
 fn client_circuit(
@@ -56,8 +59,9 @@ fn client_circuit(
     bridge: Arc<dyn ServerBridge>,
     lazy: Option<Arc<dyn LazySource>>,
     keep: Option<Arc<dyn PortKeeper>>,
+    halves: ProgramHalves,
 ) -> ClientCore {
-    let core = ClientCore::reading(schema, Some(bridge), lazy);
+    let core = ClientCore::reading(schema, Some(bridge), lazy, halves);
     match keep {
         Some(keeper) => core.keeping(keeper),
         None => core,
@@ -73,7 +77,7 @@ pub fn mount_remote(
     lazy: Option<Arc<dyn LazySource>>,
     keep: Option<Arc<dyn PortKeeper>>,
 ) -> Result<(usize, usize), String> {
-    let core = client_circuit(schema, bridge, lazy, keep);
+    let core = client_circuit(schema, bridge, lazy, keep, ProgramHalves::Split);
     let trait_count = core.schema.orbitals.iter().map(|o| o.traits.len()).sum();
     let orbital_count = core.schema.orbitals.len();
     let registry = crate::registry::default_registry();

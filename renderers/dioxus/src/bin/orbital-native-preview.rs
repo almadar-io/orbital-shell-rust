@@ -194,7 +194,7 @@ fn main() {
             let schema = orbital_core::schema::parse_schema(&schema_json)
                 .unwrap_or_else(|e| panic!("parse schema failed: {e}"));
             let bridge = std::sync::Arc::new(orbital_core::client::SyncServerBridge::new(url));
-            orbital_client_dioxus::shell::mount(schema, bridge, Some(lazy.clone()))
+            orbital_client_dioxus::shell::mount(schema, bridge, Some(lazy.clone()), orbital_core::runtime::config::ProgramHalves::Split)
                 .unwrap_or_else(|e| panic!("server mount failed: {e}"));
         } else {
             headless_mount(&schema_json, lazy.clone());

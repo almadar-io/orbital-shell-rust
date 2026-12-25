@@ -7,6 +7,7 @@ use crossterm::ExecutableCommand;
 use orbital_core::client::bridge::{KernelBridge, ServerBridge};
 use orbital_core::client::client_core::ClientCore;
 use orbital_core::client::http::SyncServerBridge;
+use orbital_core::runtime::config::ProgramHalves;
 use orbital_core::OrbitalSchema;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -28,8 +29,9 @@ pub fn run_with_renderers(
     renderers: Vec<Box<dyn PatternRenderer>>,
 ) -> anyhow::Result<()> {
     let schema = orbital_core::schema::parse_schema_file(schema_path)?;
-    let bridge = bridge(&schema, server_url)?;
-    let mut app = TuiApp::new(schema, Some(bridge), renderers)?;
+    let (bridge, halves) = bridge(&schema, server_url)?;
+    let core = ClientCore::reading(schema, Some(bridge), None, halves);
+    let mut app = TuiApp::with_core(core, renderers);
 
     setup_terminal()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -74,17 +76,17 @@ fn run_app(
 }
 
 /// The transport for a terminal app: a server at `server_url`, else the
-/// in-process kernel (offline).
+/// in-process kernel (offline), with the program's halves each states (EXEC-TICK-3).
 fn bridge(
     schema: &OrbitalSchema,
     server_url: Option<&str>,
-) -> anyhow::Result<Arc<dyn ServerBridge>> {
+) -> anyhow::Result<(Arc<dyn ServerBridge>, ProgramHalves)> {
     Ok(match server_url {
-        Some(url) => Arc::new(SyncServerBridge::new(url)),
+        Some(url) => (Arc::new(SyncServerBridge::new(url)), ProgramHalves::Split),
         None => {
             let kernel = KernelBridge::new(schema.clone())
                 .map_err(|e| anyhow::anyhow!("kernel bridge: {e}"))?;
-            Arc::new(kernel)
+            (Arc::new(kernel), ProgramHalves::Whole)
         }
     })
 }
@@ -97,7 +99,7 @@ impl TuiApp {
         renderers: Vec<Box<dyn PatternRenderer>>,
     ) -> anyhow::Result<Self> {
         info!(schema = %schema.name, "Creating TUI app");
-        let core = ClientCore::new(schema, bridge);
+        let core = ClientCore::reading(schema, bridge, None, ProgramHalves::Whole);
         Ok(Self::with_core(core, renderers))
     }
 }

@@ -12,13 +12,13 @@ pub fn generate_server_main() -> String {
 #[allow(dead_code)]
 mod generated;
 
-use orbital_shell_rust::host::boot::boot_embedded;
+use orbital_shell_rust::host::boot::{boot_embedded, ProgramHalves};
 use orbital_shell_rust::host::run::{hold, mount_init, stop_on_signal, ProtocolSide};
 
 fn main() -> anyhow::Result<()> {
     let program_json = std::fs::read_to_string("program.orb")
         .map_err(|e| anyhow::anyhow!("read program.orb: {e}"))?;
-    let runtime = boot_embedded(&program_json, &std::env::vars().collect())?;
+    let runtime = boot_embedded(&program_json, &std::env::vars().collect(), ProgramHalves::Split)?;
     mount_init(&runtime, ProtocolSide::Server)?;
     let stop = stop_on_signal()?;
     hold(&runtime, &stop);

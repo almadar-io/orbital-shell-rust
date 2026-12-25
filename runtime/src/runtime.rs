@@ -60,7 +60,7 @@ pub use orbital_core::runtime::{
 };
 use orbital_core::ValueMap;
 use orbital_core::{
-    runtime::{config::KernelRole, EntitySource, KernelConfig, KernelError, RuntimeKernel},
+    runtime::{config::KernelRole, config::ProgramHalves, EntitySource,KernelConfig, KernelError, RuntimeKernel},
     LiveBroadcastItem, RuntimeEnvironment, SharedEventBus, TraitState, Value,
 };
 use parking_lot::{Mutex, RwLock};
@@ -100,6 +100,8 @@ pub struct HostConfig {
     /// The directory the compiled islands of each trait that runs are kept in: `Some` makes this process compile them
     /// in the background (EXEC-EVAL-14); `None` compiles nothing.
     pub compile_islands: Option<std::path::PathBuf>,
+    /// Whether another kernel runs the other half of the programs this host boots (`KernelConfig::halves`, EXEC-TICK-3).
+    pub halves: ProgramHalves,
 }
 
 impl std::fmt::Debug for HostConfig {
@@ -112,6 +114,7 @@ impl std::fmt::Debug for HostConfig {
             .field("unconnected_session_expiry", &self.unconnected_session_expiry)
             .field("role", &self.role)
             .field("compile_islands", &self.compile_islands)
+            .field("halves", &self.halves)
             .finish()
     }
 }
@@ -322,6 +325,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHosting for HostGuests {
         }
         config.unconnected_session_expiry = self.unconnected_session_expiry;
         config.role = self.role;
+        config.halves = ProgramHalves::Split;
         let host = Host::build(Arc::new(super::store::DriverAdapter::memory()), config, OperatorStore::Withheld(guest_anchors(&self.anchors, cwd, env)));
         let host = match integrations {
             GuestIntegrations::Live => host,
@@ -707,6 +711,7 @@ impl Default for HostConfig {
             unconnected_session_expiry: None,
             role: KernelRole::CommandLine,
             compile_islands: None,
+            halves: ProgramHalves::Whole,
         }
     }
 }
@@ -721,6 +726,7 @@ impl From<HostConfig> for KernelConfig {
         kernel.delegate = None;
         kernel.clock = config.clock;
         kernel.runtime_rows_in_kernel = config.runtime_rows_in_kernel;
+        kernel.halves = config.halves;
         kernel
     }
 }
@@ -3111,6 +3117,13 @@ mod tests {
         let command_line = orbital_core::runtime::config::COMMAND_LINE_STEP_BUDGET;
         assert_eq!(HostConfig::default().role, KernelRole::CommandLine);
         assert_eq!(guest_budget(KernelRole::CommandLine), command_line);
+    }
+
+    #[test]
+    fn a_split_hosts_kernel_is_told_the_other_half_runs_elsewhere() {
+        let config = HostConfig { halves: ProgramHalves::Split, ..HostConfig::default() };
+        let host = Host::with_config(Arc::new(super::super::store::DriverAdapter::memory()), config);
+        assert_eq!(host.kernel().config().halves, ProgramHalves::Split);
     }
 
     /// A guest's credentials are the env it was opened with over the host's, the one environment its `os/getenv` reads
