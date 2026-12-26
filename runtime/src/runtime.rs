@@ -8983,6 +8983,8 @@ mod tests {
             let (opened, _, failures) = split_guest_answers_of(program, serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), split_legs());
             assert!(failures.is_empty(), "{failures:?}");
             serde_json::from_value::<orbital_core::OrbitalSchema>(client_program(&opened)).unwrap_or_else(|e| panic!("{e}: {opened}"));
+            let text = opened["client"].as_str().expect("the client text");
+            assert_eq!(opened["clientDigest"], orbital_core::program_ref::ProgramDigest::of_text(text).to_hex(), "G-ORBITAL-CORE-083: the name is the hash of the text handed over");
             opened["clientDigest"].as_str().expect("a digest").to_string()
         };
         let first = digest_of(split_program());
