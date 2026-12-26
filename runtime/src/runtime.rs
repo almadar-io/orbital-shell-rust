@@ -3668,6 +3668,7 @@ mod tests {
         host.broadcast_live(LiveBroadcastItem::call_message("FIRST".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
         let id = poll_item(&mut source).expect("the open stream carries it")["id"].as_str().expect("an id").to_string();
         drop(source);
+        owner_work_drained(&host);
         assert!(host.kernel.session_ended("c1"));
         host.broadcast_live(LiveBroadcastItem::call_message("MISSED".to_string(), Value::Null, "Conversation".to_string(), Some("c1".to_string())));
         let Value::Object(resumed) = live_options(serde_json::json!({ "clientId": "c1", "since": id })) else { panic!("options") };
@@ -11763,7 +11764,7 @@ mod tests {
     fn a_boot_steps_deferred_dispatch_asked_by_a_viewer_steps_the_program_wide_instance() {
         let (program, viewer, states) = tool_states_asked_by(Some("s-alice"), Some("alice"));
         assert_eq!(program, "done", "the program-wide Tool heard its runner's FINISHED: {states}");
-        assert_eq!(viewer.as_deref(), Some("ready"), "the viewer's session made no copy of the boot Tool: {states}");
+        assert_eq!(viewer.as_deref(), Some("done"), "whichever session asks, the boot Tool is the one instance: {states}");
     }
 
     #[test]
