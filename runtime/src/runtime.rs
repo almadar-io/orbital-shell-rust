@@ -8962,11 +8962,15 @@ mod tests {
         assert_eq!(answer["status"].as_i64(), Some(404), "{answer}");
     }
 
+    fn client_program(opened: &serde_json::Value) -> serde_json::Value {
+        orbital_core::blobs::blob_json(opened["client"].as_str().unwrap_or_else(|| panic!("the client program is text: {opened}")).as_bytes()).unwrap_or_else(|e| panic!("{e}: {opened}"))
+    }
+
     #[test]
     fn a_split_guest_answers_its_client_program_and_leaves_the_page_mount_to_its_viewer() {
         let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
         assert!(failures.is_empty(), "{failures:?}");
-        let client = opened["client"]["orbitals"][0]["traits"].as_array().cloned().unwrap_or_default();
+        let client = client_program(&opened)["orbitals"][0]["traits"].as_array().cloned().unwrap_or_default();
         assert!(client.iter().any(|t| t["name"] == "Face"), "the viewer's kernel is handed the client program: {opened}");
         assert_eq!(opened["page"], serde_json::json!(["Face", "Back"]), "{opened}");
         assert!(!opened["rendered"].to_string().contains("face") && !opened["rendered"].to_string().contains("back"), "the page is the viewer's to mount: {opened}");
@@ -8978,7 +8982,7 @@ mod tests {
         let digest_of = |program: serde_json::Value| {
             let (opened, _, failures) = split_guest_answers_of(program, serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), split_legs());
             assert!(failures.is_empty(), "{failures:?}");
-            serde_json::from_value::<orbital_core::OrbitalSchema>(opened["client"].clone()).unwrap_or_else(|e| panic!("{e}: {opened}"));
+            serde_json::from_value::<orbital_core::OrbitalSchema>(client_program(&opened)).unwrap_or_else(|e| panic!("{e}: {opened}"));
             opened["clientDigest"].as_str().expect("a digest").to_string()
         };
         let first = digest_of(split_program());
@@ -9011,8 +9015,8 @@ mod tests {
     fn a_split_guest_hands_its_viewer_no_lazy_program_when_it_opens() {
         let (opened, _, failures) = split_guest_answers_of(split_program_with_lazy_child(), serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), split_legs());
         assert!(failures.is_empty(), "{failures:?}");
-        assert!(opened["client"].get("lazyPrograms").is_none(), "a lazy page loads when the viewer needs it, not at open: {opened}");
-        assert_eq!(opened["client"]["lazyPages"][0]["orbRef"], "lazy/Late.orb", "the viewer's program still declares the lazy page: {opened}");
+        assert!(client_program(&opened).get("lazyPrograms").is_none(), "a lazy page loads when the viewer needs it, not at open: {opened}");
+        assert_eq!(client_program(&opened)["lazyPages"][0]["orbRef"], "lazy/Late.orb", "the viewer's program still declares the lazy page: {opened}");
     }
 
     #[test]
@@ -9198,7 +9202,7 @@ mod tests {
         let traits = answers[0]["program"]["orbitals"][0]["traits"].as_array().cloned().unwrap_or_default();
         assert!(traits.iter().any(|t| t["name"] == "LateFace"), "{}", answers[0]);
         assert_eq!(*asked.lock(), vec![("pkg/site".to_string(), "lazy/Late.orb".to_string())], "the host resolved that one page, once");
-        assert!(opened["client"].get("lazySource").is_none() && opened["client"].get("lazyPrograms").is_none(), "{opened}");
+        assert!(client_program(&opened).get("lazySource").is_none() && client_program(&opened).get("lazyPrograms").is_none(), "{opened}");
     }
 
     #[test]
@@ -9235,7 +9239,7 @@ mod tests {
     fn control_a_split_guest_without_lazy_programs_hands_no_lazy_client_programs() {
         let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
         assert!(failures.is_empty(), "{failures:?}");
-        assert!(opened["client"].get("lazyPrograms").is_none(), "{opened}");
+        assert!(client_program(&opened).get("lazyPrograms").is_none(), "{opened}");
     }
 
     #[test]
