@@ -160,6 +160,18 @@ impl SelfSubstrate {
         })
     }
 
+    /// A keyed event request its client numbered (EXEC-CONC-8): it may wait for one its client made earlier, so it is
+    /// answered once it lands and no thread is held for it. `None` for every other op.
+    fn numbered_request(&self, op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker) -> Option<orbital_core::runtime::native_host::SubstrateStart> {
+        let [_, payload, Value::Object(options)] = args else { return None };
+        if op != "program/dispatch" || !is_numbered(options) || options.contains_key("reply") {
+            return None;
+        }
+        let runtime = self.shared()?;
+        let (payload, options, posted) = (payload.clone(), options.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<ValueMap>(), Posted::asked(asker));
+        Some(Box::new(move |done| runtime.request_answer_later(&payload, &options, posted, Box::new(move |answered| done(answered.map_err(leg_refused))))))
+    }
+
     /// `program/live { clientId?, guest? }`: this host's live broadcast for the connection `clientId` ([`host_live_stream`]),
     /// or, naming a hosted `guest`, that guest's host's.
     fn live_source(&self, op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker) -> Option<orbital_core::runtime::native_host::SubstrateSource> {
@@ -548,7 +560,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
         if let Some(run) = options.get("run").and_then(Value::as_str) {
             return done(begin_held_run(&self.host, run));
         }
-        self.host.begin_leg_once_ended(payload, options, op, Box::new(move |host, started| {
+        self.host.begin_leg_once_ended(payload, options, Posted { op, ..Default::default() }, true, Box::new(move |host, started| {
             done(started.map_err(leg_refused).and_then(|started| open_request_leg(&host, started)))
         }));
     }
@@ -690,7 +702,7 @@ impl orbital_core::runtime::kernel::guest_hosting::GuestHost for GuestOf {
 
     fn request_later(&self, payload: &Value, options: &ValueMap, op: Option<orbital_core::runtime::kernel::OpId>, done: orbital_core::runtime::kernel::guest_hosting::GuestLegDone) {
         let logged = tracing::enabled!(target: orbital_core::logging::ns::SERVER_DATA, tracing::Level::DEBUG).then(|| options.clone());
-        self.host.request_answer_later(payload, options, op, Box::new(move |answered| done(leg_answered(logged.as_ref(), answered))));
+        self.host.request_answer_later(payload, options, Posted { op, ..Default::default() }, Box::new(move |answered| done(leg_answered(logged.as_ref(), answered))));
     }
 
     fn inbound_later(&self, ask: &ValueMap, op: Option<orbital_core::runtime::kernel::OpId>, done: orbital_core::runtime::kernel::guest_hosting::GuestLegDone) {
@@ -844,6 +856,11 @@ pub struct LegFlags {
     framed: bool,
 }
 
+/// Whether an events request's options give it a place among its client's requests.
+fn is_numbered(options: &ValueMap) -> bool {
+    options.get("order").is_some_and(|order| *order != Value::Null)
+}
+
 /// An events request as `program/dispatch`'s payload and options name it.
 struct LegAsk {
     orbital: String,
@@ -879,7 +896,7 @@ impl LegAsk {
     }
 }
 
-use orbital_core::runtime::kernel::request::{LegRecord, LegSource, Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
+use orbital_core::runtime::kernel::request::{LegRecord, LegSource, Opened, RequestCaller, RequestDoor, RequestFailure, RequestPlan, RequestRun};
 
 /// A leg begun: the kernel's opened request (what its dispatch runs: [`Host::run_leg`] runs it natively, a `.lolo`
 /// kernel may step the guest instead, and [`Host::finish_leg`] answers it) and how the answer is shaped.
@@ -1117,6 +1134,10 @@ fn host_of(
     .with_substrate_later(Some({
         let substrate = Arc::clone(substrate);
         Arc::new(move |op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker| substrate.later(op, args, asker)) as Arc<orbital_core::runtime::native_host::SubstrateLater>
+    }))
+    .with_substrate_answers(Some({
+        let substrate = Arc::clone(substrate);
+        Arc::new(move |op: &str, args: &[Value], asker: &orbital_core::runtime::resumable::Asker| substrate.numbered_request(op, args, asker)) as Arc<orbital_core::runtime::native_host::SubstrateAnswers>
     }))
     .with_substrate_streams(Some({
         let substrate = Arc::clone(substrate);
@@ -1823,21 +1844,32 @@ impl Host {
     /// [`Self::begin_leg`] asked inside the work of `posted`.
     fn begin_leg_for(&self, posted: &Posted, payload: &Value, options: &ValueMap) -> Result<LegStart, LegFailure> {
         let LegAsk { orbital, request, caller, flags } = LegAsk::read(payload, options)?;
+        if request.order.is_some() {
+            return Err(leg_failure("program/dispatch: a request with an `order` may wait for an earlier one, so it is answered only on a keyed call".to_string(), Refusal::INVALID_REQUEST));
+        }
         let turn = posted.turn(&self.kernel);
         let _op = posted.enter(&turn);
         let opened = turn.open_request(&orbital, &request, caller);
         self.started_leg(opened, flags, request.client_id.as_deref())
     }
 
-    /// [`Self::begin_leg`] once no end of the session it mounts is pending, handed to `then` with no thread waiting.
-    fn begin_leg_once_ended(self: &Arc<Self>, payload: &Value, options: &ValueMap, op: Option<orbital_core::runtime::kernel::OpId>, then: LegThen) {
+    /// [`Self::begin_leg`] asked inside the work of `posted`, once every request its client made before it is opened and no
+    /// end of the session it mounts is pending, handed to `then` with no thread waiting. `leg`: a `.lolo` kernel steps it.
+    fn begin_leg_once_ended(self: &Arc<Self>, payload: &Value, options: &ValueMap, posted: Posted, leg: bool, then: LegThen) {
         let host = Arc::clone(self);
         let LegAsk { orbital, request, caller, flags } = match LegAsk::read(payload, options) {
             Ok(asked) => asked,
-            Err(refused) => return then(host, Err(refused)),
+            Err(refused) => {
+                let place = orbital_core::RequestPlace::stated(|key| options.get(key).map(orbital_core::json_value::value_to_json));
+                if let Some((client, place)) = place {
+                    self.kernel.refused_at_the_door(&client, &place);
+                }
+                return then(host, Err(refused));
+            }
         };
         let client = request.client_id.clone();
-        self.kernel.open_request_later(orbital, request, caller, op, Box::new(move |opened| {
+        let door = RequestDoor { op: posted.op, turn: Box::new(move |kernel| posted.turn(kernel)), leg };
+        self.kernel.open_request_later(orbital, request, caller, door, Box::new(move |opened| {
             let started = host.started_leg(opened, flags, client.as_deref());
             then(host, started)
         }));
@@ -1928,36 +1960,38 @@ impl Host {
 
     /// [`Self::request_answer_for`] answered through `done` once its dispatch lands, holding no thread meanwhile
     /// (EXEC-CONC-3, G-ORBITAL-CORE-366): the leg is begun and its dispatch posted, and finished as a message of its session.
-    fn request_answer_later(self: &Arc<Self>, payload: &Value, options: &ValueMap, op: Option<orbital_core::runtime::kernel::OpId>, done: Box<dyn FnOnce(Result<Value, LegFailure>) + Send>) {
-        self.begin_leg_once_ended(payload, options, op, Box::new(move |host, started| host.request_answer_started(started, done)));
+    fn request_answer_later(self: &Arc<Self>, payload: &Value, options: &ValueMap, posted: Posted, done: Box<dyn FnOnce(Result<Value, LegFailure>) + Send>) {
+        // The run keeps its own operation; what it is posted under names who asked.
+        let asked = Posted { op: None, ..posted.clone() };
+        self.begin_leg_once_ended(payload, options, posted, false, Box::new(move |host, started| host.request_answer_started(asked, started, done)));
     }
 
-    fn request_answer_started(self: &Arc<Self>, started: Result<LegStart, LegFailure>, done: Box<dyn FnOnce(Result<Value, LegFailure>) + Send>) {
+    fn request_answer_started(self: &Arc<Self>, posted: Posted, started: Result<LegStart, LegFailure>, done: Box<dyn FnOnce(Result<Value, LegFailure>) + Send>) {
         let begun = match started {
             Err(refused) => return done(Err(refused)),
             Ok(LegStart::Answered(answer)) => return done(Ok(answer)),
             Ok(LegStart::Begun(begun)) => begun,
         };
         let post = match self.enter_leg(&begun) {
-            Ok(_scope) => self.post_leg_for(&Posted::default(), &begun),
+            Ok(_scope) => self.post_leg_for(&posted, &begun),
             Err(refused) => return done(Err(refused)),
         };
         let reply = match post {
-            LegPost::Ran(outcomes) => return done(self.finish_entered(&begun, outcomes)),
+            LegPost::Ran(outcomes) => return done(self.finish_entered(&posted, &begun, outcomes)),
             LegPost::Posted(reply) => reply,
         };
         let host = Arc::clone(self);
         let session = begun.runs_in().map(str::to_string);
         reply.then_posted(Arc::clone(&self.kernel), session, Box::new(move |landed| {
             let landed = landed.map_err(DispatchError::Down).and_then(|(_, reply)| reply);
-            done(landed.map_err(dispatch_host_error).map_err(host_leg_failure).and_then(|outcomes| host.finish_entered(&begun, outcomes)));
+            done(landed.map_err(dispatch_host_error).map_err(host_leg_failure).and_then(|outcomes| host.finish_entered(&posted, &begun, outcomes)));
         }));
     }
 
     /// A begun leg's answer, finished in its scope.
-    fn finish_entered(&self, begun: &LegBegun, outcomes: Vec<(String, ProcessEventResult)>) -> Result<Value, LegFailure> {
+    fn finish_entered(&self, posted: &Posted, begun: &LegBegun, outcomes: Vec<(String, ProcessEventResult)>) -> Result<Value, LegFailure> {
         let _scope = self.enter_leg(begun)?;
-        self.finish_leg_for(&Posted::default(), begun, outcomes)
+        self.finish_leg_for(posted, begun, outcomes)
     }
 
     /// A begun leg's answer, from the outcomes its dispatch made (run natively or stepped by a `.lolo` kernel).
@@ -7100,7 +7134,7 @@ mod tests {
                     let payload: Value = serde_json::from_value(serde_json::json!({})).unwrap();
                     let answer = if later {
                         let (tx, rx) = std::sync::mpsc::channel();
-                        host.request_answer_later(&payload, &options, None, Box::new(move |answered| tx.send(answered).unwrap()));
+                        host.request_answer_later(&payload, &options, Posted::default(), Box::new(move |answered| tx.send(answered).unwrap()));
                         rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the leg answers once its dispatch lands")
                     } else {
                         host.request_answer(&payload, &options)
@@ -7112,6 +7146,260 @@ mod tests {
         let (waited, landed) = (answers(false), answers(true));
         assert_eq!(waited.len(), 2);
         assert_eq!(waited, landed);
+    }
+
+    /// `Log` keeps the words its session's `SAY` requests bring, in the order they ran. `Door` answers a request of the
+    /// program's own HTTP door by a keyed dispatch into the program itself, as `std-http-dispatch` does.
+    fn saying_program() -> serde_json::Value {
+        let routes = serde_json::json!({ "success": "ANSWERED", "failure": "REFUSED" });
+        serde_json::json!({
+            "name": "Say", "typeContractVersion": 1, "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Said", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "string", "default": "" }] },
+                "traits": [{ "name": "Log", "linkedEntity": "Said", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "INIT", "name": "Init" }, { "key": "SAY", "name": "Say", "input": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT" },
+                        { "from": "idle", "to": "idle", "event": "SAY", "effects": [["set", "@entity.words", ["str/concat", "@entity.words", "@payload.word"]]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Log" }] }]
+            }, {
+                "name": "Http", "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
+                "entity": { "name": "Answers", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "answered", "type": "number", "default": 0 }, { "name": "refused", "type": "string", "default": "" }] },
+                "traits": [{ "name": "Door", "linkedEntity": "Answers", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "ASKED", "name": "Asked" }, { "key": "ANSWERED", "name": "Answered" }, { "key": "REFUSED", "name": "Refused" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "ASKED", "effects": [["program/dispatch", "Desk.Log.SAY", { "word": "@payload.word" },
+                            { "wire": true, "client": true, "orbital": "Desk", "event": "SAY", "targetTrait": "Log", "clientId": "ana", "order": "@payload.order", "key": "@payload.word", "emit": routes }]] },
+                        { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answered", ["+", "@entity.answered", 1]]] },
+                        { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload.error"]] }] } }]
+            }]
+        })
+    }
+
+    fn saying_host() -> Arc<Host> {
+        saying_host_as(HostConfig::default())
+    }
+
+    fn saying_host_as(config: HostConfig) -> Arc<Host> {
+        let host = Host::with_config(Arc::new(DriverAdapter::memory()), config).shared();
+        host.register_schema(serde_json::from_value(saying_program()).unwrap()).unwrap();
+        host
+    }
+
+    type Answered = std::sync::mpsc::Receiver<Result<Value, LegFailure>>;
+
+    fn ask_numbered(host: &Arc<Host>, word: &str, options: serde_json::Value) -> Answered {
+        let Value::Object(options) = serde_json::from_value::<Value>(options).unwrap() else { panic!("a leg's options are a record") };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let payload = Value::record([("word", Value::from(word))]);
+        host.request_answer_later(&payload, &options, Posted::default(), Box::new(move |answered| { let _ = tx.send(answered); }));
+        rx
+    }
+
+    /// Request `number` of `client`'s kernel `by`: a click that says its own number.
+    fn say(host: &Arc<Host>, client: &str, by: &str, number: u64, floor: u64) -> Answered {
+        ask_numbered(host, &number.to_string(), serde_json::json!({ "orbital": "Desk", "event": "SAY", "targetTrait": "Log", "clientId": client, "order": { "by": by, "number": number, "floor": floor } }))
+    }
+
+    fn mount_numbered(host: &Arc<Host>, client: &str, by: &str, number: u64, floor: u64) -> Answered {
+        ask_numbered(host, "", serde_json::json!({ "orbital": "Desk", "event": "INIT", "mount": [{ "trait": "Log", "event": "INIT" }], "route": "/", "clientId": client, "order": { "by": by, "number": number, "floor": floor } }))
+    }
+
+    /// The code an answer was refused with; `None` for one that ran.
+    fn told(answered: &Answered) -> Option<&'static str> {
+        answered.recv_timeout(std::time::Duration::from_secs(10)).expect("every request is answered").err().map(|(_, code, _)| code)
+    }
+
+    fn said(host: &Host, client: &str) -> String {
+        let entity = serde_json::to_value(&host.kernel.host_turn(Some(client)).snapshot_trait("Log", None).entity).unwrap();
+        entity["words"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_numbered_request_that_overtakes_its_mount_and_an_earlier_one_runs_in_its_place() {
+        let host = saying_host();
+        let (third, second) = (say(&host, "ana", "k", 3, 1), say(&host, "ana", "k", 2, 1));
+        assert!(third.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "it waits for the mount");
+        let mount = mount_numbered(&host, "ana", "k", 1, 1);
+        assert_eq!([told(&mount), told(&second), told(&third)], [None; 3]);
+        assert_eq!(said(&host, "ana"), "23");
+    }
+
+    #[test]
+    fn control_requests_with_no_order_run_as_they_arrive_on_the_native_host() {
+        let host = saying_host();
+        mount_session(&host, "ana");
+        for word in ["3", "2"] {
+            assert_eq!(told(&ask_numbered(&host, word, serde_json::json!({ "orbital": "Desk", "event": "SAY", "targetTrait": "Log", "clientId": "ana" }))), None);
+        }
+        assert_eq!(said(&host, "ana"), "32");
+    }
+
+    #[test]
+    fn a_numbered_request_sent_twice_runs_once_on_the_native_host() {
+        let host = saying_host();
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 1, 1)), None);
+        assert_eq!(told(&say(&host, "ana", "k", 2, 2)), None);
+        assert_eq!(told(&say(&host, "ana", "k", 2, 2)), Some("REQUEST_STALE"));
+        assert_eq!(said(&host, "ana"), "2");
+    }
+
+    #[test]
+    fn a_floor_past_a_lost_request_runs_what_waited_for_it_on_the_native_host() {
+        let host = saying_host();
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 1, 1)), None);
+        let (third, fourth) = (say(&host, "ana", "k", 3, 2), say(&host, "ana", "k", 4, 3));
+        assert_eq!([told(&third), told(&fourth)], [None; 2]);
+        assert_eq!(said(&host, "ana"), "34");
+    }
+
+    #[test]
+    fn a_native_host_that_knows_no_client_takes_up_at_its_floor() {
+        let host = saying_host();
+        let ninth = say(&host, "ana", "k", 9, 8);
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 8, 8)), None);
+        assert_eq!(told(&ninth), None);
+        assert_eq!(said(&host, "ana"), "9");
+    }
+
+    fn session_lives(host: &Host) -> serde_json::Value {
+        let tables = serde_json::to_value(host.kernel.tables_fact()).unwrap();
+        tables.as_array().unwrap().iter().find(|table| table["table"] == "sessionLives").unwrap()["entries"].clone()
+    }
+
+    #[test]
+    fn a_mount_sent_while_a_request_of_an_unknown_session_was_out_runs_after_its_refusal_on_the_native_host() {
+        let host = saying_host();
+        assert_eq!(told(&say(&host, "ana", "k", 5, 5)), Some("SESSION_ENDED"));
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 6, 5)), None);
+        assert_eq!(told(&say(&host, "ana", "k", 7, 7)), None);
+        assert_eq!(said(&host, "ana"), "7");
+    }
+
+    #[test]
+    fn control_a_refused_request_with_no_order_leaves_nothing_on_the_native_host() {
+        let host = saying_host();
+        let asked = ask_numbered(&host, "5", serde_json::json!({ "orbital": "Desk", "event": "SAY", "targetTrait": "Log", "clientId": "ana" }));
+        assert_eq!(told(&asked), Some("SESSION_ENDED"));
+        assert_eq!(session_lives(&host).as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn a_session_with_no_room_to_keep_a_request_refuses_it_by_name_on_the_native_host() {
+        let host = saying_host();
+        // As many as a mailbox holds.
+        let held: Vec<Answered> = (2..=65_537u64).map(|number| say(&host, "ana", "k", number, 1)).collect();
+        assert_eq!(told(&say(&host, "ana", "k", 65_538, 1)), Some("DISPATCH_REFUSED"));
+        assert!(held.iter().all(|answered| answered.try_recv().is_err()), "control: those under the bound are kept");
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_read_holds_nothing_behind_it_on_the_native_host() {
+        let host = saying_host();
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 1, 1)), None);
+        let held = say(&host, "ana", "k", 3, 2);
+        let unread = ask_numbered(&host, "2", serde_json::json!({ "orbital": "Desk", "event": 7, "clientId": "ana", "order": { "by": "k", "number": 2, "floor": 2 } }));
+        assert_eq!(told(&unread), Some("INVALID_REQUEST"));
+        assert_eq!(told(&held), None);
+        assert_eq!(said(&host, "ana"), "3");
+    }
+
+    #[test]
+    fn a_mount_after_a_session_ended_with_requests_waiting_waits_for_none_of_them_on_the_native_host() {
+        let host = saying_host();
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 1, 1)), None);
+        let (third, fourth) = (say(&host, "ana", "k", 3, 2), say(&host, "ana", "k", 4, 2));
+        host.kernel.free_session("ana");
+        assert_eq!([told(&third), told(&fourth)], [Some("SESSION_ENDED"); 2]);
+        let mount = mount_numbered(&host, "ana", "k", 5, 2);
+        assert_eq!(told(&say(&host, "ana", "k", 2, 2)), Some("SESSION_ENDED"));
+        assert_eq!(told(&mount), None);
+        assert_eq!(told(&say(&host, "ana", "k", 6, 6)), None);
+        assert_eq!(said(&host, "ana"), "6");
+    }
+
+    #[test]
+    fn a_gap_of_one_client_kernel_or_session_holds_no_other_on_the_native_host() {
+        let host = saying_host();
+        for client in ["ana", "bea"] {
+            assert_eq!(told(&mount_numbered(&host, client, "k", 1, 1)), None);
+        }
+        let held = say(&host, "ana", "k", 3, 2);
+        assert_eq!(told(&say(&host, "ana", "reloaded", 5, 5)), None);
+        assert_eq!(told(&say(&host, "bea", "k", 2, 2)), None);
+        assert!(held.try_recv().is_err());
+        assert_eq!((said(&host, "ana"), said(&host, "bea")), ("5".to_string(), "2".to_string()));
+    }
+
+    #[test]
+    fn a_session_that_ends_answers_the_requests_it_held_on_the_native_host() {
+        let host = saying_host();
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 1, 1)), None);
+        let held = say(&host, "ana", "k", 3, 2);
+        host.kernel.free_session("ana");
+        assert_eq!(told(&held), Some("SESSION_ENDED"));
+    }
+
+    #[test]
+    fn numbers_that_never_come_due_are_answered_at_the_hosts_session_expiry() {
+        let host = saying_host_as(HostConfig { unconnected_session_expiry: Some(std::time::Duration::from_millis(50)), ..Default::default() });
+        assert!(host.kernel.keep_clock(), "a served host's kernel keeps its clock");
+        assert_eq!(told(&say(&host, "nobody", "k", 2, 1)), Some("SESSION_ENDED"));
+    }
+
+    #[test]
+    fn numbered_requests_arriving_on_many_threads_run_in_the_order_they_were_made() {
+        let host = saying_host();
+        let last = 48u64;
+        let answers: Vec<Option<&'static str>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8u64)
+                .map(|thread| {
+                    let host = &host;
+                    scope.spawn(move || {
+                        // Each thread sends its share newest first.
+                        let asked: Vec<Answered> = (1..=last).rev().filter(|number| number % 8 == thread).map(|number| match number {
+                            1 => mount_numbered(host, "ana", "k", 1, 1),
+                            _ => say(host, "ana", "k", number, 1),
+                        }).collect();
+                        asked.iter().map(told).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+        });
+        assert_eq!(answers, vec![None; last as usize]);
+        assert_eq!(said(&host, "ana"), (2..=last).map(|number| number.to_string()).collect::<String>());
+    }
+
+    #[test]
+    fn a_programs_own_http_door_runs_numbered_requests_in_order_holding_no_thread() {
+        let host = saying_host();
+        assert_eq!(told(&mount_numbered(&host, "ana", "k", 1, 1)), None);
+        mount_session(&host, "door");
+        // More held requests than the waiting lane has threads.
+        let last = 200u64;
+        for number in (2..=last).rev() {
+            let payload: Value = serde_json::from_value(serde_json::json!({ "word": number.to_string(), "order": { "by": "k", "number": number, "floor": 2 } })).unwrap();
+            host.dispatch(Some("door"), "Door", "default", "ASKED", payload).expect("the door asks");
+        }
+        let answers = || serde_json::to_value(&host.kernel.host_turn(Some("door")).snapshot_trait("Door", Some("default")).entity).unwrap();
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while answers()["answered"] != serde_json::json!(last - 1) {
+            assert!(std::time::Instant::now() < give_up && answers()["refused"].as_str().unwrap_or_default().is_empty(), "{}", answers());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(said(&host, "ana"), (2..=last).map(|number| number.to_string()).collect::<String>());
+    }
+
+    #[test]
+    fn a_numbered_request_answered_in_place_is_refused_by_name() {
+        let host = saying_host();
+        mount_session(&host, "ana");
+        let options: Value = serde_json::from_value(serde_json::json!({ "orbital": "Desk", "event": "SAY", "targetTrait": "Log", "clientId": "ana", "order": { "by": "k", "number": 1, "floor": 1 } })).unwrap();
+        let Value::Object(options) = options else { panic!("a leg's options are a record") };
+        let refused = host.request_answer(&Value::Null, &options).expect_err("it may wait, so it is not answered in place");
+        assert_eq!(refused.1, "INVALID_REQUEST");
+        assert_eq!(said(&host, "ana"), "");
     }
 
     #[test]
