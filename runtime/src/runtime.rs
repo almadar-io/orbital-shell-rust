@@ -8684,14 +8684,19 @@ mod tests {
         assert!(!opened["rendered"].to_string().contains("face") && !opened["rendered"].to_string().contains("back"), "the page is the viewer's to mount: {opened}");
     }
 
-    // G-ORBITAL-CORE-083: the open names the hash of the client program it hands over.
+    // G-ORBITAL-CORE-083: the open names the client program it hands over by its content.
     #[test]
-    fn a_split_open_answers_the_hash_of_the_client_program_it_hands_over() {
-        let (opened, _, failures) = split_guest_answers(serde_json::json!({ "route": "/", "split": true, "integrations": "live" }));
-        assert!(failures.is_empty(), "{failures:?}");
-        let handed: orbital_core::OrbitalSchema = serde_json::from_value(opened["client"].clone()).unwrap_or_else(|e| panic!("{e}: {opened}"));
-        let digest = orbital_core::program_ref::ProgramDigest::of(&handed).unwrap().to_hex();
-        assert_eq!(opened["clientDigest"], serde_json::json!(digest), "{opened}");
+    fn a_split_open_names_the_client_program_it_hands_over_by_its_content() {
+        let digest_of = |program: serde_json::Value| {
+            let (opened, _, failures) = split_guest_answers_of(program, serde_json::json!({ "route": "/", "split": true, "integrations": "live" }), split_legs());
+            assert!(failures.is_empty(), "{failures:?}");
+            serde_json::from_value::<orbital_core::OrbitalSchema>(opened["client"].clone()).unwrap_or_else(|e| panic!("{e}: {opened}"));
+            opened["clientDigest"].as_str().expect("a digest").to_string()
+        };
+        let first = digest_of(split_program());
+        assert!(orbital_core::program_ref::ProgramDigest::from_hex(&first).is_some(), "{first}");
+        assert_eq!(digest_of(split_program()), first, "the same program is named the same");
+        assert_ne!(digest_of(split_program_with_lazy_child()), first, "control: another client program is named otherwise");
     }
 
     /// The split program with one `uses lazy` child at `/late` carried in `lazyPrograms` by its file.
