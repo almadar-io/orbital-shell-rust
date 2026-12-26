@@ -6518,7 +6518,7 @@ mod tests {
         let source = Arc::new(OneLazy(Default::default()));
         runtime.set_lazy_source(source.clone());
         let mut program = serde_json::to_value(dispatching_program()).unwrap();
-        program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited" }] }]);
+        program["lazyPages"] = serde_json::json!([{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "embeds": [] }] }]);
         runtime.register_schema(serde_json::from_value(program).unwrap()).unwrap();
         let (message, _) = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Nowhere", "targetTrait": "Hear", "event": "HEARD" })).unwrap_err();
         assert_eq!(message, "Orbital not found: Nowhere");
@@ -8997,7 +8997,7 @@ mod tests {
     fn split_program_with_lazy_child() -> serde_json::Value {
         let machine = |content: &str| serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": content }]] }] });
         let mut program = split_program();
-        program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateFace", "dispatchMode": "hybridClientOnly" }, { "name": "LateBack", "dispatchMode": "persistedAwaited" }] }]);
+        program["lazyPages"] = serde_json::json!([{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateFace", "dispatchMode": "hybridClientOnly", "embeds": [] }, { "name": "LateBack", "dispatchMode": "persistedAwaited", "embeds": [] }] }]);
         program["lazyPrograms"] = serde_json::json!({ "lazy/Late.orb": {
             "name": "Late", "typeContractVersion": 1,
             "orbitals": [{
