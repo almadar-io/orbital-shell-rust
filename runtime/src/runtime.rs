@@ -2544,6 +2544,21 @@ mod tests {
     }
 
     #[test]
+    fn a_hosted_guest_holds_its_circuit_state() {
+        use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
+        let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
+        let guest = hosting.open(GuestIntegrations::Mock, None, &[], false);
+        guest.register(freeable_guest_schema()).expect("registers");
+        let refused = |request: serde_json::Value| {
+            let request: orbital_core::EventRequest = serde_json::from_value(request).expect("a request");
+            guest.kernel().refusal("Freeable", &request, orbital_core::effects::response::RequestChannel::Program).is_some()
+        };
+        let carried = serde_json::json!([{ "trait": "Holder", "from": "idle" }]);
+        assert!(refused(serde_json::json!({ "event": "INIT", "traits": carried })));
+        assert!(!refused(serde_json::json!({ "event": "INIT", "targetTrait": "Holder", "traits": carried })), "control: a delegated leg");
+    }
+
+    #[test]
     fn a_closed_hosted_guest_frees_its_host_and_kernel() {
         use orbital_core::runtime::kernel::guest_hosting::GuestHosting as _;
         let hosting = HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() };
@@ -13208,15 +13223,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reconnect_mount_carrying_the_frame_rebuilds_it_exactly() {
+    fn a_reconnect_mount_on_a_host_that_holds_state_starts_fresh_whatever_it_carries() {
         let runtime = revive_host();
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         drop(open_client_stream(&runtime, "tab-a"));
         owner_work_drained(&runtime);
         let mounted = reconnect_mount(&runtime, "tab-a", Some(serde_json::json!({ "topic": "app" }))).unwrap();
-        assert_eq!(frames_in(&mounted)["Viewer"]["topic"], "app", "the carried frame was not rebuilt: {mounted}");
-        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "app", "the rebuilt session was reset by INIT");
+        assert_eq!(frames_in(&mounted)["Viewer"]["topic"], "from-init", "the client's copy was restored: {mounted}");
+        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "from-init");
     }
 
     #[test]
@@ -13227,7 +13242,7 @@ mod tests {
         drop(open_client_stream(&runtime, "tab-a"));
         owner_work_drained(&runtime);
         reconnect_mount(&runtime, "tab-a", Some(serde_json::json!({ "topic": "client-made" }))).unwrap();
-        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "", "a field the browser was never sent came from its copy");
+        assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "from-init", "a field the browser was never sent came from its copy");
     }
 
     #[test]
