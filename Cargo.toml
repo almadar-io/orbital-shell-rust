@@ -2,7 +2,7 @@
 version = "18.4.0"
 name = "orbital-shell-rust"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/almadar-io/orbital-shell-rust"
 description = "Rust shell for the Orbital compiler"
 
