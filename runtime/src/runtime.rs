@@ -1454,6 +1454,9 @@ fn declare_persistence_capabilities(
 /// Handed the host and the leg's start once [`Host::begin_leg_once_ended`] has it.
 type LegThen = Box<dyn FnOnce(Arc<Host>, Result<LegStart, LegFailure>) + Send>;
 
+/// Handed a leg's answer once it is judged.
+type LegDone = Box<dyn FnOnce(Result<Value, LegFailure>) + Send>;
+
 /// A refused `program/resolve-rows`: the message, and the refusal code and status when one applies.
 type ResolveRowsRefusal = (String, Option<(&'static str, u16)>);
 
@@ -1850,7 +1853,7 @@ impl Host {
         let turn = posted.turn(&self.kernel);
         let _op = posted.enter(&turn);
         let opened = turn.open_request(&orbital, &request, caller);
-        self.started_leg(opened, flags, request.client_id.as_deref())
+        self.waited(|then| self.started_leg(opened, flags, request.client_id.clone(), then))?
     }
 
     /// [`Self::begin_leg`] asked inside the work of `posted`, once every request its client made before it is opened and no
@@ -1870,16 +1873,22 @@ impl Host {
         let client = request.client_id.clone();
         let door = RequestDoor { op: posted.op, turn: Box::new(move |kernel| posted.turn(kernel)), leg };
         self.kernel.open_request_later(orbital, request, caller, door, Box::new(move |opened| {
-            let started = host.started_leg(opened, flags, client.as_deref());
-            then(host, started)
+            let started = Arc::clone(&host);
+            host.started_leg(opened, flags, client, Box::new(move |leg| then(started, leg)));
         }));
     }
 
-    fn started_leg(&self, opened: Result<Opened, RequestFailure>, flags: LegFlags, client: Option<&str>) -> Result<LegStart, LegFailure> {
-        match opened.map_err(RequestFailure::into_parts)? {
-            Opened::Answered(answer) => self.respond_leg(&[], *answer, flags, client).map(LegStart::Answered),
-            Opened::Run(open) => Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags }))),
+    fn started_leg(&self, opened: Result<Opened, RequestFailure>, flags: LegFlags, client: Option<String>, then: Box<dyn FnOnce(Result<LegStart, LegFailure>) + Send>) {
+        match opened.map_err(RequestFailure::into_parts) {
+            Ok(Opened::Answered(answer)) => self.respond_leg(Vec::new(), *answer, flags, client, Box::new(move |answered| then(answered.map(LegStart::Answered)))),
+            Ok(Opened::Run(open)) => then(Ok(LegStart::Begun(Box::new(LegBegun { open: *open, flags })))),
+            Err(refused) => then(Err(refused)),
         }
+    }
+
+    /// What `start` answers, waited for by a host thread outside any turn.
+    fn waited<T: Send + 'static>(&self, start: impl FnOnce(Box<dyn FnOnce(T) + Send>)) -> Result<T, LegFailure> {
+        self.kernel.told_to_host(start).map_err(|e| leg_failure(e.to_string(), e.refusal()))
     }
 
     /// The locale a begun leg's dispatch and answer run in; its session rides the leg's own `Posted`.
@@ -1977,21 +1986,31 @@ impl Host {
             Err(refused) => return done(Err(refused)),
         };
         let reply = match post {
-            LegPost::Ran(outcomes) => return done(self.finish_entered(&posted, &begun, outcomes)),
+            LegPost::Ran(outcomes) => return self.finish_entered(&posted, begun, outcomes, done),
             LegPost::Posted(reply) => reply,
         };
         let host = Arc::clone(self);
         let session = begun.runs_in().map(str::to_string);
         reply.then_posted(Arc::clone(&self.kernel), session, Box::new(move |landed| {
-            let landed = landed.map_err(DispatchError::Down).and_then(|(_, reply)| reply);
-            done(landed.map_err(dispatch_host_error).map_err(host_leg_failure).and_then(|outcomes| host.finish_entered(&posted, &begun, outcomes)));
+            match landed.map_err(DispatchError::Down).and_then(|(_, reply)| reply) {
+                Ok(outcomes) => host.finish_entered(&posted, begun, outcomes, done),
+                Err(error) => done(Err(host_leg_failure(dispatch_host_error(error)))),
+            }
         }));
     }
 
-    /// A begun leg's answer, finished in its scope.
-    fn finish_entered(&self, posted: &Posted, begun: &LegBegun, outcomes: Vec<(String, ProcessEventResult)>) -> Result<Value, LegFailure> {
-        let _scope = self.enter_leg(begun)?;
-        self.finish_leg_for(posted, begun, outcomes)
+    /// A begun leg finished in its scope and answered through `done`; the leg holds its session until its answer is out.
+    fn finish_entered(&self, posted: &Posted, begun: Box<LegBegun>, outcomes: Vec<(String, ProcessEventResult)>, done: LegDone) {
+        let _scope = match self.enter_leg(&begun) {
+            Ok(scope) => scope,
+            Err(refused) => return done(Err(refused)),
+        };
+        let response = self.finished_leg(posted, &begun, &outcomes);
+        let (flags, client) = (begun.flags, begun.request.client_id.clone());
+        self.respond_leg(outcomes, response, flags, client, Box::new(move |answered| {
+            let _begun = begun;
+            done(answered);
+        }));
     }
 
     /// A begun leg's answer, from the outcomes its dispatch made (run natively or stepped by a `.lolo` kernel).
@@ -2001,22 +2020,34 @@ impl Host {
 
     /// [`Self::finish_leg`] for a leg begun inside the work of `posted`.
     fn finish_leg_for(&self, posted: &Posted, begun: &LegBegun, outcomes: Vec<(String, ProcessEventResult)>) -> Result<Value, LegFailure> {
-        let turn = posted.in_session(begun.runs_in()).turn(&self.kernel);
-        let _op = begun.open.op().map(|op| turn.enter_op(op));
-        let response = turn.finish_request(&begun.open, &outcomes);
-        let client = begun.request.client_id.as_deref();
-        self.broadcast_persisted(&response, client);
-        self.respond_leg(&outcomes, response, begun.flags, client)
+        let response = self.finished_leg(posted, begun, &outcomes);
+        self.waited(|done| self.respond_leg(outcomes, response, begun.flags, begun.request.client_id.clone(), done))?
     }
 
-    /// A leg's response as its options ask for it: stream items, the browser's client view (`wire`), and framed bytes
-    /// (`framed`). An answer a client is told carries only the rows its viewer may read ([`RuntimeKernel::answer_for`]).
-    fn respond_leg(&self, outcomes: &[(String, ProcessEventResult)], response: orbital_core::EventResponse, flags: LegFlags, client: Option<&str>) -> Result<Value, LegFailure> {
+    /// The whole answer of a finished leg, its persisted emits sent to the other clients.
+    fn finished_leg(&self, posted: &Posted, begun: &LegBegun, outcomes: &[(String, ProcessEventResult)]) -> orbital_core::EventResponse {
+        let turn = posted.in_session(begun.runs_in()).turn(&self.kernel);
+        let _op = begun.open.op().map(|op| turn.enter_op(op));
+        let response = turn.finish_request(&begun.open, outcomes);
+        self.broadcast_persisted(&response, begun.request.client_id.as_deref());
+        response
+    }
+
+    /// A leg's response as its options ask for it, told to `done` once the kernel has judged it for its receiver
+    /// ([`orbital_core::runtime::kernel::Turn::answer_then`]).
+    fn respond_leg(&self, outcomes: Vec<(String, ProcessEventResult)>, response: orbital_core::EventResponse, flags: LegFlags, client: Option<String>, done: LegDone) {
         if let Some(delta) = response.frames.as_ref() {
             self.live_tx.send_all(self.kernel.live_direct_answered(delta));
         }
-        let stream = flags.stream.then(|| self.kernel.request_stream_items(outcomes, &response, client, flags.caller.wire));
-        let response = self.kernel.answer_for(response, client, flags.caller).map_err(|e| leg_failure(e.to_string(), e.refusal()))?;
+        let kernel = Arc::clone(&self.kernel);
+        self.kernel.program_turn().answer_then(outcomes, response, client, flags.caller, flags.stream, move |judged| {
+            let told = judged.map_err(|e| leg_failure(e.to_string(), e.refusal()));
+            done(told.and_then(|(response, items)| Self::shaped_leg(&kernel, response, flags.stream.then_some(items), flags)));
+        });
+    }
+
+    /// A judged answer as its options ask for it: stream items, the browser's client view (`wire`), framed bytes (`framed`).
+    fn shaped_leg(kernel: &RuntimeKernel, response: orbital_core::EventResponse, stream: Option<Vec<orbital_core::StreamItem>>, flags: LegFlags) -> Result<Value, LegFailure> {
         let items = if let Some(mut items) = stream {
             items.push(orbital_core::StreamItem::complete(response.clone()));
             Some(orbital_core::value_serialize::to_value(&items).map_err(|e| leg_failure(e.to_string(), Refusal::EVENT_PROCESSING_ERROR))?)
@@ -2025,7 +2056,7 @@ impl Host {
         };
         if flags.framed {
             // The head travels in the body; only `rejections` rides beside it, for a status the dispatch atom answers.
-            let (head, body) = self.kernel.framed_answer(response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
+            let (head, body) = kernel.framed_answer(response).map_err(|e| leg_failure(e, Refusal::EVENT_PROCESSING_ERROR))?;
             let mut fields = ValueMap::default();
             fields.insert("framed".to_string().into(), Value::bytes(body));
             if let Some(rejections) = &head.rejections {
@@ -6356,6 +6387,7 @@ mod tests {
             "name": "Gates", "typeContractVersion": 1,
             "orbitals": [{ "name": "Gates",
                 "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "queued", "type": "number" }] },
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Gate" }] }],
                 "traits": [{ "name": "Gate", "linkedEntity": "Run", "dispatch": "client",
                     "stateMachine": { "states": [{ "name": "busy", "isInitial": true }, { "name": "open" }],
                         "transitions": [{ "from": "open", "to": "busy", "event": "NEXT", "guard": ["=", "@entity.queued", 2] }] } }] }]
@@ -7274,6 +7306,37 @@ mod tests {
         assert_eq!(told(&mount_numbered(&host, "ana", "k", 6, 5)), None);
         assert_eq!(told(&say(&host, "ana", "k", 7, 7)), None);
         assert_eq!(said(&host, "ana"), "7");
+    }
+
+    /// A page load of `ana` under client kernel `by`: its first request, made before its mount, then the mount, then six more
+    /// after `gap`, each sent while the mount has no answer yet; `mounts` of the six are mounts of their own.
+    fn reloaded(host: &Arc<Host>, by: &str, gap: std::time::Duration, mounts: u64) -> Vec<Option<&'static str>> {
+        let first = say(host, "ana", by, 1, 1);
+        let mount = mount_numbered(host, "ana", by, 2, 1);
+        std::thread::sleep(gap);
+        let rest: Vec<Answered> = (3..=8).map(|number| if number - 3 < mounts { mount_numbered(host, "ana", by, number, 2) } else { say(host, "ana", by, number, 2) }).collect();
+        [first, mount].iter().chain(&rest).map(told).collect()
+    }
+
+    #[test]
+    fn requests_sent_while_a_reloaded_pages_mount_runs_are_answered_on_the_native_host() {
+        for mounts in [0, 1, 6] {
+            for streamed in [false, true] {
+                let host = saying_host();
+                assert!(host.kernel.keep_clock(), "a served host's kernel keeps its clock");
+                let mut stream = None;
+                for load in 0..60u64 {
+                    let answers = reloaded(&host, &load.to_string(), std::time::Duration::from_micros(load * 20), mounts);
+                    assert_eq!(answers[1..], vec![None; 7][..], "load {load}, {mounts} mounts, streamed {streamed}");
+                    if streamed {
+                        // The page before this one lets its stream go when the next one is loaded.
+                        let _before = std::mem::replace(&mut stream, Some(host.kernel.open_session_stream("ana")));
+                        stream = None;
+                    }
+                }
+                drop(stream);
+            }
+        }
     }
 
     #[test]
@@ -11229,18 +11292,98 @@ mod tests {
         }
     }
 
-    #[test]
-    fn control_a_boot_page_traits_emit_reaches_both_tabs() {
+    /// `program` with a boot trait `Pulse` whose tick emits `CALLED`, heard by `Loop` as `Llm`'s is: a step nobody asked for.
+    fn with_boot_beat(mut program: serde_json::Value) -> serde_json::Value {
+        let orbital = &mut program["orbitals"][0];
+        let traits = orbital["traits"].as_array_mut().unwrap();
+        let mut listen = traits[1]["listens"][0].clone();
+        listen["source"]["trait"] = serde_json::json!("Pulse");
+        traits[1]["listens"].as_array_mut().unwrap().push(listen);
+        let emit = traits[0]["stateMachine"]["transitions"][2]["effects"][0].clone();
+        let emits = traits[0]["emits"].clone();
+        traits.push(serde_json::json!({
+            "name": "Pulse", "linkedEntity": "Turn",
+            "emits": emits,
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+            "ticks": [{ "name": "beat", "interval": 3600000, "runsInBackground": true, "effects": [emit] }]
+        }));
+        let boot = orbital["pages"].as_array_mut().unwrap().iter_mut().find(|page| page["protocol"] == "boot").expect("the program has a boot page");
+        boot["traits"].as_array_mut().unwrap().push(serde_json::json!({ "ref": "Pulse" }));
+        program
+    }
+
+    /// Both tabs' streams are sent the `REPLIED` of a beat nobody asked for.
+    fn a_beat_reaches_both_tabs(program: serde_json::Value) {
+        let (runtime, _live, mut other) = two_replying_tabs(serde_json::from_value(program).unwrap());
+        let mut own = runtime.kernel.open_live_stream("tab-1", None).expect("tab-1 opens its live stream");
+        assert!(runtime.kernel.keep_clock(), "the kernel's clock runs");
+        runtime.kernel.send_due_tick("Pulse", "beat");
+        assert!(stream_hears_replied(&runtime, &mut own), "tab-1's Model listens to the program's REPLIED");
+        assert!(stream_hears_replied(&runtime, &mut other), "tab-2's Model listens to the program's REPLIED");
+    }
+
+    /// [`replying_program`] with `Llm` and `Loop` on the boot page.
+    fn boot_replying_program() -> serde_json::Value {
         let mut program = serde_json::to_value(replying_program()).unwrap();
         program["orbitals"][0]["pages"] = serde_json::json!([
             { "name": "DeskPage", "path": "/desk", "traits": [{ "ref": "Model" }, { "ref": "Deaf" }] },
             { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Llm" }, { "ref": "Loop" }] }
         ]);
-        let (runtime, mut live, mut other) = two_replying_tabs(serde_json::from_value(program).unwrap());
+        program
+    }
+
+    // EXEC-DIST-8: a request's row-less emit answers whoever asked, whichever process stepped it.
+    #[test]
+    fn a_boot_page_traits_answer_reaches_the_asking_tab_alone() {
+        let (runtime, mut live, mut other) = two_replying_tabs(serde_json::from_value(boot_replying_program()).unwrap());
         let answer = say_from_tab_1(&runtime, "SAY");
         let (heard, sent) = if answers_replied(&answer) { (true, Vec::new()) } else { asking_tab_hears_replied(&runtime, &mut live) };
         assert!(heard, "tab-1 is sent REPLIED; answer: {answer}; sent: {sent:?}");
-        assert!(stream_hears_replied(&runtime, &mut other), "tab-2's Model listens to the program's REPLIED");
+        assert!(!stream_hears_replied(&runtime, &mut other), "tab-2 is sent the answer to tab-1's ask");
+    }
+
+    #[test]
+    fn control_a_boot_page_traits_step_nobody_asked_for_reaches_both_tabs() {
+        a_beat_reaches_both_tabs(with_boot_beat(boot_replying_program()));
+    }
+
+    /// [`replying_program`] with `Loop` on the boot page, one row per `key` of the `CALLED` it hears (`per`); `Llm` stays
+    /// each viewer's own and names the row `k1`.
+    fn keyed_replying_program() -> serde_json::Value {
+        let mut program = serde_json::to_value(replying_program()).unwrap();
+        let orbital = &mut program["orbitals"][0];
+        orbital["pages"] = serde_json::json!([
+            { "name": "DeskPage", "path": "/desk", "traits": [{ "ref": "Llm" }, { "ref": "Model" }, { "ref": "Deaf" }] },
+            { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Loop" }] }
+        ]);
+        let keyed = serde_json::json!([{ "name": "key", "type": "string" }]);
+        let llm = &mut orbital["traits"][0];
+        llm["emits"] = serde_json::json!([{ "event": "CALLED", "payloadSchema": keyed.clone() }]);
+        llm["stateMachine"]["transitions"][2]["effects"] = serde_json::json!([["emit", "CALLED", { "key": "k1" }]]);
+        let repeater = &mut orbital["traits"][1];
+        repeater["emits"] = serde_json::json!([{ "event": "REPLIED", "scope": "external", "payloadSchema": keyed }]);
+        repeater["listens"][0]["key"] = serde_json::json!("@payload.key");
+        repeater["stateMachine"]["transitions"][1]["effects"] = serde_json::json!([["emit", "REPLIED", { "key": "@payload.key" }]]);
+        program
+    }
+
+    // `u1` and `u2` are two signed-in people; both have asked of the row `k1`, and only the one asking now is answered.
+    #[test]
+    fn a_keyed_boot_traits_answer_reaches_the_asking_person_alone() {
+        let (runtime, mut live, mut other) = two_replying_tabs(serde_json::from_value(keyed_replying_program()).unwrap());
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Llm", "event": "SAY", "clientId": "tab-2" })).unwrap();
+        // What `u2`'s own ask sent is read before `u1` asks.
+        stream_hears_replied(&runtime, &mut other);
+        while live.try_recv().is_ok() {}
+        let answer = say_from_tab_1(&runtime, "SAY");
+        let (heard, sent) = if answers_replied(&answer) { (true, Vec::new()) } else { asking_tab_hears_replied(&runtime, &mut live) };
+        assert!(heard, "tab-1 is sent REPLIED; answer: {answer}; sent: {sent:?}");
+        assert!(!stream_hears_replied(&runtime, &mut other), "u2's tab is sent the answer to u1's ask");
+    }
+
+    #[test]
+    fn control_a_keyed_boot_traits_step_nobody_asked_for_reaches_both_people() {
+        a_beat_reaches_both_tabs(with_boot_beat(keyed_replying_program()));
     }
 
     #[test]
@@ -12063,6 +12206,145 @@ mod tests {
         assert_eq!(fetch["success"], true, "{answer}");
         let put = serde_json::json!(["put", "Desk", { "id": "t1" }]);
         assert!(answer["frames"]["ops"].as_array().is_some_and(|ops| ops.contains(&put)), "a wire answer carries the row in its frames: {answer}");
+    }
+
+    /// Chat's shape on this host: rows are read through `@held` memberships, and a store driver answers every read only
+    /// once a file it reads has landed. `c1` holds one saved message; `ann` is its member, `bob` is not.
+    fn chat_host() -> Arc<Host> {
+        chat_host_on(true)
+    }
+
+    /// [`chat_host`], its rows in the driver, or (`driven` false) in this host's own store.
+    fn chat_host_on(driven: bool) -> Arc<Host> {
+        let held = |field: &str| serde_json::json!(["array/includes", "@held.ChannelMember.channel", ["object/get", "@entity", field]]);
+        let fields = |names: &[&str]| names.iter().map(|name| serde_json::json!({ "name": name, "type": "string" })).collect::<Vec<_>>();
+        let mut member = fields(&["id", "channel"]);
+        member.push(serde_json::json!({ "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }));
+        let message = serde_json::json!({ "id": "x0", "channel": "c1", "sender": "ann", "content": "earlier" });
+        let rows = serde_json::json!(["if", ["=", "@entity.collection", "channelmembers"],
+            ["list", { "id": "m1", "channel": "c1", "member": "ann" }],
+            ["list", message]]);
+        let read = |event: &str| serde_json::json!({ "from": "ready", "to": "ready", "event": event, "effects": [
+            ["set", "@entity.collection", "@payload.collection"],
+            ["os/read-file", "/etc/hosts", { "key": "@payload.key", "emit": { "success": "FILE_READ", "failure": "FILE_READ" } }]] });
+        let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        host.register_schema(signing_program()).unwrap();
+        let mut program = serde_json::json!({
+            "name": "chat", "typeContractVersion": 1,
+            "osGrants": { "fs": [{ "glob": "/etc/hosts", "modes": ["read"] }] },
+            "orbitals": [
+                { "name": "Main",
+                  "entity": { "name": "ChatMessage", "persistence": "persistent", "store": "Rows", "collection": "chatmessages", "read_policy": held("channel"), "create_policy": false, "update_policy": false, "delete_policy": false, "fields": fields(&["id", "channel", "sender", "content"]) },
+                  "auxiliaryEntities": [{ "name": "ChannelMember", "persistence": "persistent", "store": "Rows", "collection": "channelmembers", "read_policy": true, "create_policy": false, "update_policy": false, "delete_policy": false, "fields": member }],
+                  "traits": [{ "name": "Thread", "linkedEntity": "ChatMessage",
+                      "emits": [{ "event": "LOADED", "payloadSchema": [{ "name": "data", "type": "[object]", "entity": "ChatMessage" }] }, { "event": "FAILED" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                          "events": [{ "key": "INIT", "name": "INIT" }, { "key": "LOADED", "name": "LOADED" }, { "key": "FAILED", "name": "FAILED" }],
+                          "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["fetch", "ChatMessage", { "emit": { "success": "LOADED", "failure": "FAILED" } }]] }] } },
+                    { "name": "List", "linkedEntity": "ChatMessage", "dispatch": "client",
+                      "listens": [{ "event": "LOADED", "triggers": "LOADED", "source": { "kind": "trait", "trait": "Thread" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "LOADED", "name": "LOADED" }], "transitions": [{ "from": "idle", "to": "idle", "event": "LOADED" }] } }],
+                  "pages": [{ "name": "Chat", "path": "/chat", "traits": [{ "ref": "Thread" }, { "ref": "List" }] }] },
+                { "name": "Rows", "pages": [],
+                  "entity": { "name": "Flight", "persistence": "runtime", "fields": fields(&["id", "collection"]) },
+                  "traits": [{ "name": "RowsDriver", "linkedEntity": "Flight", "stateMachine": {
+                      "states": [{ "name": "ready", "isInitial": true }],
+                      "events": [{ "key": "ROW_LIST", "name": "ROW_LIST" }, { "key": "ROWS_QUERY", "name": "ROWS_QUERY" }, { "key": "FILE_READ", "name": "FILE_READ" }],
+                      "emits": [{ "event": "ROWS_LISTED" }, { "event": "STORE_UNSUPPORTED" }],
+                      "transitions": [read("ROW_LIST"),
+                          { "from": "ready", "to": "ready", "event": "ROWS_QUERY", "effects": [["emit", "STORE_UNSUPPORTED", { "key": "@payload.key", "reason": "lists only" }]] },
+                          { "from": "ready", "to": "ready", "event": "FILE_READ", "effects": [["emit", "ROWS_LISTED", { "key": "@payload.key", "rows": rows }]] }] } }] }
+            ]
+        });
+        if !driven {
+            for entity in ["/orbitals/0/entity", "/orbitals/0/auxiliaryEntities/0"] {
+                program.pointer_mut(entity).and_then(serde_json::Value::as_object_mut).expect("an entity").remove("store");
+            }
+        }
+        host.register_schema(serde_json::from_value(program).expect("the program parses")).unwrap();
+        if !driven {
+            let row = |row: serde_json::Value| serde_json::from_value::<Value>(row).unwrap();
+            host.persistence.create("ChatMessage", &row(serde_json::json!({ "id": "x0", "channel": "c1", "sender": "ann", "content": "earlier" }))).unwrap();
+            host.persistence.create("ChannelMember", &row(serde_json::json!({ "id": "m1", "channel": "c1", "member": "ann" }))).unwrap();
+        }
+        for who in ["ann", "bob"] {
+            sign_in(&host, who, who);
+        }
+        host
+    }
+
+    /// What `who`'s browser is told when it opens `/chat`, as text; the refusal when there is one.
+    fn chat_opened(host: &Arc<Host>, who: &str, later: bool, stream: bool) -> Result<String, LegFailure> {
+        let options = serde_json::json!({ "orbital": "Main", "event": "INIT", "route": "/chat", "mount": [{ "trait": "Thread", "event": "INIT" }], "clientId": who, "client": true, "wire": true, "stream": stream });
+        let Value::Object(options) = serde_json::from_value::<Value>(options).unwrap() else { panic!("a leg's options are a record") };
+        let payload = Value::Object(Default::default());
+        let answered = if later {
+            let (tx, rx) = std::sync::mpsc::channel();
+            host.request_answer_later(&payload, &options, Posted::default(), Box::new(move |answered| { let _ = tx.send(answered); }));
+            rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the opening is answered")
+        } else {
+            host.request_answer(&payload, &options)
+        };
+        answered.map(|answer| orbital_core::json_value::value_to_json(&answer).to_string())
+    }
+
+    #[test]
+    fn a_page_opened_on_rows_judged_by_membership_is_answered_with_them() {
+        let host = chat_host();
+        for (later, stream) in [(true, false), (true, true), (false, false)] {
+            let told = chat_opened(&host, "ann", later, stream).unwrap_or_else(|(message, code, _)| panic!("refused with {code}: {message}"));
+            assert!(told.contains("earlier"), "later {later}, stream {stream}: {told}");
+        }
+    }
+
+    #[test]
+    fn a_page_opened_on_rows_of_the_hosts_own_store_judged_by_membership_is_answered_with_them() {
+        let host = chat_host_on(false);
+        for later in [true, false] {
+            let told = chat_opened(&host, "ann", later, false).unwrap_or_else(|(message, code, _)| panic!("refused with {code}: {message}"));
+            assert!(told.contains("earlier"), "later {later}: {told}");
+            let told = chat_opened(&host, "bob", later, false).unwrap_or_else(|(message, code, _)| panic!("refused with {code}: {message}"));
+            assert!(!told.contains("earlier"), "control, later {later}: {told}");
+        }
+    }
+
+    /// What `who`'s open stream reads of a saved message pushed to every client.
+    fn chat_pushed(host: &Arc<Host>, who: &str) -> String {
+        chat_opened(host, who, true, false).unwrap_or_else(|(message, code, _)| panic!("refused with {code}: {message}"));
+        let mut stream = host.kernel.open_live_stream(who, None).expect("the stream opens");
+        let source = serde_json::json!({ "orbital": "Main", "trait": "Thread" });
+        let row = serde_json::json!({ "id": "x1", "channel": "c1", "sender": "ann", "content": "pushed", "$rowOf": "ChatMessage" });
+        for payload in [serde_json::json!({ "data": [row] }), serde_json::json!({ "note": "last" })] {
+            let item = serde_json::json!({ "event": "LOADED", "source": source, "payload": payload, "target": "peers", "originClientId": "someone-else" });
+            host.broadcast_live(serde_json::from_value(item).expect("a live item"));
+        }
+        let (mut read, deadline) = (String::new(), std::time::Instant::now() + std::time::Duration::from_secs(10));
+        while !read.contains("last") {
+            assert!(std::time::Instant::now() < deadline, "the stream never read the last item: {read}");
+            match stream.next(&host.kernel).expect("the items are judged") {
+                Some(frame) => read.push_str(&serde_json::to_string(&frame.item).unwrap()),
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        read
+    }
+
+    #[test]
+    fn a_pushed_message_reaches_a_member_and_no_one_else() {
+        for driven in [true, false] {
+            let host = chat_host_on(driven);
+            assert!(chat_pushed(&host, "ann").contains("pushed"), "driven {driven}: a member reads it");
+            assert!(!chat_pushed(&host, "bob").contains("pushed"), "driven {driven}: control, a non-member does not");
+        }
+    }
+
+    #[test]
+    fn control_a_page_opened_by_a_non_member_is_answered_without_the_rows() {
+        let host = chat_host();
+        for (later, stream) in [(true, false), (true, true), (false, false)] {
+            let told = chat_opened(&host, "bob", later, stream).unwrap_or_else(|(message, code, _)| panic!("refused with {code}: {message}"));
+            assert!(!told.contains("earlier"), "later {later}, stream {stream}: {told}");
+        }
     }
 
     fn topic_host() -> Arc<Host> {
