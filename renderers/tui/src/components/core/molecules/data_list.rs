@@ -27,20 +27,24 @@ impl PatternRenderer for DataListRenderer {
         area: Rect,
         props: &Value,
         _entity: Option<&Value>,
-        _ctx: &mut RenderContext<'_>,
+        ctx: &mut RenderContext<'_>,
     ) {
         use ratatui::text::Line;
         use ratatui::widgets::{Block, Borders, Paragraph};
-        let rows = {
-            let mut r = get_array(props, "rows");
-            if r.is_empty() {
-                r = get_array(props, "items");
-            }
-            r
-        };
+        let rows = get_entity_rows(props, ctx);
+        let cols = get_columns(props, &rows);
         let mut lines: Vec<Line> = Vec::new();
         for row in &rows {
-            lines.push(Line::from(format_value(row)));
+            let line = match row.as_object() {
+                Some(record) => cols
+                    .iter()
+                    .filter_map(|c| c.as_object()?.get("key")?.as_str())
+                    .map(|key| record.get(key).map(format_value).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                None => format_value(row),
+            };
+            lines.push(Line::from(line));
         }
         frame.render_widget(
             Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title("List")),

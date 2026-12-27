@@ -27,18 +27,12 @@ impl PatternRenderer for DataGridRenderer {
         area: Rect,
         props: &Value,
         _entity: Option<&Value>,
-        _ctx: &mut RenderContext<'_>,
+        ctx: &mut RenderContext<'_>,
     ) {
         use ratatui::style::{Modifier, Style};
         use ratatui::text::{Line, Span, Text};
         use ratatui::widgets::{Block, Borders, Paragraph};
-        let rows = {
-            let mut r = get_array(props, "rows");
-            if r.is_empty() {
-                r = get_array(props, "items");
-            }
-            r
-        };
+        let rows = get_entity_rows(props, ctx);
         let cols = get_columns(props, &rows);
         let header = cols
             .iter()

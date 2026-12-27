@@ -27,21 +27,12 @@ impl PatternRenderer for TableViewRenderer {
         area: Rect,
         props: &Value,
         _entity: Option<&Value>,
-        _ctx: &mut RenderContext<'_>,
+        ctx: &mut RenderContext<'_>,
     ) {
         use ratatui::style::{Modifier, Style};
         use ratatui::text::{Line, Span, Text};
         use ratatui::widgets::{Block, Borders, Paragraph};
-        let rows = {
-            let mut r = get_array(props, "rows");
-            if r.is_empty() {
-                r = get_array(props, "items");
-            }
-            if r.is_empty() {
-                r = get_array(props, "data");
-            }
-            r
-        };
+        let rows = get_entity_rows(props, ctx);
         let cols = get_columns(props, &rows);
         let keyfor = |c: &Value| {
             c.as_object()

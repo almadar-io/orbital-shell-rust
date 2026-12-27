@@ -551,6 +551,42 @@ mod rows_by_reference {
     }
 }
 
+mod declared_entity_rows {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn painted(pattern: serde_json::Value) -> String {
+        let mut app = app(vec![orbital("Listed", &pattern)]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    fn rows() -> serde_json::Value {
+        serde_json::json!([{ "id": "a", "title": "alpha-row" }, { "id": "b", "title": "gamma-row" }])
+    }
+
+    #[test]
+    fn a_table_paints_the_rows_of_its_entity_prop() {
+        let text = painted(serde_json::json!({ "type": "table-view", "entity": rows(), "columns": ["title"] }));
+        assert!(text.contains("alpha-row") && text.contains("gamma-row"), "{text}");
+    }
+
+    #[test]
+    fn a_list_paints_the_cells_of_its_entity_rows() {
+        let text = painted(serde_json::json!({ "type": "data-list", "entity": rows(), "fields": [{ "name": "title" }] }));
+        assert!(text.contains("alpha-row") && text.contains("gamma-row"), "{text}");
+        assert!(!text.contains("fields}"), "{text}");
+    }
+
+    #[test]
+    fn a_grid_counts_the_rows_of_its_entity_prop() {
+        let text = painted(serde_json::json!({ "type": "data-grid", "entity": rows(), "columns": ["title"] }));
+        assert!(text.contains("2 row(s)"), "{text}");
+    }
+}
+
 mod conditional_wrapper {
     use orbital_client_tui::components::core::atoms::conditional_wrapper::ConditionalWrapperRenderer;
     use orbital_client_tui::{PatternRenderer, TuiChildTarget};
