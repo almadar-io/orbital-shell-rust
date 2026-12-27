@@ -179,7 +179,48 @@ fn marked_ready(node: &serde_json::Value) -> bool {
         == Some(true)
 }
 
+/// What wakes a canvas's event delivery: a write that left it something to send or a press to time.
+#[derive(Default)]
+struct SceneWake {
+    state: Mutex<(bool, Option<std::task::Waker>)>,
+}
+
+impl SceneWake {
+    fn wake(&self) {
+        let waker = {
+            let mut state = self.state.lock().expect("scene wake poisoned");
+            state.0 = true;
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Until a write, or `due` ms from now when the scene host named a time.
+    async fn wait(&self, due: Option<f64>) {
+        let mut timer = due.map(|ms| {
+            Box::pin(crate::timer::Delay::new(std::time::Duration::from_secs_f64(ms / 1000.0)))
+        });
+        std::future::poll_fn(move |cx| {
+            {
+                let mut state = self.state.lock().expect("scene wake poisoned");
+                if std::mem::take(&mut state.0) {
+                    return std::task::Poll::Ready(());
+                }
+                state.1 = Some(cx.waker().clone());
+            }
+            match timer.as_mut() {
+                Some(timer) => std::future::Future::poll(timer.as_mut(), cx),
+                None => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+}
+
 struct GamePaintSource {
+    wake: Arc<SceneWake>,
     node: Arc<Mutex<SceneNode>>,
     /// This canvas's entry in the scene readiness list.
     scene_key: u64,
@@ -193,8 +234,9 @@ struct GamePaintSource {
 }
 
 impl GamePaintSource {
-    fn new(node: Arc<Mutex<SceneNode>>, scene_key: u64, host: Arc<Mutex<SceneHost>>) -> Self {
+    fn new(node: Arc<Mutex<SceneNode>>, scene_key: u64, host: Arc<Mutex<SceneHost>>, wake: Arc<SceneWake>) -> Self {
         Self {
+            wake,
             node,
             scene_key,
             mapped: None,
@@ -326,7 +368,12 @@ impl CustomPaintSource for GamePaintSource {
                 host.set_epoch_clock(epoch.as_secs_f64() * 1000.0);
             }
             host.set_motion(!crate::native::reduced_motion());
-            (host.frame_packet()?, host.has_scene_events())
+            let packet = host.frame_packet();
+            let unsent = host.has_scene_events();
+            if unsent {
+                self.wake.wake();
+            }
+            (packet?, unsent)
         };
         let (texture, handle, _, _) = self.target.as_ref()?;
         let ok = renderer.render_packet_to_texture(&packet, texture);
@@ -466,9 +513,10 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
         set_scene_ready(key, Some(false));
         key
     });
+    let wake = use_hook(|| Arc::new(SceneWake::default()));
     let id = use_wgpu({
-        let (node_cell, host) = (node_cell.clone(), host.clone());
-        move || GamePaintSource::new(node_cell, scene_key, host)
+        let (node_cell, host, wake) = (node_cell.clone(), host.clone(), wake.clone());
+        move || GamePaintSource::new(node_cell, scene_key, host, wake)
     });
     use_hook({
         let host = host.clone();
@@ -510,21 +558,23 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
         format!("touch-action:none;{}", props.inline_style)
     };
     let sink = props.sink;
-    // A repaint queues events of its own (measured text); deliver them on the next UI frame, not on the next pointer move.
+    // A repaint queues events of its own (measured text) and a press becomes a hold with no further input: the paint
+    // and the press wake this, and the scene host names when a pending press is due.
     use_future({
-        let host = host.clone();
+        let (host, wake) = (host.clone(), wake.clone());
         move || {
-            let host = host.clone();
+            let (host, wake) = (host.clone(), wake.clone());
             async move {
                 let clock = Instant::now();
                 loop {
-                    crate::timer::Delay::new(std::time::Duration::from_millis(16)).await;
-                    let emits = {
+                    let (emits, due) = {
                         let mut host = host.lock().expect("scene host poisoned");
-                        host.poll_hold(clock.elapsed().as_secs_f64() * 1000.0);
-                        host.take_scene_events()
+                        let now = clock.elapsed().as_secs_f64() * 1000.0;
+                        host.poll_hold(now);
+                        (host.take_scene_events(), host.hold_due_ms(now))
                     };
                     deliver(sink, emits);
+                    wake.wait(due).await;
                 }
             }
         }
@@ -554,9 +604,11 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
             onmousedown: {
                 let host = host.clone();
                 let held = held.clone();
+                let wake = wake.clone();
                 move |evt: MouseEvent| {
                     if held.load(Ordering::Relaxed) == 0 {
-                        pointer(&host, sink, "touch-down", &evt)
+                        pointer(&host, sink, "touch-down", &evt);
+                        wake.wake();
                     }
                 }
             },
@@ -600,7 +652,11 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
             ontouchstart: {
                 let host = host.clone();
                 let held = held.clone();
-                move |evt: TouchEvent| touch(&host, sink, &held, "touch-down", &evt)
+                let wake = wake.clone();
+                move |evt: TouchEvent| {
+                    touch(&host, sink, &held, "touch-down", &evt);
+                    wake.wake();
+                }
             },
             ontouchmove: {
                 let host = host.clone();
@@ -984,6 +1040,28 @@ pub fn register_overrides(registry: &mut DioxusPatternRegistry) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    struct Woken(AtomicUsize);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_waiting_canvas_resumes_on_a_write_and_not_before() {
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(woken.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let scene = SceneWake::default();
+        let mut wait = Box::pin(scene.wait(None));
+        assert!(std::future::Future::poll(wait.as_mut(), &mut cx).is_pending(), "control: nothing written");
+        assert_eq!(woken.0.load(Ordering::SeqCst), 0);
+        scene.wake();
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+        assert!(std::future::Future::poll(wait.as_mut(), &mut cx).is_ready());
+    }
 
     #[test]
     fn a_canvas_box_with_no_area_is_not_drawn_and_a_laid_out_box_is() {

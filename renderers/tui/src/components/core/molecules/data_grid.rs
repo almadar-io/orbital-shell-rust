@@ -53,7 +53,18 @@ impl PatternRenderer for DataGridRenderer {
             header,
             Style::default().add_modifier(Modifier::BOLD),
         ))];
-        lines.push(Line::from(format!("{} row(s)", rows.len())));
+        for row in &rows {
+            let line = match row.as_object() {
+                Some(record) => cols
+                    .iter()
+                    .filter_map(|c| c.as_object()?.get("key")?.as_str())
+                    .map(|key| record.get(key).map(format_value).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                None => format_value(row),
+            };
+            lines.push(Line::from(line));
+        }
         frame.render_widget(
             Paragraph::new(Text::from(lines))
                 .block(Block::default().borders(Borders::ALL).title("Data Grid")),

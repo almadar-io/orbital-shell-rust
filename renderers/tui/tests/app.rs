@@ -455,7 +455,7 @@ mod rows_by_reference {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "no list yet" }]] },
-                            { "from": "idle", "to": "idle", "event": "LISTED", "effects": [["render-ui", "main", { "type": "table-view", "items": "@payload.data" }]] },
+                            { "from": "idle", "to": "idle", "event": "LISTED", "effects": [["render-ui", "main", { "type": "table-view", "entity": "@payload.data" }]] },
                             { "from": "idle", "to": "idle", "event": "RENAME", "effects": [["persist", "update", "Ticket", { "id": "t1", "title": "renamed" }]] },
                             { "from": "idle", "to": "idle", "event": "OTHER", "effects": [["render-ui", "main", { "type": "typography", "content": "plain" }]] }
                         ]
@@ -581,10 +581,17 @@ mod declared_entity_rows {
     }
 
     #[test]
-    fn a_grid_counts_the_rows_of_its_entity_prop() {
+    fn a_grid_paints_the_cells_of_its_entity_rows() {
         let text = painted(serde_json::json!({ "type": "data-grid", "entity": rows(), "columns": ["title"] }));
-        assert!(text.contains("2 row(s)"), "{text}");
+        assert!(text.contains("alpha-row") && text.contains("gamma-row"), "{text}");
     }
+
+    #[test]
+    fn a_table_given_an_undeclared_rows_prop_paints_no_row() {
+        let text = painted(serde_json::json!({ "type": "table-view", "rows": rows(), "columns": ["title"] }));
+        assert!(!text.contains("alpha-row") && !text.contains("gamma-row"), "{text}");
+    }
+
 }
 
 mod conditional_wrapper {
