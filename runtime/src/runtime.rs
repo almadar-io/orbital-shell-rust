@@ -2258,14 +2258,7 @@ impl Host {
             return RuntimeKernel::inbound_answer(&route, &outcomes);
         }
         self.kernel.keep_clock();
-        let kernel = Arc::clone(&self.kernel);
-        // This host serves one caller, so every due tick, mailed message and finite keyed call still open is work the
-        // delivery caused: a retry a timer starts answers as the first try would (EXEC-CONC-10, EXEC-INBOUND-1).
-        wait.answer(
-            &outcomes,
-            move || kernel.work_owed(),
-            timeout,
-        )
+        wait.answer_once_nothing_is_owed(&outcomes, &self.kernel, timeout)
     }
 
     /// A guest's inbound delivery, which the kernel runs and answers through `done` with no wait.
@@ -12481,14 +12474,16 @@ mod tests {
         assert!(runtime.kernel.stats().active_instances < held, "the ended session's trait instance was kept");
     }
 
+    /// A watch on the program is no work owed to the session that opened it (EXEC-DIST-9).
     #[test]
-    fn a_session_is_kept_while_a_keyed_subscription_it_opened_is_pending() {
+    fn a_session_whose_stream_closed_ends_while_its_watch_on_the_program_is_open() {
         let runtime = session_host(false);
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         session_dispatch(&runtime, "Viewer", "OPEN", None, as_tab("tab-a")).unwrap();
         drop(open_client_stream(&runtime, "tab-a"));
-        assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "a session with a pending subscription was freed");
+        owner_work_drained(&runtime);
+        assert!(!runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "an open watch kept the session");
     }
 
     #[test]
@@ -12509,6 +12504,7 @@ mod tests {
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         drop(open_client_stream(&runtime, "tab-a"));
+        owner_work_drained(&runtime);
         let (_, errors) = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")).unwrap_err();
         assert_eq!(errors[0]["code"], "SESSION_ENDED", "{errors}");
         assert_eq!(errors[0]["status"], 409, "{errors}");
@@ -12538,6 +12534,7 @@ mod tests {
         assert!(runtime.kernel.frame_sessions().contains(&"tab-a".to_string()), "kept inside the expiry");
         std::thread::sleep(std::time::Duration::from_millis(60));
         runtime.kernel().due_ticks_at(1000, || orbital_core::Calendar::at(runtime.kernel().clock_now() as i64));
+        owner_work_drained(&runtime);
         let (_, errors) = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")).unwrap_err();
         assert_eq!(errors[0]["code"], "SESSION_ENDED", "{errors}");
     }
@@ -12621,6 +12618,7 @@ mod tests {
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         drop(open_client_stream(&runtime, "tab-a"));
+        owner_work_drained(&runtime);
         let mounted = reconnect_mount(&runtime, "tab-a", Some(serde_json::json!({ "topic": "app" }))).unwrap();
         assert_eq!(frames_in(&mounted)["Viewer"]["topic"], "app", "the carried frame was not rebuilt: {mounted}");
         assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "app", "the rebuilt session was reset by INIT");
@@ -12632,6 +12630,7 @@ mod tests {
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         drop(open_client_stream(&runtime, "tab-a"));
+        owner_work_drained(&runtime);
         reconnect_mount(&runtime, "tab-a", Some(serde_json::json!({ "topic": "client-made" }))).unwrap();
         assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "", "a field the browser was never sent came from its copy");
     }
@@ -12642,6 +12641,7 @@ mod tests {
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         drop(open_client_stream(&runtime, "tab-a"));
+        owner_work_drained(&runtime);
         reconnect_mount(&runtime, "tab-a", None).unwrap();
         assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "from-init");
     }
@@ -12652,6 +12652,7 @@ mod tests {
     fn a_reconnect_mount_into_a_session_that_held_no_state_runs_init_over_the_carried_frame() {
         let runtime = revive_host();
         drop(open_client_stream(&runtime, "tab-a"));
+        owner_work_drained(&runtime);
         reconnect_mount(&runtime, "tab-a", Some(serde_json::json!({ "topic": "client-made" }))).unwrap();
         assert_eq!(seen_by(&runtime, "Viewer", "READ_BACK", "tab-a"), "from-init");
     }
@@ -12761,12 +12762,12 @@ mod tests {
         tab_a_reconnects_and_tab_b_is_served(None);
     }
 
-    /// G-CROSS-686: the tab comes back at once after its stream dropped, its end asked for and not waited out: whichever of
-    /// the end and the request reaches the session first, the request is refused, the mount revives the session after the
-    /// end and is never left hanging, and the other tab is served. The order itself is pinned under a controlled schedule
+    /// G-CROSS-686: the tab comes back at once after its stream dropped. The session decides its own end in its own turn
+    /// (EXEC-DIST-9): a request admitted before that keeps it and is served from its state, a later one is refused. Either
+    /// way the mount is never left hanging and the other tab is served. Each order is pinned under a controlled schedule
     /// by `exec_conc::session_ends`.
     #[test]
-    fn g_cross_686_a_tab_reconnecting_at_once_after_its_stream_dropped_is_refused_then_revived_and_another_tab_is_served() {
+    fn g_cross_686_a_tab_reconnecting_at_once_after_its_stream_dropped_is_mounted_again_and_another_tab_is_served() {
         let runtime = revive_host();
         let _b_stream = open_client_stream(&runtime, "tab-b");
         mount_session(&runtime, "tab-b");
@@ -12775,8 +12776,10 @@ mod tests {
         mount_session(&runtime, "tab-a");
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), as_tab("tab-a")).unwrap();
         drop(a_stream);
-        let refused = session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")).expect_err("a request after the end was asked for is refused");
-        assert_eq!(refused.1[0]["code"], "SESSION_ENDED", "{}", refused.1);
+        match session_dispatch(&runtime, "Viewer", "READ_BACK", None, as_tab("tab-a")) {
+            Err((_, errors)) => assert_eq!(errors[0]["code"], "SESSION_ENDED", "{errors}"),
+            Ok(kept) => assert_eq!(frames_in(&kept)["Viewer"]["seen"], "app", "{kept}"),
+        }
         let _a_stream = open_client_stream(&runtime, "tab-a");
         let mounted = {
             let runtime = Arc::clone(&runtime);
