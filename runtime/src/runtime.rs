@@ -3083,6 +3083,107 @@ mod tests {
         assert_eq!(held_for_the_opener_after_a_late_answer(serde_json::json!({ "integrations": "live","split": true, "declared": true })), 1, "split, its client program handed to the opener");
     }
 
+    /// A guest opened with `open`: `Wait`, a server session trait no page lists, arms a deadline when the page's request
+    /// asks it, and tells `Box` once it passed. Answers the items that say so on the asker's stream and on that of another
+    /// client on the same page.
+    fn told_after_a_wait(open: serde_json::Value) -> (Vec<String>, Vec<String>) {
+        let trait_of = |name: &str, extra: serde_json::Value, states: serde_json::Value, events: serde_json::Value, transitions: serde_json::Value| {
+            let mut t = serde_json::json!({ "name": name, "linkedEntity": "Turn", "stateMachine": { "states": states, "events": events, "transitions": transitions } });
+            t.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            t
+        };
+        let guest = serde_json::json!({
+            "name": "Waiting", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Chat",
+                "entity": { "name": "Turn", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "deadline", "type": "instant", "nullable": true }] },
+                "traits": [
+                    trait_of("Box", serde_json::json!({ "dispatch": "client", "listens": [{ "event": "FAILED_AT_LAST", "triggers": "SHOW", "source": { "kind": "any" } }] }),
+                        serde_json::json!([{ "name": "idle", "isInitial": true }]),
+                        serde_json::json!([{ "key": "INIT", "name": "INIT" }, { "key": "SHOW", "name": "SHOW" }]),
+                        serde_json::json!([{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }, { "from": "idle", "to": "idle", "event": "SHOW", "effects": [] }])),
+                    trait_of("Wait", serde_json::json!({ "emits": [{ "event": "FAILED_AT_LAST", "scope": "external" }],
+                            "ticks": [{ "name": "check", "at": "@entity.deadline", "appliesTo": ["waiting"], "runsInBackground": true, "effects": [["emit", "DUE", {}]] }] }),
+                        serde_json::json!([{ "name": "idle", "isInitial": true }, { "name": "waiting" }]),
+                        serde_json::json!([{ "key": "INIT", "name": "INIT" }, { "key": "ASK", "name": "ASK", "input": true }, { "key": "DUE", "name": "DUE" }]),
+                        serde_json::json!([
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                            { "from": "idle", "to": "waiting", "event": "ASK", "effects": [["set", "@entity.deadline", ["time/add", "@now", 60, "ms"]]] },
+                            { "from": "waiting", "to": "idle", "event": "DUE", "effects": [["set", "@entity.deadline", null], ["emit", "FAILED_AT_LAST", {}]] }]))
+                ],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Box" }] }, { "name": "Other", "path": "/other", "traits": [{ "ref": "Wait" }] }] }]
+        });
+        let runtime = Host::new(Arc::new(DriverAdapter::memory())).shared();
+        let recording = Arc::new(RecordingGuests { inner: HostGuests { substrate: None, unconnected_session_expiry: None, role: KernelRole::CommandLine, anchors: orbital_core::runtime::os_host::OsAnchors::of_process() }, opened: Mutex::default(), hosts: Mutex::default() });
+        runtime.kernel.set_guest_hosting(recording.clone());
+        let request = |options: serde_json::Value, next: &str| {
+            let mut all = serde_json::json!({ "guest": "@entity.guest", "wire": true, "client": true, "orbital": "Chat", "clientId": "tab-g", "emit": { "success": next, "failure": "FAILED" } });
+            all.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            serde_json::json!(["program/dispatch", "", {}, all])
+        };
+        let opener: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Opener",
+                "entity": { "name": "Box", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string" }, { "name": "failed", "type": "string", "default": "" }, { "name": "stage", "type": "string", "default": "" }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "declared"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Box", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "OPEN", "name": "Open" }, { "key": "OPENED", "name": "Opened" }, { "key": "OTHER", "name": "Other" }, { "key": "MOUNTED", "name": "Mounted" }, { "key": "ASK", "name": "Ask" }, { "key": "ASKED", "name": "Asked" }, { "key": "FAILED", "name": "Failed" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", open, { "emit": { "success": "OPENED", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], request(serde_json::json!({ "guest": "@payload.value.guest", "event": "INIT", "route": "/", "mount": [{ "trait": "Box", "event": "INIT" }] }), "OTHER")] },
+                        { "from": "idle", "to": "idle", "event": "OTHER", "effects": [request(serde_json::json!({ "clientId": "tab-other", "event": "INIT", "route": "/", "mount": [{ "trait": "Box", "event": "INIT" }] }), "MOUNTED")] },
+                        { "from": "idle", "to": "idle", "event": "MOUNTED", "effects": [["set", "@entity.stage", "mounted"]] },
+                        { "from": "idle", "to": "idle", "event": "ASK", "effects": [request(serde_json::json!({ "targetTrait": "Wait", "event": "ASK" }), "ASKED")] },
+                        { "from": "idle", "to": "idle", "event": "ASKED", "effects": [["set", "@entity.stage", "asked"]] },
+                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.failed", ["json/stringify", "@payload"]]] }] } }] }]
+        }))
+        .unwrap();
+        runtime.register_schema(opener).unwrap();
+        mount_session(&runtime, "tab-g");
+        let reach = |stage: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let opener = serde_json::to_value(&runtime.kernel.host_turn(Some("tab-g")).snapshot_trait("Opener", Some("default")).entity).unwrap();
+                assert!(opener["failed"].as_str().is_none_or(str::is_empty), "refused before {stage}: {opener}");
+                if opener["stage"] == stage {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "never {stage}: {opener}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "OPEN", serde_json::from_value(serde_json::json!({ "program": guest })).unwrap()).unwrap();
+        reach("mounted");
+        let hosted = recording.opened.lock().first().and_then(std::sync::Weak::upgrade).expect("the guest is hosted");
+        let mut streams = ["tab-g", "tab-other"].map(|client| (hosted.open_live_stream(client, None).expect("the guest's own stream opens"), Vec::new()));
+        runtime.dispatch(Some("tab-g"), "Opener", "default", "ASK", serde_json::from_value(serde_json::json!({})).unwrap()).unwrap();
+        reach("asked");
+        let started = std::time::Instant::now();
+        let mut stepped = None;
+        // Read on for a while after the step: a second copy would come right behind the first.
+        while stepped.is_none_or(|at: std::time::Instant| at.elapsed() < std::time::Duration::from_millis(300)) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the wait never passed");
+            for (stream, told) in &mut streams {
+                while let Some(frame) = stream.next(&hosted).expect("the items are judged") {
+                    told.extend(Some(serde_json::to_string(&frame.item).unwrap()).filter(|item| item.contains("FAILED_AT_LAST")));
+                }
+            }
+            if stepped.is_none() && hosted.host_turn(Some("tab-g")).snapshot_trait("Wait", None).state == "idle" {
+                stepped = Some(std::time::Instant::now());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let [(_, asker), (_, other)] = streams;
+        (asker, other)
+    }
+
+    #[test]
+    fn a_hosted_apps_step_after_a_wait_reaches_the_page_that_asked() {
+        let (asker, other) = told_after_a_wait(serde_json::json!({ "integrations": "live", "split": true, "client": false, "declared": true }));
+        assert_eq!(asker.len(), 1, "the asker's page is told once: {asker:?}");
+        assert!(other.is_empty(), "another client heard an answer that is not its own: {other:?}");
+    }
+
     fn freeable_guest_program() -> serde_json::Value {
         serde_json::to_value(freeable_guest_schema()).unwrap()
     }
