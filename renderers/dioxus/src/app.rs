@@ -713,7 +713,7 @@ fn dispatch_host_ask(ask: Reply, version: Signal<u32>) {
         }
         #[cfg(feature = "native-audio")]
         HostAskRoute::Audio => {
-            let answer = crate::audio::host_ask(ask.source_trait.clone(), ask.op.clone(), ask.args.clone());
+            let answer = crate::audio::host_ask(ask.op.clone(), ask.args.clone());
             spawn(async move {
                 let result = answer.await.unwrap_or_else(|_| {
                     Err(crate::audio::AudioFailure {
@@ -1207,14 +1207,6 @@ pub fn App() -> Element {
             document::Style { href: "almadar-viewport-root", "html, body, #main {{ height: 100%; margin: 0; }}" }
             div { style: "height:100%",
             div { class: "almadar-orbital-dioxus p-4 h-full min-h-full bg-background surface-page text-foreground", "data-state": "{core.current_state}", "data-theme": "{theme}", "data-reduced-motion": "{reduced_motion}",
-                onmousedown: move |_| {
-                    #[cfg(all(feature = "native-audio", not(target_arch = "wasm32")))]
-                    crate::audio::user_gesture();
-                },
-                onkeydown: move |_| {
-                    #[cfg(all(feature = "native-audio", not(target_arch = "wasm32")))]
-                    crate::audio::user_gesture();
-                },
                 div { class: "ui-slot-renderer relative flex h-full min-h-full flex-col",
                     div { class: "flex min-h-full flex-1 flex-col lg:flex-row",
                         for slot_name in layout_slots.iter() {

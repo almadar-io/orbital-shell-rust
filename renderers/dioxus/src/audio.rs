@@ -1,16 +1,15 @@
 use futures_channel::oneshot;
 use orbital_core::Value;
+use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::audio_timeline as timeline;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 static COMMANDS: OnceLock<Sender<Command>> = OnceLock::new();
 
 /// A sound std-audio-cue resolved; the host plays it as given.
@@ -35,24 +34,6 @@ impl AudioPlay {
             }
         }
     }
-
-    pub fn list_from_value(value: Option<&Value>) -> Result<Vec<Self>, serde_json::Error> {
-        match value {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(value) => serde_json::from_value(orbital_core::client::helpers::to_json(value)),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct AudioProps {
-    pub source_trait: String,
-    pub cue_seq: Option<f64>,
-    pub cue_play: Option<AudioPlay>,
-    pub music_play: Option<AudioPlay>,
-    pub autostart: Vec<AudioPlay>,
-    pub muted: bool,
-    pub volume: f32,
 }
 
 /// An `audio/*` host ask, decoded: what std-audio-cue resolved, the key of a playing sound, or the music fade-out length.
@@ -116,25 +97,10 @@ pub fn decode_port(op: &str, args: &[Value]) -> Result<PortAsk, AudioFailure> {
     }
 }
 
-fn music_identity(props: &AudioProps) -> Option<(&str, &str)> {
-    props
-        .music_play
-        .as_ref()
-        .map(|plan| (plan.key.as_str(), plan.source.as_str()))
-}
-
 enum Command {
-    Sync(u64, AudioProps),
-    Gesture,
-    HostAsk(
-        String,
-        String,
-        Vec<Value>,
-        oneshot::Sender<Result<Value, AudioFailure>>,
-    ),
+    HostAsk(String, Vec<Value>, oneshot::Sender<Result<Value, AudioFailure>>),
     Suspend,
     Resume,
-    Close(u64),
 }
 
 pub fn suspend() {
@@ -186,29 +152,11 @@ impl std::fmt::Display for AudioFailure {
     }
 }
 
-pub fn host_ask(
-    source_trait: String,
-    op: String,
-    args: Vec<Value>,
-) -> oneshot::Receiver<Result<Value, AudioFailure>> {
+/// Asks the audio worker, which starts with the first ask and opens the output when something is to be heard.
+pub fn host_ask(op: String, args: Vec<Value>) -> oneshot::Receiver<Result<Value, AudioFailure>> {
     let (answer, receiver) = oneshot::channel();
-    // The timeline asks need no mounted cue session: a page that only schedules clips starts the worker itself.
-    let sender = if op == "audio/schedule" || op == "audio/clock" {
-        Some(commands())
-    } else {
-        COMMANDS.get().cloned()
-    };
-    if let Some(sender) = sender {
-        if sender
-            .send(Command::HostAsk(source_trait, op, args, answer))
-            .is_err()
-        {
-            tracing::error!("native audio worker stopped before host ask");
-        }
-    } else {
-        let _ = answer.send(Err(AudioFailure::unavailable(
-            "native audio has no mounted session",
-        )));
+    if commands().send(Command::HostAsk(op, args, answer)).is_err() {
+        tracing::error!("native audio worker stopped before host ask");
     }
     receiver
 }
@@ -227,290 +175,149 @@ fn commands() -> Sender<Command> {
         .clone()
 }
 
-pub fn user_gesture() {
-    if let Some(sender) = COMMANDS.get() {
-        let _ = sender.send(Command::Gesture);
-    }
+type Clip = Decoder<Cursor<Vec<u8>>>;
+
+fn clip(plan: &AudioPlay) -> Result<Clip, AudioFailure> {
+    let bytes = load_audio(&plan.source).map_err(AudioFailure::unavailable)?;
+    Decoder::try_from(Cursor::new(bytes)).map_err(|error| {
+        AudioFailure::invalid(format!("audio decoder rejected `{}`: {error}", plan.key))
+    })
 }
 
-pub struct AudioSessionHandle {
-    id: u64,
-    sender: Sender<Command>,
-}
-
-impl AudioSessionHandle {
-    pub fn new() -> Self {
-        let sender = commands();
-        Self {
-            id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
-            sender,
-        }
-    }
-
-    pub fn sync(&self, props: AudioProps) {
-        if self.sender.send(Command::Sync(self.id, props)).is_err() {
-            tracing::error!("native audio worker stopped");
-        }
-    }
-}
-
-impl Drop for AudioSessionHandle {
-    fn drop(&mut self) {
-        let _ = self.sender.send(Command::Close(self.id));
-    }
+struct Music {
+    key: String,
+    volume: f32,
+    sink: Sink,
 }
 
 struct MusicFade {
     began: Instant,
     duration: Duration,
     paused_at: Option<Instant>,
-    outgoing_start: f32,
-    outgoing: Sink,
+    outgoing: Option<(Sink, f32)>,
 }
 
-struct Voices {
-    volume: f32,
-    sinks: Vec<Sink>,
-}
-
-struct Session {
-    synced: bool,
-    music: Option<Sink>,
-    music_entry_volume: f32,
+/// What the program asked to hear: its one-shots by key and its one music track (the web host's twin is `lib/audio-out.ts`).
+#[derive(Default)]
+struct Player {
+    music: Option<Music>,
     fade: Option<MusicFade>,
-    effects: HashMap<String, Voices>,
-    unlocked: bool,
-    props: AudioProps,
+    effects: HashMap<String, Vec<Sink>>,
+    suspended: bool,
 }
 
-/// What a frame asks the host to play, against the frame it last played.
-#[derive(Debug, PartialEq)]
-enum Played {
-    Cue(AudioPlay),
-    Music(AudioPlay),
-}
-
-fn changes(prior: Option<&AudioProps>, next: &AudioProps) -> Vec<Played> {
-    let mut played = Vec::new();
-    if prior.map(music_identity) != Some(music_identity(next)) {
-        if let Some(plan) = &next.music_play {
-            played.push(Played::Music(plan.clone()));
-        }
-    }
-    if let (Some(before), Some(now), Some(plan)) =
-        (prior.and_then(|p| p.cue_seq), next.cue_seq, &next.cue_play)
-    {
-        if before != now && !plan.key.is_empty() {
-            played.push(Played::Cue(plan.clone()));
-        }
-    }
-    played
-}
-
-impl Session {
-    fn new(props: AudioProps) -> Self {
-        Self {
-            synced: false,
-            music: None,
-            music_entry_volume: 1.0,
-            fade: None,
-            effects: HashMap::new(),
-            unlocked: false,
-            props,
-        }
+impl Player {
+    fn plays_track(&self, key: &str) -> bool {
+        self.music.as_ref().is_some_and(|music| music.key == key)
     }
 
-    fn sync(&mut self, stream: &OutputStream, next: AudioProps) {
-        let played = changes(self.synced.then_some(&self.props), &next);
-        self.synced = true;
-        self.props = next;
-        for item in played {
-            let result = match &item {
-                Played::Cue(plan) => self.play_effect(stream, plan),
-                Played::Music(plan) => self.change_music(stream, plan),
-            };
-            match result {
-                Ok(()) => {
-                    #[cfg(feature = "research-audio")]
-                    tracing::info!(?item, "native audio played");
-                }
-                Err(error) => tracing::error!(%error, "audio playback failed"),
+    /// The sound an ask needs decoded before anything is played; asking for the track already playing needs none.
+    fn clip_for(&self, ask: &PortAsk) -> Result<Option<Clip>, AudioFailure> {
+        match ask {
+            PortAsk::PlaySound(plan) if !plan.key.is_empty() => clip(plan).map(Some),
+            PortAsk::ChangeMusic(plan) if !plan.key.is_empty() && !self.plays_track(&plan.key) => {
+                clip(plan).map(Some)
             }
+            _ => Ok(None),
         }
-        self.apply_levels();
     }
 
-    fn change_music(
-        &mut self,
-        stream: &OutputStream,
-        plan: &AudioPlay,
-    ) -> Result<(), AudioFailure> {
-        let incoming = if plan.key.is_empty() {
-            None
-        } else {
-            let bytes = load_audio(&plan.source).map_err(AudioFailure::unavailable)?;
-            let decoder = Decoder::try_from(Cursor::new(bytes)).map_err(|error| {
-                AudioFailure::invalid(format!(
-                    "audio decoder rejected music `{}`: {error}",
-                    plan.key
-                ))
-            })?;
-            let sink = Sink::connect_new(stream.mixer());
-            sink.append(decoder.repeat_infinite());
-            sink.set_volume(0.0);
-            Some(sink)
-        };
-        if let Some(old) = self.fade.take() {
-            old.outgoing.stop();
-        }
-        let outgoing = self.music.take();
-        let outgoing_start = outgoing.as_ref().map(Sink::volume).unwrap_or(0.0);
-        self.music_entry_volume = plan.volume;
-        self.music = incoming;
-        if let Some(outgoing) = outgoing {
-            self.fade = Some(MusicFade {
-                began: Instant::now(),
-                duration: Duration::from_millis(plan.fade_ms),
-                paused_at: None,
-                outgoing_start,
-                outgoing,
-            });
-        } else if let Some(incoming) = &self.music {
-            incoming.set_volume(self.effective_volume(plan.volume));
-        }
-        Ok(())
-    }
-
-    fn play_effect(&mut self, stream: &OutputStream, plan: &AudioPlay) -> Result<(), AudioFailure> {
-        if self.props.muted {
-            return Ok(());
-        }
-        let bytes = load_audio(&plan.source).map_err(AudioFailure::unavailable)?;
-        let decoder = Decoder::try_from(Cursor::new(bytes)).map_err(|error| {
-            AudioFailure::invalid(format!(
-                "audio decoder rejected cue `{}`: {error}",
-                plan.key
-            ))
-        })?;
-        let volume = self.effective_volume(plan.volume);
-        let voices = self.effects.entry(plan.key.clone()).or_insert(Voices {
-            volume: plan.volume,
-            sinks: Vec::new(),
-        });
-        voices.volume = plan.volume;
-        voices.sinks.retain(|sink| !sink.empty());
-        if voices.sinks.len() >= plan.pool_size.max(1) {
-            if plan.looping {
-                return Ok(());
-            }
-            voices.sinks.remove(0).stop();
-        }
-        let sink = Sink::connect_new(stream.mixer());
+    fn sink(&self, output: &Mixer, volume: f32) -> Sink {
+        let sink = Sink::connect_new(output);
         sink.set_volume(volume);
-        if plan.looping {
-            sink.append(decoder.repeat_infinite());
-        } else {
-            sink.append(decoder);
+        if self.suspended {
+            sink.pause();
         }
-        voices.sinks.push(sink);
-        Ok(())
+        sink
     }
 
-    fn unlock(&mut self, stream: &OutputStream) {
-        if self.unlocked {
-            return;
-        }
-        self.unlocked = true;
-        if self.props.muted {
-            return;
-        }
-        for plan in self.props.autostart.clone() {
-            if let Err(error) = self.play_effect(stream, &plan) {
-                tracing::error!(message = %error.error, "audio autostart failed");
+    fn play_sound(&mut self, output: &Mixer, plan: &AudioPlay, clip: Clip) {
+        let sink = self.sink(output, plan.volume.clamp(0.0, 1.0));
+        let voices = self.effects.entry(plan.key.clone()).or_default();
+        voices.retain(|voice| !voice.empty());
+        if voices.len() >= plan.pool_size.max(1) {
+            if plan.looping {
+                return;
             }
+            voices.remove(0).stop();
         }
+        if plan.looping {
+            sink.append(clip.repeat_infinite());
+        } else {
+            sink.append(clip);
+        }
+        voices.push(sink);
     }
 
-    fn host_ask(
-        &mut self,
-        stream: &OutputStream,
-        op: &str,
-        args: &[Value],
-    ) -> Result<(), AudioFailure> {
-        match decode_port(op, args)? {
-            PortAsk::PlaySound(plan) => self.play_effect(stream, &plan),
-            PortAsk::StopSound(Some(key)) => {
-                if let Some(voices) = self.effects.remove(key.as_str()) {
-                    for sink in voices.sinks {
-                        sink.stop();
-                    }
+    fn change_music(&mut self, output: &Mixer, plan: &AudioPlay, clip: Option<Clip>) {
+        let volume = plan.volume.clamp(0.0, 1.0);
+        if let Some(music) = self.music.as_mut().filter(|music| music.key == plan.key) {
+            music.volume = volume;
+            if self.fade.is_none() {
+                music.sink.set_volume(volume);
+            }
+            return;
+        }
+        let outgoing = self.music.take().map(|music| {
+            let level = music.sink.volume();
+            (music.sink, level)
+        });
+        self.music = clip.map(|clip| {
+            let sink = self.sink(output, 0.0);
+            sink.append(clip.repeat_infinite());
+            Music { key: plan.key.clone(), volume, sink }
+        });
+        // Dropping an unfinished fade stops the track it was still fading out.
+        self.fade = (outgoing.is_some() || self.music.is_some()).then(|| MusicFade {
+            began: Instant::now(),
+            duration: Duration::from_millis(plan.fade_ms),
+            paused_at: self.suspended.then(Instant::now),
+            outgoing,
+        });
+    }
+
+    fn answer(&mut self, output: &Mixer, ask: &PortAsk, clip: Option<Clip>) {
+        match ask {
+            PortAsk::PlaySound(plan) => {
+                if let Some(clip) = clip {
+                    self.play_sound(output, plan, clip);
                 }
-                Ok(())
+            }
+            PortAsk::StopSound(Some(key)) => {
+                self.effects.remove(key);
             }
             PortAsk::StopSound(None) => {
                 self.effects.clear();
-                Ok(())
+                self.change_music(output, &music_stop(0), None);
             }
-            PortAsk::ChangeMusic(plan) => self.change_music(stream, &plan),
-            PortAsk::StopMusic(fade_ms) => self.change_music(stream, &music_stop(fade_ms)),
-            PortAsk::Schedule(_) | PortAsk::Clock => Err(AudioFailure::unavailable(format!(
-                "`{op}` is answered by the audio timeline, not a cue session"
-            ))),
+            PortAsk::ChangeMusic(plan) => self.change_music(output, plan, clip),
+            PortAsk::StopMusic(fade_ms) => self.change_music(output, &music_stop(*fade_ms), None),
+            PortAsk::Schedule(_) | PortAsk::Clock => {}
         }
     }
 
-    fn effective_volume(&self, entry_volume: f32) -> f32 {
-        if self.props.muted {
-            0.0
-        } else {
-            (entry_volume * self.props.volume).clamp(0.0, 1.0)
-        }
+    fn sinks(&self) -> impl Iterator<Item = &Sink> {
+        self.music
+            .iter()
+            .map(|music| &music.sink)
+            .chain(self.fade.iter().filter_map(|fade| fade.outgoing.as_ref().map(|(sink, _)| sink)))
+            .chain(self.effects.values().flatten())
     }
 
-    fn apply_levels(&self) {
-        if let Some(music) = &self.music {
-            if self.fade.is_none() {
-                music.set_volume(self.effective_volume(self.music_entry_volume));
-            }
-        }
-        for voices in self.effects.values() {
-            let volume = self.effective_volume(voices.volume);
-            for sink in &voices.sinks {
-                sink.set_volume(volume);
-            }
-        }
-    }
-
-    fn pause(&mut self) {
-        if let Some(music) = &self.music {
-            music.pause();
-        }
+    fn suspend(&mut self) {
+        self.suspended = true;
+        self.sinks().for_each(Sink::pause);
         if let Some(fade) = &mut self.fade {
-            fade.outgoing.pause();
-            if fade.paused_at.is_none() {
-                fade.paused_at = Some(Instant::now());
-            }
-        }
-        for voices in self.effects.values() {
-            for sink in &voices.sinks {
-                sink.pause();
-            }
+            fade.paused_at.get_or_insert_with(Instant::now);
         }
     }
 
     fn resume(&mut self) {
-        if let Some(music) = &self.music {
-            music.play();
-        }
+        self.suspended = false;
+        self.sinks().for_each(Sink::play);
         if let Some(fade) = &mut self.fade {
-            fade.outgoing.play();
             if let Some(paused_at) = fade.paused_at.take() {
-                fade.began = fade.began + paused_at.elapsed();
-            }
-        }
-        for voices in self.effects.values() {
-            for sink in &voices.sinks {
-                sink.play();
+                fade.began += paused_at.elapsed();
             }
         }
     }
@@ -525,22 +332,14 @@ impl Session {
         } else {
             (fade.began.elapsed().as_secs_f32() / fade.duration.as_secs_f32()).min(1.0)
         };
-        fade.outgoing.set_volume(if self.props.muted {
-            0.0
-        } else {
-            fade.outgoing_start * (1.0 - progress)
-        });
-        if let Some(incoming) = &self.music {
-            incoming.set_volume(if self.props.muted {
-                0.0
-            } else {
-                self.music_entry_volume * self.props.volume * progress
-            });
+        if let Some((outgoing, level)) = &fade.outgoing {
+            outgoing.set_volume(level * (1.0 - progress));
+        }
+        if let Some(music) = &self.music {
+            music.sink.set_volume(music.volume * progress);
         }
         if progress >= 1.0 {
-            if let Some(fade) = self.fade.take() {
-                fade.outgoing.stop();
-            }
+            self.fade = None;
         }
     }
 }
@@ -690,93 +489,52 @@ fn timeline_ask(
     }
 }
 
+fn output(stream: &mut Option<OutputStream>) -> Result<&OutputStream, AudioFailure> {
+    if stream.is_none() {
+        let opened = OutputStreamBuilder::open_default_stream()
+            .map_err(|error| AudioFailure::unavailable(format!("native audio output unavailable: {error}")))?;
+        *stream = Some(opened);
+    }
+    stream
+        .as_ref()
+        .ok_or_else(|| AudioFailure::unavailable("native audio output unavailable"))
+}
+
+fn player_ask(
+    stream: &mut Option<OutputStream>,
+    player: &mut Player,
+    op: &str,
+    args: &[Value],
+) -> Result<Value, AudioFailure> {
+    let ask = decode_port(op, args)?;
+    let clip = player.clip_for(&ask)?;
+    player.answer(output(stream)?.mixer(), &ask, clip);
+    Ok(Value::Null)
+}
+
 fn run_audio(receiver: Receiver<Command>) {
     let mut stream: Option<OutputStream> = None;
-    let mut sessions: HashMap<u64, Session> = HashMap::new();
-    let mut suspended = false;
+    let mut player = Player::default();
     let mut timeline_mixer: Option<Arc<Mutex<timeline::Mixer>>> = None;
     let mut timeline_sources: HashMap<String, timeline::Pcm> = HashMap::new();
     loop {
         match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(Command::Sync(id, props)) => {
-                if stream.is_none() {
-                    match OutputStreamBuilder::open_default_stream() {
-                        Ok(opened) => stream = Some(opened),
-                        Err(error) => tracing::error!(%error, "native audio output unavailable"),
-                    }
-                }
-                let session = sessions
-                    .entry(id)
-                    .or_insert_with(|| Session::new(props.clone()));
-                if let Some(stream) = &stream {
-                    session.sync(stream, props);
-                    if suspended {
-                        session.pause();
-                    }
+            Ok(Command::HostAsk(op, args, answer)) => {
+                let result = if op == "audio/schedule" || op == "audio/clock" {
+                    output(&mut stream).and_then(|stream| {
+                        timeline_ask(stream, &mut timeline_mixer, &mut timeline_sources, &op, &args)
+                    })
                 } else {
-                    session.props = props;
-                }
-            }
-            Ok(Command::Close(id)) => {
-                sessions.remove(&id);
-            }
-            Ok(Command::Gesture) => {
-                if let Some(stream) = &stream {
-                    for session in sessions.values_mut() {
-                        session.unlock(stream);
-                    }
-                }
-            }
-            Ok(Command::HostAsk(_, op, args, answer)) if op == "audio/schedule" || op == "audio/clock" => {
-                if stream.is_none() {
-                    match OutputStreamBuilder::open_default_stream() {
-                        Ok(opened) => stream = Some(opened),
-                        Err(error) => tracing::error!(%error, "native audio output unavailable"),
-                    }
-                }
-                let result = match &stream {
-                    Some(stream) => timeline_ask(stream, &mut timeline_mixer, &mut timeline_sources, &op, &args),
-                    None => Err(AudioFailure::unavailable("native audio output unavailable")),
+                    player_ask(&mut stream, &mut player, &op, &args)
                 };
                 let _ = answer.send(result);
             }
-            Ok(Command::HostAsk(source_trait, op, args, answer)) => {
-                let result = if let Some(stream) = &stream {
-                    let mut matching: Vec<_> = sessions
-                        .values_mut()
-                        .filter(|session| session.props.source_trait == source_trait)
-                        .collect();
-                    if let [session] = matching.as_mut_slice() {
-                        session.host_ask(stream, &op, &args).map(|()| Value::Null)
-                    } else {
-                        Err(AudioFailure::unavailable(format!(
-                            "audio host ask `{op}` needs one matching session for `{source_trait}`; found {}",
-                            matching.len()
-                        )))
-                    }
-                } else {
-                    Err(AudioFailure::unavailable("native audio output unavailable"))
-                };
-                let _ = answer.send(result);
-            }
-            Ok(Command::Suspend) => {
-                suspended = true;
-                for session in sessions.values_mut() {
-                    session.pause();
-                }
-            }
-            Ok(Command::Resume) => {
-                suspended = false;
-                for session in sessions.values_mut() {
-                    session.resume();
-                }
-            }
+            Ok(Command::Suspend) => player.suspend(),
+            Ok(Command::Resume) => player.resume(),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        for session in sessions.values_mut() {
-            session.tick();
-        }
+        player.tick();
     }
 }
 
@@ -795,15 +553,27 @@ mod tests {
         }
     }
 
-    fn props(seq: f64, music: AudioPlay) -> AudioProps {
-        AudioProps {
-            source_trait: "AudioCue".into(),
-            cue_seq: Some(seq),
-            cue_play: Some(plan("jump", "/assets/jump.wav")),
-            music_play: Some(music),
-            autostart: Vec::new(),
-            muted: false,
-            volume: 0.7,
+    fn answered(op: &str, args: Vec<Value>) -> Result<Value, AudioFailure> {
+        let mut answer = host_ask(op.into(), args);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(result) = answer.try_recv().expect("the audio worker answers") {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("`{op}` was not answered in 10 seconds");
+    }
+
+    #[test]
+    fn a_sound_and_a_track_are_answered_with_no_component_mounted() {
+        let unreadable: Value = serde_json::from_str(
+            r#"{"key":"jump","source":"data:text/plain,hello","volume":0,"loop":false,"poolSize":1,"fadeMs":0}"#,
+        )
+        .unwrap();
+        for op in ["audio/play-sound", "audio/change-music"] {
+            let failure = answered(op, vec![unreadable.clone()]).unwrap_err();
+            assert!(failure.error.contains("base64 body"), "{op}: {}", failure.error);
         }
     }
 
@@ -828,24 +598,80 @@ mod tests {
         assert!(AudioPlay::from_value(Some(&missing)).is_err());
     }
 
+    fn tone() -> Clip {
+        let samples = 8_000u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8_000u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples * 2).to_le_bytes());
+        wav.resize(44 + samples as usize * 2, 0);
+        Decoder::try_from(Cursor::new(wav)).expect("a silent wav decodes")
+    }
+
+    fn track(key: &str, volume: f32, fade_ms: u64) -> AudioPlay {
+        AudioPlay { volume, looping: true, pool_size: 1, fade_ms, ..plan(key, "") }
+    }
+
+    // The mixer below is never connected to a device, so no test is heard.
     #[test]
-    fn a_cue_plays_only_when_cue_seq_moves_after_mount_and_music_only_when_its_plan_changes() {
-        let stop = AudioPlay {
-            fade_ms: 1000,
-            ..plan("", "")
-        };
-        let mounted = props(0.0, stop.clone());
-        assert_eq!(changes(None, &mounted), vec![Played::Music(stop.clone())]);
-        assert!(changes(Some(&mounted), &mounted).is_empty());
-        assert_eq!(
-            changes(Some(&mounted), &props(1.0, stop.clone())),
-            vec![Played::Cue(plan("jump", "/assets/jump.wav"))]
-        );
-        let theme = plan("theme", "/assets/theme.ogg");
-        assert_eq!(
-            changes(Some(&mounted), &props(0.0, theme.clone())),
-            vec![Played::Music(theme)]
-        );
+    fn asking_for_the_playing_track_sets_its_volume_and_another_track_crossfades() {
+        let (output, _heard) = rodio::mixer::mixer(1, 8_000);
+        let mut player = Player::default();
+        player.answer(&output, &PortAsk::ChangeMusic(track("theme", 0.5, 0)), Some(tone()));
+        player.tick();
+        assert!(player.fade.is_none());
+        assert_eq!(player.music.as_ref().unwrap().sink.volume(), 0.5);
+
+        let quieter = PortAsk::ChangeMusic(track("theme", 0.0, 0));
+        assert!(player.clip_for(&quieter).unwrap().is_none());
+        player.answer(&output, &quieter, None);
+        assert!(player.fade.is_none());
+        assert_eq!(player.music.as_ref().unwrap().sink.volume(), 0.0);
+
+        player.answer(&output, &PortAsk::ChangeMusic(track("battle", 0.5, 60_000)), Some(tone()));
+        assert!(player.plays_track("battle"));
+        assert!(player.fade.as_ref().unwrap().outgoing.is_some());
+        player.answer(&output, &PortAsk::StopMusic(0), None);
+        player.tick();
+        assert!(player.music.is_none() && player.fade.is_none());
+    }
+
+    #[test]
+    fn a_sound_overlaps_itself_up_to_its_pool_and_a_loop_is_not_doubled() {
+        let (output, _heard) = rodio::mixer::mixer(1, 8_000);
+        let mut player = Player::default();
+        for _ in 0..5 {
+            player.answer(&output, &PortAsk::PlaySound(plan("swing", "")), Some(tone()));
+            player.answer(&output, &PortAsk::PlaySound(track("wind", 1.0, 0)), Some(tone()));
+        }
+        assert_eq!(player.effects["swing"].len(), 3);
+        assert_eq!(player.effects["wind"].len(), 1);
+        player.answer(&output, &PortAsk::StopSound(Some("wind".into())), None);
+        assert!(!player.effects.contains_key("wind") && player.effects.contains_key("swing"));
+    }
+
+    #[test]
+    fn a_suspended_player_holds_what_it_plays_and_what_is_asked_meanwhile() {
+        let (output, _heard) = rodio::mixer::mixer(1, 8_000);
+        let mut player = Player::default();
+        player.answer(&output, &PortAsk::PlaySound(plan("swing", "")), Some(tone()));
+        player.suspend();
+        player.answer(&output, &PortAsk::ChangeMusic(track("theme", 0.5, 0)), Some(tone()));
+        player.tick();
+        assert!(player.sinks().count() == 2 && player.sinks().all(Sink::is_paused));
+        player.resume();
+        player.tick();
+        assert!(player.sinks().all(|sink| !sink.is_paused()));
+        assert_eq!(player.music.as_ref().unwrap().sink.volume(), 0.5);
     }
 
     #[test]
