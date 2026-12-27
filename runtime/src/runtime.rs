@@ -2562,9 +2562,9 @@ impl Host {
     }
 
     /// Reset state for an entity in `session` (`None`: the program) to initial state
-    pub fn reset_state(&self, session: Option<&str>, trait_name: &str, entity_id: &str) {
+    pub fn reset_state(&self, session: Option<&str>, trait_name: &str, entity_id: &str) -> Result<(), KernelError> {
         let turn = self.kernel.host_turn(session);
-        turn.reset_state(trait_name, Some(entity_id));
+        turn.reset_state(trait_name, Some(entity_id))
     }
 }
 
