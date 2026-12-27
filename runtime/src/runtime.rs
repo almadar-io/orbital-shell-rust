@@ -784,7 +784,7 @@ impl Default for HostConfig {
 
 impl From<HostConfig> for KernelConfig {
     fn from(config: HostConfig) -> Self {
-        let mut kernel = KernelConfig::for_role(config.role);
+        let mut kernel = KernelConfig::for_role(config.role, orbital_core::runtime::config::HostScheduler::Threads);
         kernel.environment = RuntimeEnvironment::Server;
         // A Server-env kernel never delegates (persist/fetch/call-service
         // execute locally) — only a client-role kernel is configured with
@@ -3372,6 +3372,12 @@ mod tests {
     }
 
     #[test]
+    fn the_rust_server_states_the_scheduler_threads_it_runs_on() {
+        let host = Host::with_config(Arc::new(super::super::store::DriverAdapter::memory()), HostConfig::default());
+        assert_eq!(host.kernel().config().scheduler, orbital_core::runtime::config::HostScheduler::Threads);
+    }
+
+    #[test]
     fn a_split_hosts_kernel_is_told_the_other_half_runs_elsewhere() {
         let config = HostConfig { halves: ProgramHalves::Split, ..HostConfig::default() };
         let host = Host::with_config(Arc::new(super::super::store::DriverAdapter::memory()), config);
@@ -3646,7 +3652,7 @@ mod tests {
 
     /// The same two dispatches on a kernel no host serves owners for: each run in place.
     fn keyed_guest_unserved() -> Vec<Vec<(String, String, String)>> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(orbital_core::runtime::entity_source::InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(orbital_core::runtime::entity_source::InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::new(orbital_core::runtime::config::HostScheduler::CallingThread));
         kernel.register_schema(keyed_guest_program()).unwrap();
         vec![
             executed_steps(&posted(&kernel, "Sender", None, "SEND_TOUCH", key_payload("g1"))),
@@ -3691,7 +3697,7 @@ mod tests {
     fn keyed_guest_steps_unserved() -> Vec<Vec<(String, String, String)>> {
         use orbital_core::runtime::os_host::completion::OsCompletionSink as _;
         let rows = Arc::new(orbital_core::runtime::entity_source::InMemoryEntityCache::new());
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&rows) as Arc<dyn EntitySource>, KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&rows) as Arc<dyn EntitySource>, KernelConfig::new(orbital_core::runtime::config::HostScheduler::CallingThread));
         kernel.register_schema(keyed_guest_program()).unwrap();
         // A bare kernel asks its host for the rows its steps read: answered from the same store on the calling thread.
         let done = Arc::new(|_: &_, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, orbital_core::runtime::resumable::DispatchError>| {});
@@ -5004,7 +5010,7 @@ mod tests {
     fn the_embedded_servers_tick_pass_selects_what_the_native_hosts_does() {
         let host = Host::new(Arc::new(DriverAdapter::memory())).shared();
         host.register_schema(ticking_program()).unwrap();
-        let server = orbital_core::embed::EmbeddedServer::new(ticking_program()).unwrap();
+        let server = orbital_core::embed::EmbeddedServer::new(ticking_program(), orbital_core::runtime::config::HostScheduler::CallingThread).unwrap();
         let due = |now: u64| -> Vec<(String, String)> { server.tick_pass(now).into_iter().flat_map(|(_, fired)| fired).map(|f| (f.trait_name, f.tick)).collect() };
         for now in [0, 400] {
             assert!(fired_at(&host, now).is_empty() && due(now).is_empty(), "now {now}");

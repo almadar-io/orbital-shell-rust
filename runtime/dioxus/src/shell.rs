@@ -38,7 +38,7 @@ pub fn mount_schema(
     lazy: Option<Arc<dyn LazySource>>,
     keep: Option<Arc<dyn PortKeeper>>,
 ) -> Result<(usize, usize), String> {
-    let server = KernelBridge::new(schema.clone()).map_err(|e| format!("server bridge: {e}"))?;
+    let server = KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread).map_err(|e| format!("server bridge: {e}"))?;
     Ok(mount_circuit(client_circuit(schema, Arc::new(server), lazy, keep, ProgramHalves::Whole)))
 }
 
@@ -61,7 +61,7 @@ fn client_circuit(
     keep: Option<Arc<dyn PortKeeper>>,
     halves: ProgramHalves,
 ) -> ClientCore {
-    let core = ClientCore::reading(schema, Some(bridge), lazy, halves);
+    let core = ClientCore::reading(schema, Some(bridge), lazy, halves, orbital_core::runtime::config::HostScheduler::CallingThread);
     match keep {
         Some(keeper) => core.keeping(keeper),
         None => core,

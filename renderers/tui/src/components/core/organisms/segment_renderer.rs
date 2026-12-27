@@ -34,7 +34,7 @@ impl PatternRenderer for SegmentRendererRenderer {
         use ratatui::widgets::{Block, Borders, Paragraph};
         let segments = get_array(props, "segments");
         let mut lines: Vec<Line> = Vec::new();
-        for seg in segments.iter().take(8) {
+        for seg in segments.iter() {
             let seg_type = get_string_or(seg, "type", "");
             let content = {
                 let c = get_string_or(seg, "content", "");
@@ -50,12 +50,7 @@ impl PatternRenderer for SegmentRendererRenderer {
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
             );
-            let text_span = Span::raw(if content.len() > 60 {
-                format!("{}…", &content[..60])
-            } else {
-                content
-            });
-            lines.push(Line::from(vec![label, text_span]));
+            lines.push(Line::from(vec![label, Span::raw(content)]));
         }
         if lines.is_empty() {
             lines.push(Line::from("No segments"));

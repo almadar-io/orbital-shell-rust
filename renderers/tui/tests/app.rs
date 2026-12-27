@@ -26,7 +26,7 @@ fn app(orbitals: Vec<serde_json::Value>) -> TuiApp {
         serde_json::json!({ "name": "t", "typeContractVersion": 1, "orbitals": orbitals }),
     )
     .unwrap();
-    let bridge: Arc<dyn ServerBridge> = Arc::new(KernelBridge::new(schema.clone()).unwrap());
+    let bridge: Arc<dyn ServerBridge> = Arc::new(KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread).unwrap());
     let app = TuiApp::new(schema, Some(bridge), Vec::new()).unwrap();
     assert_eq!(app.core().status_message, None, "the kernel runs the test's program");
     app
@@ -77,7 +77,7 @@ fn a_landed_answer_makes_the_terminal_loops_next_round_drain_it() {
         orbital("Notes", &serde_json::json!({ "type": "typography", "content": "ready" }))
     ] }))
     .unwrap();
-    let bridge = Arc::new(Landing { inner: KernelBridge::new(schema.clone()).unwrap(), told: Default::default(), settled: Default::default() });
+    let bridge = Arc::new(Landing { inner: KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread).unwrap(), told: Default::default(), settled: Default::default() });
     let mut app = TuiApp::new(schema, Some(bridge.clone()), Vec::new()).unwrap();
     let drains = || bridge.settled.load(std::sync::atomic::Ordering::SeqCst);
     let mounted = drains();
@@ -473,12 +473,12 @@ mod rows_by_reference {
 
     fn app() -> TuiApp {
         let schema = schema();
-        let server = KernelBridge::new(schema.clone()).unwrap();
+        let server = KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread).unwrap();
         server
             .seed("Ticket", vec![row("t1", "alpha-row", "u1")])
             .unwrap();
         let bridge: Arc<dyn ServerBridge> = Arc::new(server);
-        let core = ClientCore::new(schema, Some(bridge));
+        let core = ClientCore::new(schema, Some(bridge), orbital_core::runtime::config::HostScheduler::CallingThread);
         core.kernel()
             .unwrap()
             .seed(
@@ -1183,4 +1183,45 @@ fn the_terminal_pattern_table_paints_exactly_what_its_registry_draws() {
     let registry = PatternRegistry::new();
     let drawn: Vec<&str> = registry.coverage().into_iter().filter(|name| installed.iter().any(|p| p == name)).collect();
     assert_eq!(painted, drawn);
+}
+
+#[test]
+fn a_chart_paints_every_row_the_area_holds() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let data: Vec<serde_json::Value> = (1..=12).map(|i| serde_json::json!({ "label": format!("row{i}"), "value": i })).collect();
+    let mut app = app(vec![orbital("Sales", &serde_json::json!({ "type": "chart", "title": "Sales", "data": data }))]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 50)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let painted: String = terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect();
+    assert!(painted.contains("row12"), "the last row is painted: {painted}");
+}
+
+fn painted_text(pattern: serde_json::Value) -> String {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    let mut app = app(vec![orbital("Shown", &pattern)]);
+    let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
+}
+
+#[test]
+fn a_long_program_paints_whole_under_its_run_button() {
+    let code: Vec<String> = (1..=30).map(|i| format!("line{i};")).collect();
+    let painted = painted_text(serde_json::json!({ "type": "code-runner-panel", "code": code.join("\n"), "runnable": true }));
+    assert!(painted.contains("Run]") && painted.contains("line30;"), "{painted}");
+}
+
+#[test]
+fn a_long_segment_in_a_multibyte_script_paints_without_a_cut() {
+    let content = format!("{}END", "é".repeat(61));
+    let painted = painted_text(serde_json::json!({ "type": "segment-renderer", "segments": [{ "type": "text", "content": content }] }));
+    assert!(painted.contains("END"), "{painted}");
+}
+
+#[test]
+fn a_long_diagram_title_paints_whole() {
+    let painted = painted_text(serde_json::json!({ "type": "scaled-diagram", "title": "ééééééééééééEND" }));
+    assert!(painted.contains("END"), "{painted}");
 }

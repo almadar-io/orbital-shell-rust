@@ -54,7 +54,7 @@ impl PatternRenderer for JazariStateMachineRenderer {
         if let Some(s) = schema {
             let traits = get_array(s, "traits");
             if let Some(tr) = traits.get(trait_idx) {
-                for st in get_array(tr, "states").iter().take(8) {
+                for st in get_array(tr, "states").iter() {
                     let name = get_string_or(st, "name", &get_string_or(st, "id", "?"));
                     lines.push(Line::from(format!("  ◉ {}", name)));
                 }

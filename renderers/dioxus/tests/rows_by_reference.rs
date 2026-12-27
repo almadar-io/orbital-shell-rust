@@ -48,10 +48,10 @@ fn seed_client(core: &ClientCore, rows: Vec<Value>) {
 
 fn mount() {
     let schema = schema();
-    let server = KernelBridge::new(schema.clone()).unwrap();
+    let server = KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread).unwrap();
     server.seed("Ticket", vec![row("t1", "alpha-row", "u1")]).unwrap();
     let bridge: Arc<dyn ServerBridge> = Arc::new(server);
-    let core = ClientCore::new(schema, Some(bridge));
+    let core = ClientCore::new(schema, Some(bridge), orbital_core::runtime::config::HostScheduler::CallingThread);
     seed_client(
         &core,
         vec![

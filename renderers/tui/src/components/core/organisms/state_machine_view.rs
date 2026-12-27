@@ -58,7 +58,7 @@ impl PatternRenderer for StateMachineViewRenderer {
                 nodes.len(),
                 edges.len()
             )));
-            for node in nodes.iter().take(6) {
+            for node in nodes.iter() {
                 let label = get_string_or(node, "label", &get_string_or(node, "id", "?"));
                 let active = get_bool_or(node, "active", false);
                 let mark = if active { "●" } else { "○" };

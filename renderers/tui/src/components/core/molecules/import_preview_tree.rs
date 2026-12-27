@@ -38,7 +38,7 @@ impl PatternRenderer for ImportPreviewTreeRenderer {
             units.len(),
             skipped.len()
         ))];
-        for unit in units.iter().take(12) {
+        for unit in units.iter() {
             let title = unit
                 .as_object()
                 .and_then(|o| o.get("fields"))

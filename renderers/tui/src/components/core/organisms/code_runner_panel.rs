@@ -40,22 +40,18 @@ impl PatternRenderer for CodeRunnerPanelRenderer {
         } else {
             language.clone()
         };
-        let mut lines: Vec<Line> = code
-            .lines()
-            .take(10)
-            .map(|l| Line::from(l.to_string()))
-            .collect();
-        if code.lines().count() > 10 {
-            lines.push(Line::from("..."));
-        }
-        if runnable {
-            lines.push(Line::from(Span::styled(
+        let run = runnable.then(|| {
+            Line::from(Span::styled(
                 "[▶ Run]",
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
-            )));
-        }
+            ))
+        });
+        let lines: Vec<Line> = run
+            .into_iter()
+            .chain(code.lines().map(|l| Line::from(l.to_string())))
+            .collect();
         frame.render_widget(
             Paragraph::new(Text::from(lines)).block(
                 Block::default()

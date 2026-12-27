@@ -40,7 +40,7 @@ impl PatternRenderer for MapViewRenderer {
             Line::from(format!("Map  {:.4},{:.4}  z{:.0}", lat, lng, zoom))
                 .style(Style::default().fg(Color::Green)),
         ];
-        for m in markers.iter().take(6) {
+        for m in markers.iter() {
             let label = get_string_or(m, "label", "?");
             let mlat = get_number_or(m, "lat", 0.0);
             let mlng = get_number_or(m, "lng", 0.0);

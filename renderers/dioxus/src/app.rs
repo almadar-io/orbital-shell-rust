@@ -1709,7 +1709,7 @@ mod tests {
             }]
         });
         let schema = orbital_core::schema::parse_schema(&program.to_string()).expect("the program parses");
-        let mut core = crate::client_core::ClientCore::new(schema, None);
+        let mut core = crate::client_core::ClientCore::new(schema, None, orbital_core::runtime::config::HostScheduler::CallingThread);
         core.start(Some("/vault"));
         core.run_blocking();
         core

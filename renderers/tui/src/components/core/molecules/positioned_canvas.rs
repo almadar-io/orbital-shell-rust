@@ -40,7 +40,7 @@ impl PatternRenderer for PositionedCanvasRenderer {
             h,
             items.len()
         ))];
-        for item in items.iter().take(6) {
+        for item in items.iter() {
             let label = get_string_or(item, "label", &get_string_or(item, "id", "?"));
             let x = get_number_or(item, "x", 0.0) as i64;
             let y = get_number_or(item, "y", 0.0) as i64;

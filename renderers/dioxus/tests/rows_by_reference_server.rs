@@ -44,7 +44,7 @@ fn row(id: &str, title: &str, owner: &str) -> Value {
 
 /// A server holding three tickets, one of them (u2's) hidden by the entity's read policy.
 fn server() -> KernelBridge {
-    let server = KernelBridge::new(schema()).unwrap();
+    let server = KernelBridge::new(schema(), orbital_core::runtime::config::HostScheduler::CallingThread).unwrap();
     server.seed(
         "Ticket",
         vec![

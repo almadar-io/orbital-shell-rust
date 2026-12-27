@@ -49,7 +49,7 @@ impl PatternRenderer for ChartRenderer {
             .map(|r| get_number_or(r, "value", 0.0))
             .fold(1e-9_f64, f64::max);
         let mut lines = vec![Line::from(format!("📊 {}", title))];
-        for r in rows.iter().take(8) {
+        for r in rows.iter() {
             let label = get_string_or(r, "label", "");
             let value = get_number_or(r, "value", 0.0);
             let filled = ((value / max) * 16.0).round().clamp(0.0, 16.0) as usize;

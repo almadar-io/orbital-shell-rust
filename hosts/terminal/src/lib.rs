@@ -30,7 +30,7 @@ pub fn run_with_renderers(
 ) -> anyhow::Result<()> {
     let schema = orbital_core::schema::parse_schema_file(schema_path)?;
     let (bridge, halves) = bridge(&schema, server_url)?;
-    let core = ClientCore::reading(schema, Some(bridge), None, halves);
+    let core = ClientCore::reading(schema, Some(bridge), None, halves, orbital_core::runtime::config::HostScheduler::CallingThread);
     let mut app = TuiApp::with_core(core, renderers);
 
     setup_terminal()?;
@@ -84,7 +84,7 @@ fn bridge(
     Ok(match server_url {
         Some(url) => (Arc::new(SyncServerBridge::new(url)), ProgramHalves::Split),
         None => {
-            let kernel = KernelBridge::new(schema.clone())
+            let kernel = KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread)
                 .map_err(|e| anyhow::anyhow!("kernel bridge: {e}"))?;
             (Arc::new(kernel), ProgramHalves::Whole)
         }
@@ -99,7 +99,7 @@ impl TuiApp {
         renderers: Vec<Box<dyn PatternRenderer>>,
     ) -> anyhow::Result<Self> {
         info!(schema = %schema.name, "Creating TUI app");
-        let core = ClientCore::reading(schema, bridge, None, ProgramHalves::Whole);
+        let core = ClientCore::reading(schema, bridge, None, ProgramHalves::Whole, orbital_core::runtime::config::HostScheduler::CallingThread);
         Ok(Self::with_core(core, renderers))
     }
 }

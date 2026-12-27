@@ -38,7 +38,7 @@ impl PatternRenderer for GraphViewRenderer {
             nodes.len(),
             edges.len()
         ))];
-        for node in nodes.iter().take(8) {
+        for node in nodes.iter() {
             lines.push(Line::from(format!(
                 "  • {}",
                 get_string_or(node, "label", &get_string_or(node, "id", "?"))

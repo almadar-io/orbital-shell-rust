@@ -34,10 +34,10 @@ impl PatternRenderer for SubagentTracePanelRenderer {
         let activities = get_array(props, "coordinatorActivities");
         let messages = get_array(props, "coordinatorMessages");
         let mut lines = vec![Line::from("Subagent Trace")];
-        for a in activities.iter().take(6) {
+        for a in activities.iter() {
             lines.push(Line::from(format!("  * {}", format_value(a))));
         }
-        for m in messages.iter().take(4) {
+        for m in messages.iter() {
             lines.push(Line::from(format!("  > {}", format_value(m))));
         }
         frame.render_widget(
