@@ -1865,7 +1865,7 @@ impl Host {
             Err(refused) => {
                 let place = orbital_core::RequestPlace::stated(|key| options.get(key).map(orbital_core::json_value::value_to_json));
                 if let Some((client, place)) = place {
-                    self.kernel.refused_at_the_door(&client, &place);
+                    self.kernel.answered_at_the_door(&client, &place);
                 }
                 return then(host, Err(refused));
             }
@@ -7285,6 +7285,7 @@ mod tests {
     /// program's own HTTP door by a keyed dispatch into the program itself, as `std-http-dispatch` does.
     fn saying_program() -> serde_json::Value {
         let routes = serde_json::json!({ "success": "ANSWERED", "failure": "REFUSED" });
+        let glance = serde_json::json!({ "wire": true, "client": true, "orbital": "Desk", "targetTrait": "", "entityId": "", "route": "", "traits": null, "mount": [], "unmount": [], "framesSince": null, "clientId": "ana", "sight": "@payload.sight", "order": "@payload.order", "key": "@payload.sight", "emit": routes });
         serde_json::json!({
             "name": "Say", "typeContractVersion": 1, "orbitals": [{
                 "name": "Desk",
@@ -7299,8 +7300,10 @@ mod tests {
                 "name": "Http", "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "entity": { "name": "Answers", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "answered", "type": "number", "default": 0 }, { "name": "refused", "type": "string", "default": "" }] },
                 "traits": [{ "name": "Door", "linkedEntity": "Answers", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
-                    "events": [{ "key": "ASKED", "name": "Asked" }, { "key": "ANSWERED", "name": "Answered" }, { "key": "REFUSED", "name": "Refused" }],
+                    "events": [{ "key": "ASKED", "name": "Asked" }, { "key": "GLANCED", "name": "Glanced" }, { "key": "ANSWERED", "name": "Answered" }, { "key": "REFUSED", "name": "Refused" }],
                     "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GLANCED", "effects": [["program/dispatch", "Desk..", {},
+                            glance]] },
                         { "from": "idle", "to": "idle", "event": "ASKED", "effects": [["program/dispatch", "Desk.Log.SAY", { "word": "@payload.word" },
                             { "wire": true, "client": true, "orbital": "Desk", "event": "SAY", "targetTrait": "Log", "clientId": "ana", "order": "@payload.order", "key": "@payload.word", "emit": routes }]] },
                         { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answered", ["+", "@entity.answered", 1]]] },
@@ -7553,6 +7556,38 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(said(&host, "ana"), (2..=last).map(|number| number.to_string()).collect::<String>());
+    }
+
+    /// `ana`'s page says `sight` through the program's own HTTP door, as `std-http-dispatch` passes it on.
+    fn page_says_through_the_door(host: &Arc<Host>, sight: &str, number: u64) {
+        let answers = || serde_json::to_value(&host.kernel.host_turn(Some("door")).snapshot_trait("Door", Some("default")).entity).unwrap();
+        let before = answers()["answered"].as_u64().unwrap_or_default();
+        let payload: Value = serde_json::from_value(serde_json::json!({ "sight": sight, "order": { "by": "k", "number": number, "floor": number } })).unwrap();
+        host.dispatch(Some("door"), "Door", "default", "GLANCED", payload).expect("the door asks");
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while answers()["answered"].as_u64().unwrap_or_default() == before {
+            assert!(std::time::Instant::now() < give_up && answers()["refused"].as_str().unwrap_or_default().is_empty(), "{}", answers());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_pages_word_reaches_its_session_through_the_programs_own_http_door() {
+        for (last_word, kept) in [("hidden", true), ("visible", true), ("closing", false)] {
+            let host = saying_host();
+            host.kernel.set_unconnected_session_expiry(Some(std::time::Duration::from_secs(3600)));
+            mount_session(&host, "door");
+            assert_eq!(told(&mount_numbered(&host, "ana", "k", 1, 1)), None);
+            assert_eq!(told(&say(&host, "ana", "k", 2, 2)), None);
+            let stream = open_client_stream(&host, "ana");
+            page_says_through_the_door(&host, "hidden", 3);
+            drop(stream);
+            if last_word != "hidden" {
+                page_says_through_the_door(&host, last_word, 4);
+            }
+            owner_work_drained(&host);
+            assert_eq!(host.kernel.frame_sessions().contains(&"ana".to_string()), kept, "{last_word}");
+        }
     }
 
     #[test]
