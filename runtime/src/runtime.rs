@@ -7625,7 +7625,7 @@ mod tests {
         if lolo {
             guest.drive_by_lolo().unwrap();
         }
-        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, site: Some(site.clone()) };
+        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, record: None, site: Some(site.clone()) };
         let _ = host.sink.begin_dispatch().answer(&|_: &orbital_core::runtime::resumable::IoRequest| orbital_core::runtime::resumable::IoAnswer::ServiceDeferred, &call);
         host.sink.complete(&site, "k1", Ok(Value::Null));
         // A completion is a message to its owner on either kernel (P-058 W19b A3): read what it did once that work drained.
@@ -7666,7 +7666,7 @@ mod tests {
             emit: orbital_core::runtime::resumable::CallRoutes { success: Some("DONE".to_string()), ..Default::default() },
         };
         let key = format!("k-{}", host.leg_count.fetch_add(1, Ordering::SeqCst));
-        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.clone()), caller: None, site: Some(site.clone()) };
+        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.clone()), caller: None, record: None, site: Some(site.clone()) };
         let _ = host.sink.begin_dispatch_as(Some(session), lineage, Some(Arc::from(session))).answer(&|_: &orbital_core::runtime::resumable::IoRequest| orbital_core::runtime::resumable::IoAnswer::ServiceDeferred, &call);
         host.sink.complete(&site, &key, Ok(Value::Null));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -8157,7 +8157,7 @@ mod tests {
             entity_id: orbital_core::RUNTIME_SINGLETON.to_string(),
             emit: orbital_core::runtime::resumable::CallRoutes { success: Some("INIT".to_string()), ..Default::default() },
         };
-        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, site: Some(site.clone()) };
+        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, record: None, site: Some(site.clone()) };
         let _ = host.sink.begin_dispatch().answer(&|_: &orbital_core::runtime::resumable::IoRequest| orbital_core::runtime::resumable::IoAnswer::ServiceDeferred, &call);
         host.sink.complete(&site, "k1", Ok(Value::Null));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -8215,7 +8215,7 @@ mod tests {
             emit: orbital_core::runtime::resumable::CallRoutes { success: Some("STORE".to_string()), ..Default::default() },
         };
         guest.drive_by_lolo().unwrap();
-        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, site: Some(site.clone()) };
+        let call = orbital_core::runtime::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("k1".into()), caller: None, record: None, site: Some(site.clone()) };
         let _ = host.sink.begin_dispatch().answer(&|_: &orbital_core::runtime::resumable::IoRequest| orbital_core::runtime::resumable::IoAnswer::ServiceDeferred, &call);
         host.sink.complete(&site, "k1", Ok(Value::Null));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
