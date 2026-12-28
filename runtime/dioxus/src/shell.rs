@@ -88,9 +88,22 @@ pub fn mount_remote(
             core,
             registry,
             remote: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            kv: Default::default(),
         })
     });
     Ok((orbital_count, trait_count))
+}
+
+/// Keep the mounted program's `kv/` stores under `folder`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn keep_stores_in(folder: &std::path::Path) -> Result<(), String> {
+    APP.with(|cell| {
+        let mut app = cell.borrow_mut();
+        let state = app.as_mut().ok_or("app not mounted")?;
+        state.kv = orbital_core::runtime::kv_host::KvStores::of_program(folder, &state.core.schema);
+        Ok(())
+    })
 }
 
 /// Mount a circuit the caller already wired. A core built with a client-role kernel
@@ -116,6 +129,8 @@ pub fn mount_circuit(mut core: ClientCore) -> (usize, usize) {
             core,
             registry,
             remote: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            kv: Default::default(),
         });
     });
     (orbital_count, trait_count)

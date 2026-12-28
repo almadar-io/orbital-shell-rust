@@ -257,3 +257,103 @@ fn the_windows_keys_reach_the_canvas_that_declares_them() {
     assert!(!route_canvas_key(&key(Code::Space, Pressed), false), "control: the canvas is gone");
     assert!(sent().is_empty());
 }
+
+/// A client trait's page that shows what it kept: SAVE keeps "loud"; `granted` is its `kv` grant.
+fn keeper_program(granted: bool) -> OrbitalSchema {
+    let shows = |text: &str| serde_json::json!(["render-ui", "main", { "type": "typography", "content": text }]);
+    let get = serde_json::json!(["kv/get", "settings", "sound", { "emit": { "success": "READ", "failure": "LOST" } }]);
+    let put = serde_json::json!(["kv/put", "settings", "sound", "loud", { "emit": { "success": "KEPT", "failure": "LOST" } }]);
+    let event = |key: &str| serde_json::json!({ "key": key, "name": key, "payloadSchema": [{ "name": "value", "type": "object" }, { "name": "key", "type": "string" }] });
+    let arm = |on: &str, effects: serde_json::Value| serde_json::json!({ "from": "idle", "to": "idle", "event": on, "effects": effects });
+    let grants = if granted { serde_json::json!({ "kv": { "settings": ["read", "write"] } }) } else { serde_json::json!({}) };
+    serde_json::from_value(serde_json::json!({
+        "name": "keeper",
+        "typeContractVersion": 1,
+        "locales": ["en"],
+        "orbitals": [{
+            "name": "Main",
+            "osGrants": grants,
+            "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "View", "linkedEntity": "Row", "dispatch": "client", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "INIT", "name": "Init" }, { "key": "SAVE", "name": "Save" }, event("READ"), event("KEPT"),
+                    { "key": "LOST", "name": "Lost", "payloadSchema": [{ "name": "error", "type": "string" }] }],
+                "transitions": [
+                    arm("INIT", serde_json::json!([shows("asking"), get])),
+                    arm("SAVE", serde_json::json!([put])),
+                    arm("READ", serde_json::json!([["if", "@payload.value.found", shows("found it"), shows("nothing kept")]])),
+                    arm("KEPT", serde_json::json!([shows("kept it")])),
+                    arm("LOST", serde_json::json!([["render-ui", "main", { "type": "typography", "content": ["str/concat", "refused: ", "@payload.error"] }]]))
+                ]
+            } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// One start of the keeper's window over `folder`, both its halves in this process as `orb-desktop` runs them: the page
+/// once it shows `first`, and after SAVE once it shows `saved`.
+fn started(granted: bool, folder: Option<&Path>, first: &str, saved: Option<&str>) {
+    use orbital_client_dioxus::{app, shell};
+    let env = std::env::vars().collect();
+    let (client, host) = orbital_shell_rust::host::in_process::both_halves(keeper_program(granted), Path::new("keeper.orb"), None, &env).unwrap();
+    shell::mount_remote(client, host, None, None).unwrap();
+    if let Some(folder) = folder {
+        shell::keep_stores_in(folder).unwrap();
+    }
+    let mut page = dioxus_core::VirtualDom::new(app::App);
+    page.rebuild_in_place();
+    let shows = |page: &mut dioxus_core::VirtualDom, text: &str| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            page.in_runtime(app::drive_remote_frame);
+            page.process_events();
+            page.render_immediate_to_vec();
+            let shown = shell::snapshot_json().unwrap();
+            if shown.contains(text) {
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "{text:?} never showed: {shown}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    shows(&mut page, first);
+    if let Some(saved) = saved {
+        let pressed = shell::with_core(|core| {
+            let posted = core.post_control("SAVE", Some("View"), orbital_core::Value::Null);
+            core.run_blocking();
+            posted.is_some()
+        });
+        assert_eq!(pressed, Ok(true));
+        page.in_runtime(app::poke_rerender);
+        shows(&mut page, saved);
+    }
+    shell::unmount();
+}
+
+fn state_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("orb-desktop-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn a_window_finds_at_its_next_start_what_the_program_kept() {
+    let dir = state_dir("kept");
+    started(true, Some(&dir), "nothing kept", Some("kept it"));
+    started(true, Some(&dir), "found it", None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn control_a_store_the_program_is_not_granted_is_refused_and_writes_nothing() {
+    let dir = state_dir("ungranted");
+    started(false, Some(&dir), "no kv grant covers read", Some("no kv grant covers write"));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn control_a_window_with_no_state_folder_refuses_aloud() {
+    started(true, None, "no kv namespace is configured", None);
+}

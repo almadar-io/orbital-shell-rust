@@ -7,7 +7,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **Codes:** new gaps use this repo's prefix `G-ORBITAL-SHELL-RUST-`. Take the "Next code" below, then bump it in the same edit. Codes are never reused or renamed.
 - **Close by deleting.** Remove the entry in the same commit as the fix.
 
-Next code: `G-ORBITAL-SHELL-RUST-108`
+Next code: `G-ORBITAL-SHELL-RUST-109`
 
 - **G-ORBITAL-SHELL-RUST-104** [mechanical] — Long content in the TUI is clipped with no way to reach it: the code panel and the chart draw with no scroll (`renderers/tui/src/components/core/organisms/code_runner_panel.rs`, `molecules/chart.rs`), as do the other lists whose shell cuts were removed, so a person cannot tell there is more. Owner: orbital-shell-rust TUI. Needs a scroll or a page declared by the program, never a shell cut. Prevention rung: (3) a TUI render test with content taller than the area.
   Pillar: none. Severity: medium.
@@ -58,6 +58,7 @@ Next code: `G-ORBITAL-SHELL-RUST-108`
   Validate-preventable: no.
   2026-12-23 sweep: stale suspect, to confirm before work: runtime.rs:1072 write now refuses without write_where; no find/update/read.
 
+- **G-ORBITAL-SHELL-RUST-108** [mechanical] — The generated desktop and game clients (`src/codegen/desktop.rs`, `src/codegen/game.rs`) mount through their own copy of the window's start (`shell::mount` and `native::open_window`) instead of `native::start_server`, so a generated client names no state folder: its `kv/` asks are refused and the viewer's language and identity are not kept. `orb-desktop` had the same copy until 2026-12-28 (P-101). Symptom: read in the code, not run. Fix: both templates call `native::start_server`. Prevention: the codegen test asserts the one start call. Severity: medium. Root cause: one-off. Pillar: 3. Evidence: latent. Validate-preventable: no.
 - **G-ORBITAL-SHELL-RUST-107** [mechanical] — `a_split_scene_is_the_whole_conversion_and_shares_every_drawable_the_kernel_kept` (renderers/dioxus/src/game.rs) fails at its last control: a drawable equal to the one before but in a new allocation is answered with the earlier conversion, where the control wants a new one. Either the scene memo now matches equal values, which draws the same picture and makes the control out of date, or it matches too much; not looked into. orbital-client-dioxus with orbital-canvas (`KernelSceneMemo`). Reproduce: `cargo test -p orbital-client-dioxus --lib --features native-audio game::` (red twice on 2026-12-28, 18 of 19 pass). The renderer's drawing tests compile only with its native feature, so no usual run reaches them. Prevention rung: none (a test no usual run reaches). Pillar: none. Severity: low.
   Root cause: one-off.
   Evidence: finding.

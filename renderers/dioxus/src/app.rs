@@ -144,6 +144,9 @@ pub struct AppState {
     pub registry: DioxusPatternRegistry,
     /// Whether this mount delegates server legs over HTTP.
     pub remote: bool,
+    /// What answers the kernel's `kv/` asks; unnamed (every ask refused) until the host says where they are kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub kv: orbital_core::runtime::kv_host::KvStores,
 }
 
 std::thread_local! {
@@ -610,6 +613,9 @@ fn clipboard_answer(op: &str, args: &[Value]) -> Result<Value, HostAskFailure> {
 enum HostAskRoute {
     Relay,
     OnTheSpot,
+    /// The kernel's own store answerer, over the folder this host keeps the program's state in.
+    #[cfg(not(target_arch = "wasm32"))]
+    Kv,
     #[cfg(feature = "native-audio")]
     Audio,
     #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
@@ -631,6 +637,8 @@ fn route_of(op: &str) -> HostAskRoute {
     match op {
         "program/host-ask" => HostAskRoute::Relay,
         "host/ask" | "browser/read-file" => HostAskRoute::OnTheSpot,
+        #[cfg(not(target_arch = "wasm32"))]
+        _ if op.starts_with("kv/") => HostAskRoute::Kv,
         #[cfg(feature = "native-audio")]
         _ if op.starts_with("audio/") => HostAskRoute::Audio,
         #[cfg(all(feature = "native-http", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
@@ -685,6 +693,16 @@ fn relay_answer(op: &str, inner: Option<Result<Value, HostAskFailure>>) -> Resul
     Ok(orbital_core::client::helpers::from_json(serde_json::json!({ "answer": text })))
 }
 
+#[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
+fn kv_answer(op: &str, args: &[Value]) -> HostAnswer {
+    let asked = orbital_core::runtime::os::OsOp::from_name(op).ok_or_else(|| unanswered(op))?;
+    APP.with(|cell| {
+        let app = cell.borrow();
+        let state = app.as_ref().ok_or_else(|| HostAskFailure { kind: "unavailable", error: format!("{op}: no program is mounted") })?;
+        state.kv.answer_host_ask(asked, args).map_err(|e| HostAskFailure { kind: e.kind.failure().as_str(), error: e.message })
+    })
+}
+
 /// `program/host-ask`: the inner ask goes through this host's own answer path, unchanged; its answer settles the outer
 /// ask as `{ answer }`. An op this host has no route for is `unprovided`.
 #[cfg(all(any(feature = "native-audio", feature = "native-http"), not(target_arch = "wasm32")))]
@@ -693,7 +711,8 @@ fn relay_host_ask(ask: Reply, version: Signal<u32>) {
         Ok(inner) => inner,
         Err(error) => return answer_host_ask(ask, Err(error), version),
     };
-    if route_of(&op) == HostAskRoute::Unanswered {
+    // A relayed `kv/` ask has passed no kv grant of this program.
+    if matches!(route_of(&op), HostAskRoute::Unanswered | HostAskRoute::Kv) {
         return answer_host_ask(ask, relay_answer(&op, None), version);
     }
     let Reply { ask, .. } = ask;
@@ -709,6 +728,10 @@ fn dispatch_host_ask(ask: Reply, version: Signal<u32>) {
         HostAskRoute::Relay => relay_host_ask(ask, version),
         HostAskRoute::OnTheSpot => {
             let result = answer_on_the_spot(&ask.op, &ask.args).unwrap_or_else(|| Err(unanswered(&ask.op)));
+            answer_host_ask(ask, result, version);
+        }
+        HostAskRoute::Kv => {
+            let result = kv_answer(&ask.op, &ask.args);
             answer_host_ask(ask, result, version);
         }
         #[cfg(feature = "native-audio")]

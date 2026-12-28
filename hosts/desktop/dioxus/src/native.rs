@@ -91,16 +91,44 @@ pub fn register_bundled_files(list: &str, read: impl Fn(&str) -> Result<Vec<u8>,
     Ok(bundled.files.len())
 }
 
-/// What a restarted app reads the viewer's identity and locale from. Where the OS keychain is built in (desktop with
-/// `native-sign-in`) the identity lives there and `<home>/.almadar/native/<program>/kept.json` holds only the locale;
-/// elsewhere that file holds the locale too and no identity is kept, so the viewer signs in again after a restart.
-fn kept_keeper(program: &str) -> Option<std::sync::Arc<dyn orbital_core::client::client_kernel::PortKeeper>> {
-    let home = std::env::var_os("HOME")?;
+static STATE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Name the folder every program's kept state is under, before the mount; a host that names none uses
+/// `<home>/.almadar/native`.
+pub fn keep_state_under(root: std::path::PathBuf) {
+    if STATE_ROOT.set(root).is_err() {
+        tracing::error!(target: shell::NS, "the state folder is already named");
+    }
+}
+
+/// The folder `program` keeps its state in: `kept.json` and its `kv/` stores.
+fn state_folder(program: &str) -> Option<std::path::PathBuf> {
+    let root = match STATE_ROOT.get() {
+        Some(root) => root.clone(),
+        None => std::path::Path::new(&std::env::var_os("HOME")?).join(".almadar").join("native"),
+    };
     let folder: String = program
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
         .collect();
-    let path = std::path::Path::new(&home).join(".almadar").join("native").join(folder).join("kept.json");
+    Some(root.join(folder))
+}
+
+fn keep_stores(folder: Option<std::path::PathBuf>) -> Result<(), String> {
+    match folder {
+        Some(folder) => shell::keep_stores_in(&folder),
+        None => {
+            tracing::warn!(target: shell::NS, "no state folder: this program's kv/ asks are refused");
+            Ok(())
+        }
+    }
+}
+
+/// What a restarted app reads the viewer's identity and locale from. Where the OS keychain is built in (desktop with
+/// `native-sign-in`) the identity lives there and `kept.json` in the [`state_folder`] holds only the locale;
+/// elsewhere that file holds the locale too and no identity is kept, so the viewer signs in again after a restart.
+fn kept_keeper(program: &str) -> Option<std::sync::Arc<dyn orbital_core::client::client_kernel::PortKeeper>> {
+    let path = state_folder(program)?.join("kept.json");
     #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
     return Some(std::sync::Arc::new(crate::sign_in::desktop::KeychainKept::new(program, path)));
     #[cfg(not(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios")))))]
@@ -118,8 +146,9 @@ pub fn start(
     css_texts: Vec<String>,
     title: &str,
 ) -> Result<(), String> {
-    let keep = kept_keeper(&schema.name);
+    let (keep, folder) = (kept_keeper(&schema.name), state_folder(&schema.name));
     let (orbitals, traits) = shell::mount_schema(schema, lazy, keep)?;
+    keep_stores(folder)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native mount");
     open_window(css_texts, title);
     Ok(())
@@ -148,8 +177,9 @@ pub fn start_on(
     css_texts: Vec<String>,
     title: &str,
 ) -> Result<(), String> {
-    let keep = kept_keeper(&schema.name);
+    let (keep, folder) = (kept_keeper(&schema.name), state_folder(&schema.name));
     let (orbitals, traits) = shell::mount_remote(schema, bridge, lazy, keep)?;
+    keep_stores(folder)?;
     trace_to(traced)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native server mount");
     open_window(css_texts, title);

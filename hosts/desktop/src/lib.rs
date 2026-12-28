@@ -239,10 +239,7 @@ impl DesktopProgram for Desktop {
                 // Its asks are answered off the window's thread, whichever host answers them.
                 let mut client = client_half(&schema)?;
                 let traced = asked_trace(&mut client, &std::env::vars().collect())?;
-                dioxus::mount_remote(client, host(&schema, schema_path, server)?, None, None)?;
-                orbital_client_dioxus::native::trace_to(traced)?;
-                orbital_client_dioxus::native::open_window(css, &title);
-                Ok(())
+                orbital_client_dioxus::native::start_on(client, host(&schema, schema_path, server)?, traced, None, css, &title)
             }
         }
     }
