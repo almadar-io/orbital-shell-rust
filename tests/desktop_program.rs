@@ -158,3 +158,24 @@ fn control_a_program_with_a_route_page_paints_the_refused_mount_against_an_unrea
     assert!(painted.contains("Connection refused") && !painted.contains("declares no orbitals"), "{painted}");
     std::fs::remove_dir_all(&out).unwrap();
 }
+
+/// A window's page, rendered once, over a server nobody answers at.
+fn rendered_page() -> dioxus_core::VirtualDom {
+    let bridge = std::sync::Arc::new(orbital_core::client::SyncServerBridge::new("http://127.0.0.1:9"));
+    orbital_client_dioxus::shell::mount_remote(program(), bridge, None, None).unwrap();
+    let mut page = dioxus_core::VirtualDom::new(orbital_client_dioxus::app::App);
+    page.rebuild_in_place();
+    page
+}
+
+#[test]
+fn a_frame_after_the_windows_page_is_gone_runs_nothing() {
+    drop(rendered_page());
+    assert!(orbital_client_dioxus::app::drive_remote_frame());
+}
+
+#[test]
+fn control_a_frame_while_the_page_is_open_runs() {
+    let page = rendered_page();
+    assert!(page.in_runtime(orbital_client_dioxus::app::drive_remote_frame));
+}

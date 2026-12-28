@@ -1026,6 +1026,9 @@ pub fn App() -> Element {
     #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
     FRAME_CALLBACK
         .with(|cell| *cell.borrow_mut() = Some(use_callback(move |()| remote_frame(version))));
+    // The page is gone before the window's last frame.
+    #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+    use_drop(|| FRAME_CALLBACK.with(|cell| *cell.borrow_mut() = None));
     let _tick = *version.read();
     // an `external` navigate: the address opens in the system browser and the app page stays
     use_effect(move || {

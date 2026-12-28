@@ -24,6 +24,10 @@ fn asks() -> serde_json::Value {
 }
 
 fn window(grants: serde_json::Value, transitions: serde_json::Value) -> ClientCore {
+    traced_window(grants, transitions, None)
+}
+
+fn traced_window(grants: serde_json::Value, transitions: serde_json::Value, trace: Option<&Path>) -> ClientCore {
     let program = json!({
         "name": "InProcess", "osGrants": grants, "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
@@ -41,9 +45,11 @@ fn window(grants: serde_json::Value, transitions: serde_json::Value) -> ClientCo
     });
     let schema: OrbitalSchema = orbital_core::json_value::from_json_value(&program).unwrap();
     let whole = orbital_core::value_serialize::to_value(&schema).unwrap();
-    let client: OrbitalSchema = orbital_core::value_deserialize::from_value(&orbital_core::effects::runs_on::client_program(whole).unwrap()).unwrap();
+    let mut client: OrbitalSchema = orbital_core::value_deserialize::from_value(&orbital_core::effects::runs_on::client_program(whole).unwrap()).unwrap();
+    let told = trace.map(|file| crate::host::window_trace::trace_window(&mut client, file).unwrap());
     let bridge = in_process(&schema);
     let mut core = ClientCore::reading(client, Some(bridge), None, ProgramHalves::Split, orbital_core::runtime::config::HostScheduler::CallingThread);
+    core.on_traced = told;
     core.post(ClientIn::Location { path: "/".to_string() });
     core.run_blocking();
     core
@@ -154,6 +160,41 @@ fn a_row_set_asked_before_any_page_opened_is_refused_and_never_read_as_the_progr
     let bridge = in_process(&schema);
     let reference = RowSetRef { entity_type: "Doc".into(), ids: Vec::new(), total: 0, query: serde_json::from_value(json!({})).unwrap() };
     assert!(matches!(bridge.resolve_rows(&reference), Err(BridgeError::InvalidRequest(_))));
+}
+
+/// Press `GO` and run the window's frames until its trace is due.
+fn trace_of_go(trace: Option<&Path>) {
+    let mut core = traced_window(
+        json!({}),
+        json!([arm("INIT", json!([asks()])), arm("GO", json!([["emit", "OK"]])), arm("OK", json!([shows("done")]))]),
+        trace,
+    );
+    let shown = after_go(&mut core, &["done"], WAIT);
+    assert!(shown.contains("done"), "{shown}");
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        core.wake_if_due();
+        core.run_blocking();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_traced_window_writes_the_hops_of_a_press_to_its_file() {
+    let file = tempfile_dir("traced").join("window.jsonl");
+    let _ = std::fs::remove_file(&file);
+    trace_of_go(Some(&file));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let batches: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(!batches.is_empty() && batches.iter().all(|batch| batch["type"] == "trace"), "{text}");
+    assert!(batches.iter().any(|batch| batch["hops"].as_array().is_some_and(|hops| hops.iter().any(|hop| hop.to_string().contains("GO")))), "{text}");
+}
+
+#[test]
+fn control_a_window_not_asked_for_a_trace_writes_none() {
+    let file = tempfile_dir("untraced").join("window.jsonl");
+    trace_of_go(None);
+    assert!(!file.exists());
 }
 
 fn tempfile_dir(name: &str) -> std::path::PathBuf {

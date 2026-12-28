@@ -13,6 +13,7 @@ mod error;
 #[path = "../../../runtime/src/runtime.rs"]
 mod runtime;
 pub mod store;
+pub mod window_trace;
 
 pub use error::HostError;
 pub use runtime::{

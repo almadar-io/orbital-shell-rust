@@ -14,6 +14,7 @@ use orbital_core::runtime::config::ProgramHalves;
 use orbital_core::shell_protocol::{ShellFailure, CODE_BAD_REQUEST, CODE_GENERATE_FAILED};
 use orbital_core::OrbitalSchema;
 use crate::host::in_process::boot_in_process;
+use crate::host::window_trace::{trace_window, WINDOW_TRACE_FILE};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -244,7 +245,13 @@ impl DesktopProgram for Desktop {
                 let title = schema.name.clone();
                 let css = orbital_client_dioxus::styles::compiled_stylesheets_beside(schema_path)?;
                 // Its asks are answered off the window's thread, whichever host answers them.
-                dioxus::mount_remote(client_schema(&schema)?, host(&schema, schema_path, server)?, None, None)?;
+                let mut client = client_schema(&schema)?;
+                let traced = match std::env::var_os(WINDOW_TRACE_FILE) {
+                    Some(file) => Some(trace_window(&mut client, Path::new(&file)).map_err(|e| format!("{WINDOW_TRACE_FILE}: {e}"))?),
+                    None => None,
+                };
+                dioxus::mount_remote(client, host(&schema, schema_path, server)?, None, None)?;
+                dioxus::with_core(|core| core.on_traced = traced)?;
                 orbital_client_dioxus::native::open_window(css, &title);
                 Ok(())
             }
