@@ -124,6 +124,36 @@ fn tokens_of(form: &[(String, String)], state: &str) -> Result<DeviceTokens, Str
     }
 }
 
+/// Which sign-in owns the host's bearer and kept token: a later sign-in or a sign-out ends the one before it.
+#[derive(Debug, Default)]
+pub struct SignIns(std::sync::Mutex<u64>);
+
+impl SignIns {
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(0))
+    }
+
+    pub fn begin(&self) -> u64 {
+        let mut current = self.current();
+        *current += 1;
+        *current
+    }
+
+    pub fn end(&self) {
+        *self.current() += 1;
+    }
+
+    /// Run `act` only while `sign_in` is the current one; no sign-in begins or ends while it runs.
+    pub fn while_current<T>(&self, sign_in: u64, act: impl FnOnce() -> T) -> Option<T> {
+        let current = self.current();
+        (*current == sign_in).then(act)
+    }
+
+    fn current(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The publisher's `/__/auth.json` when the app signs in on our own issuer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuerDeclaration {
@@ -212,11 +242,31 @@ pub mod desktop {
         SITE.get().map(String::as_str)
     }
 
-    static SIGNED_IN: OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> = OnceLock::new();
+    static SIGN_INS: SignIns = SignIns::new();
 
-    /// Whether this app holds a signed-in viewer; a sign-out turns it false and stops the renewal loop.
-    pub fn signed_in() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        SIGNED_IN.get_or_init(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).clone()
+    /// Hold `tokens` as a new sign-in: the bearer is set and the refresh token kept.
+    pub fn begin(site: &str, bridge: &dyn orbital_core::client::bridge::ServerBridge, tokens: &DeviceTokens) -> u64 {
+        let sign_in = SIGN_INS.begin();
+        bridge.set_bearer(Some(tokens.id_token.clone()));
+        keep_token(site, &tokens.refresh_token);
+        sign_in
+    }
+
+    /// Sign-out: the current sign-in ends, its kept token and bearer go.
+    pub fn end(site: &str, bridge: &dyn orbital_core::client::bridge::ServerBridge) {
+        SIGN_INS.end();
+        forget(site);
+        bridge.set_bearer(None);
+    }
+
+    pub fn is_current(sign_in: u64) -> bool {
+        SIGN_INS.while_current(sign_in, || ()).is_some()
+    }
+
+    fn keep_token(site: &str, refresh_token: &str) {
+        if let Err(error) = remember(site, refresh_token) {
+            tracing::error!(%error, "sign-in: the refresh token was not kept; the next launch signs in again");
+        }
     }
 
     /// Sign the viewer in through the browser: the viewer the token names and the pair.
@@ -340,38 +390,45 @@ pub mod desktop {
         }
     }
 
-    /// Keep `bridge`'s bearer current from `refresh_token` until a renewal fails or the viewer signs out
-    /// (`signed_in` turns false): each round sleeps until shortly before the token expires, renews and re-stores.
+    /// Keep `bridge`'s bearer current for `sign_in` until it ends: each round sleeps until shortly before the token
+    /// expires, renews and re-stores. Blocks; `true` when a failed renewal took the credential from the current sign-in.
     pub fn keep_fresh(
-        site: String,
-        bridge: std::sync::Arc<dyn orbital_core::client::bridge::ServerBridge>,
+        site: &str,
+        bridge: &dyn orbital_core::client::bridge::ServerBridge,
         mut tokens: DeviceTokens,
-        signed_in: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        #[allow(clippy::disallowed_methods)] // the token renewal loop: auth HTTP I/O, never a kernel step
-        std::thread::spawn(move || loop {
-            let Ok(viewer) = viewer_of(&tokens.id_token) else { return };
+        sign_in: u64,
+    ) -> bool {
+        let error = loop {
+            let viewer = match viewer_of(&tokens.id_token) {
+                Ok(viewer) => viewer,
+                Err(error) => break error,
+            };
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let wait = viewer.expires_at_secs.saturating_sub(now).saturating_sub(RENEW_AHEAD_SECS);
             std::thread::sleep(std::time::Duration::from_secs(wait.max(1)));
-            if !signed_in.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
+            if !is_current(sign_in) {
+                return false;
             }
-            match renew(&site, &tokens.refresh_token) {
+            match renew(site, &tokens.refresh_token) {
                 Ok(renewed) => {
                     tokens = renewed.tokens;
-                    bridge.set_bearer(Some(tokens.id_token.clone()));
-                    if let Err(error) = remember(&site, &tokens.refresh_token) {
-                        tracing::error!(%error, "sign-in: the renewed refresh token was not kept");
+                    let held = SIGN_INS.while_current(sign_in, || {
+                        bridge.set_bearer(Some(tokens.id_token.clone()));
+                        keep_token(site, &tokens.refresh_token);
+                    });
+                    if held.is_none() {
+                        return false;
                     }
                 }
-                Err(error) => {
-                    tracing::error!(%error, "sign-in: renewal failed; the viewer is signed out");
-                    bridge.set_bearer(None);
-                    return;
-                }
+                Err(error) => break error,
             }
-        });
+        };
+        SIGN_INS
+            .while_current(sign_in, || {
+                tracing::error!(%error, "sign-in: renewal failed; the viewer is signed out");
+                bridge.set_bearer(None);
+            })
+            .is_some()
     }
 }
 
@@ -385,6 +442,19 @@ mod tests {
         let header = orbital_core::codec::base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
         let body = orbital_core::codec::base64url_encode(claims.to_string().as_bytes());
         format!("{header}.{body}.c2ln")
+    }
+
+    #[test]
+    fn a_renewal_of_an_ended_sign_in_applies_nothing_after_another_began() {
+        let sign_ins = SignIns::new();
+        let first = sign_ins.begin();
+        sign_ins.end();
+        let second = sign_ins.begin();
+        assert_eq!(sign_ins.while_current(first, || "applied"), None);
+        assert_eq!(sign_ins.while_current(second, || "applied"), Some("applied"), "control: the current one applies");
+        let third = sign_ins.begin();
+        assert_eq!(sign_ins.while_current(second, || "applied"), None, "a second sign-in with no sign-out ends the first");
+        assert_eq!(sign_ins.while_current(third, || "applied"), Some("applied"));
     }
 
     #[test]

@@ -758,9 +758,7 @@ fn desktop_identity_ask(ask: Reply, version: Signal<u32>) {
         return answer_host_ask(ask, Err(error), version);
     };
     if ask.op == "auth/sign-out" {
-        desktop::forget(&site);
-        desktop::signed_in().store(false, std::sync::atomic::Ordering::SeqCst);
-        kernel.set_bearer(None);
+        desktop::end(&site, kernel.as_ref());
         return answer_host_ask(ask, Ok(Value::Null), version);
     }
     let method = ask.args.first().and_then(Value::as_object).and_then(|request| request.get("method")).and_then(Value::as_str).map(str::to_string);
@@ -772,14 +770,10 @@ fn desktop_identity_ask(ask: Reply, version: Signal<u32>) {
         move || desktop::sign_in(&site).map(|signed| (site, signed)),
         move |result| match result {
             Ok((site, (viewer, tokens))) => {
-                kernel.set_bearer(Some(tokens.id_token.clone()));
-                if let Err(error) = desktop::remember(&site, &tokens.refresh_token) {
-                    tracing::error!(%error, "sign-in: the refresh token was not kept; the next launch signs in again");
-                }
-                let flag = desktop::signed_in();
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                desktop::keep_fresh(site, kernel, tokens, flag);
+                desktop_hold_tokens(site, kernel, tokens, version);
                 answer_host_ask(ask, Ok(viewer.answer()), version);
+                desktop_tell_credential(HostCredential::Held, Some(viewer.uid));
+                pump(version);
             }
             Err(error) => answer_host_ask(ask, Err(HostAskFailure { kind: "cancelled", error }), version),
         },
@@ -817,19 +811,9 @@ fn desktop_port_sign_in(version: Signal<u32>) {
         move |result| {
             PORT_SIGN_IN_OPEN.with(|open| open.set(false));
             match result {
-                Ok((site, (_viewer, tokens))) => {
-                    kernel.set_bearer(Some(tokens.id_token.clone()));
-                    if let Err(error) = desktop::remember(&site, &tokens.refresh_token) {
-                        tracing::error!(%error, "sign-in: the refresh token was not kept; the next launch signs in again");
-                    }
-                    let flag = desktop::signed_in();
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    desktop::keep_fresh(site, kernel, tokens, flag);
-                    APP.with(|cell| {
-                        if let Some(state) = cell.borrow_mut().as_mut() {
-                            tell_credential(&mut state.core, HostCredential::Held, None);
-                        }
-                    });
+                Ok((site, (viewer, tokens))) => {
+                    desktop_hold_tokens(site, kernel, tokens, version);
+                    desktop_tell_credential(HostCredential::Held, Some(viewer.uid));
                     pump(version);
                 }
                 Err(error) => tracing::error!(target: "almadar::client", %error, "sign-in: the viewer did not sign in"),
@@ -841,31 +825,52 @@ fn desktop_port_sign_in(version: Signal<u32>) {
 /// A viewer the keychain remembers is signed in again at launch, before the first mount: one renewal, then the bearer
 /// is held and kept fresh. With nothing remembered, or a renewal the provider refuses, the app starts signed out.
 #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
-fn desktop_restore_sign_in() {
+fn desktop_restore_sign_in(version: Signal<u32>) {
     use crate::sign_in::desktop;
     let Some(site) = desktop::site().map(str::to_string) else { return };
     let Some(refresh) = desktop::recall(&site) else { return };
     let Some(kernel) = APP.with(|cell| cell.borrow().as_ref().and_then(|state| state.core.bridge())) else { return };
     match desktop::renew(&site, &refresh) {
         Ok(renewed) => {
-            kernel.set_bearer(Some(renewed.tokens.id_token.clone()));
-            if let Err(error) = desktop::remember(&site, &renewed.tokens.refresh_token) {
-                tracing::error!(%error, "sign-in: the renewed refresh token was not kept");
-            }
-            let flag = desktop::signed_in();
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            desktop::keep_fresh(site, kernel, renewed.tokens, flag);
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    tell_credential(&mut state.core, HostCredential::Held, None);
-                }
-            });
+            let subject = crate::sign_in::viewer_of(&renewed.tokens.id_token).ok().map(|viewer| viewer.uid);
+            desktop_hold_tokens(site, kernel, renewed.tokens, version);
+            desktop_tell_credential(HostCredential::Held, subject);
         }
         Err(error) => {
             tracing::warn!(%error, "sign-in: the remembered viewer could not be renewed; starting signed out");
             desktop::forget(&site);
         }
     }
+}
+
+/// Hold a sign-in's tokens and renew them until it ends; a renewal that fails tells the kernel the credential is gone.
+#[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+fn desktop_hold_tokens(
+    site: String,
+    kernel: std::sync::Arc<dyn orbital_core::client::bridge::ServerBridge>,
+    tokens: crate::sign_in::DeviceTokens,
+    version: Signal<u32>,
+) {
+    use crate::sign_in::desktop;
+    let sign_in = desktop::begin(&site, kernel.as_ref(), &tokens);
+    spawn_server_leg(
+        move || desktop::keep_fresh(&site, kernel.as_ref(), tokens, sign_in),
+        move |lost| {
+            if lost && desktop::is_current(sign_in) {
+                desktop_tell_credential(HostCredential::Absent, None);
+                pump(version);
+            }
+        },
+    );
+}
+
+#[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))))]
+fn desktop_tell_credential(credential: HostCredential, subject: Option<String>) {
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            tell_credential(&mut state.core, credential, subject);
+        }
+    });
 }
 
 /// The one place a host tells the kernel whether it holds a credential (`ClientIn::Credential`).
@@ -1007,7 +1012,7 @@ pub fn App() -> Element {
         let remote = APP.with(|cell| cell.borrow().as_ref().is_some_and(|state| state.remote));
         if remote {
             #[cfg(all(feature = "native-sign-in", not(any(target_os = "android", target_os = "ios"))))]
-            desktop_restore_sign_in();
+            desktop_restore_sign_in(version);
             remote_mount(version);
         }
     });
