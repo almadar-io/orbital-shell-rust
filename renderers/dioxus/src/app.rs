@@ -1238,7 +1238,7 @@ pub fn App() -> Element {
             // The web client's root scroll box (`OrbPreview height="100dvh"`): the page's `h-full` resolves against it.
             document::Style { href: "almadar-viewport-root", "html, body, #main {{ height: 100%; margin: 0; }}" }
             div { style: "height:100%",
-            div { class: "almadar-orbital-dioxus p-4 h-full min-h-full bg-background surface-page text-foreground", "data-state": "{core.current_state}", "data-theme": "{theme}", "data-reduced-motion": "{reduced_motion}",
+            div { class: "almadar-orbital-dioxus h-full min-h-full bg-background surface-page text-foreground", "data-state": "{core.current_state}", "data-theme": "{theme}", "data-reduced-motion": "{reduced_motion}",
                 div { class: "ui-slot-renderer relative flex h-full min-h-full flex-col",
                     div { class: "flex min-h-full flex-1 flex-col lg:flex-row",
                         for slot_name in layout_slots.iter() {

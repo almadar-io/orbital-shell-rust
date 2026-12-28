@@ -14,6 +14,8 @@
 
 #![cfg(all(feature = "native", not(target_arch = "wasm32")))]
 
+pub(crate) mod screen;
+
 use crate::helpers::{format_value, get_entity_field, get_hud_stats, humanize_field_name};
 use crate::registry::DioxusPatternRegistry;
 use crate::renderer::merge_class_name;
@@ -26,7 +28,7 @@ use dioxus_native::use_wgpu;
 use orbital_canvas::mappers::kernel_scene::KernelSceneMemo;
 use orbital_canvas::mappers::{learning, scene};
 use orbital_canvas::scene_doc::SceneDoc;
-use orbital_canvas::{SceneHost, SharedDeviceRenderer};
+use orbital_canvas::{PointerKind, PointerSource, SceneHost, SharedDeviceRenderer};
 use orbital_core::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -544,6 +546,8 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
         }
     });
     use_drop(move || blitz_traits::canvas_access::unregister_canvas_access(id));
+    screen::declare(id, screen::Screen::of(&props.node.frame));
+    use_drop(move || screen::declare(id, None));
     use_drop(move || set_scene_ready(scene_key, None));
     let (w, h) = if props.fill_parent {
         (1, 1)
@@ -819,7 +823,7 @@ pub(crate) fn touch_points(
 ) -> Vec<scene::Emit> {
     let mut host = host.lock().expect("scene host poisoned");
     for point in points {
-        host.input_pointer(kind, point.x, point.y, 0, None, point.id);
+        host.input_pointer_of(kind, point.x, point.y, 0, None, PointerSource { id: point.id, kind: PointerKind::Touch });
     }
     host.take_scene_events()
 }
@@ -1268,6 +1272,20 @@ mod tests {
             .map(|t| t["pointerId"].clone())
             .collect();
         assert_eq!(ids, [json!(1), json!(2)], "{carried}");
+    }
+
+    #[test]
+    fn a_finger_tells_the_program_it_is_a_touch() {
+        let host = touch_scene();
+        let point = [TouchPoint { id: 1, x: 10.0, y: 10.0 }];
+        let mut told = touch_events(&host, "touch-down", &point);
+        told.extend(touch_events(&host, "touch-up", &point));
+        assert!(!told.is_empty());
+        assert!(told.iter().all(|e| e.payload["pointerKind"] == "touch"), "{told:?}");
+        let mut host = host.lock().unwrap();
+        host.input("touch-down", 10.0, 10.0, 0, None);
+        let mouse = host.take_scene_events();
+        assert!(!mouse.is_empty() && mouse.iter().all(|e| e.payload["pointerKind"] == "mouse"), "control: {mouse:?}");
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub mod tw_merge;
 pub(crate) mod timer;
 #[path = "../../../runtime/dioxus/src/shell.rs"]
 pub mod shell;
+#[cfg(target_os = "android")]
+mod java_class;
 /// The mobile native-gpu hosts' sign-in bridge to the templates' `OrbitalSignIn` (platform SDKs + Firebase Auth).
 #[cfg(any(all(any(target_os = "android", target_os = "ios"), feature = "native"), test))]
 pub mod mobile_sign_in;

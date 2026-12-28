@@ -105,6 +105,24 @@ fn a_screenshot_without_a_route_is_captured_at_the_asked_viewport() {
     std::fs::remove_dir_all(&out).unwrap();
 }
 
+/// The picture of the program's first page with `css` added to colours that tell the page from what surrounds it.
+fn coloured_shot(item: &str, css: &str, out: &Path) -> Vec<u8> {
+    let sheet = format!(".almadar-orbital-dioxus {{ background: #00ff00; height: 100%; }} .ui-slot-renderer {{ background: #ff0000; height: 100%; }} {css}");
+    let viewport = orbital_core::desktop_protocol::CaptureViewport { width: 320, height: 200, scale: 1.0 };
+    let shot = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: item.into(), schema: Box::new(program()), out_dir: out.to_path_buf(), route: None, server: None, viewport: Some(viewport), themes_css: Some(sheet) }).unwrap());
+    std::fs::read(&shot[0]).unwrap()
+}
+
+#[test]
+fn a_page_reaches_the_edges_of_its_window_as_on_the_web() {
+    let out = std::env::temp_dir().join(format!("orb-desktop-edges-{}", std::process::id()));
+    let edge_to_edge = coloured_shot("bare", "", &out);
+    assert!(edge_to_edge == coloured_shot("flush", ".almadar-orbital-dioxus { padding: 0 !important; }", &out), "the window pads the page");
+    let padded = coloured_shot("padded", ".almadar-orbital-dioxus { padding: 16px; }", &out);
+    assert!(edge_to_edge != padded, "control: padding around the page shows in the picture");
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
 fn route_shot(route: &str, out: &Path) -> String {
     let txt = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "tui".into(), item: "r".into(), schema: Box::new(program()), out_dir: out.to_path_buf(), route: Some(route.into()), server: None, viewport: None, themes_css: None }).unwrap());
     assert_eq!(txt, vec![out.join("r.txt")]);

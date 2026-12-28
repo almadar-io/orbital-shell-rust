@@ -215,6 +215,8 @@ pub fn open_window(css_texts: Vec<String>, title: &str) {
         if MOTION_CHANGED.swap(false, Ordering::Relaxed) {
             crate::app::poke_rerender();
         }
+        #[cfg(target_os = "android")]
+        crate::game::screen::sync();
         #[cfg(feature = "native-http")]
         if crate::app::drive_remote_frame() {
             return;

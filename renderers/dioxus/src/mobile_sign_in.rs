@@ -74,15 +74,12 @@ pub use platform::{request_sign_in, request_sign_out};
 #[cfg(target_os = "android")]
 mod platform {
     use super::{kind_of, push, signed_in, SignInEvent};
-    use std::sync::OnceLock;
+    use crate::java_class::JavaClass;
 
-    static CLASS: OnceLock<(jni::JavaVM, jni::objects::GlobalRef)> = OnceLock::new();
+    static CLASS: JavaClass = JavaClass::new();
 
     fn call(method: &str) -> Result<(), String> {
-        let (vm, class) = CLASS.get().ok_or("sign-in JNI not installed")?;
-        let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-        env.call_static_method(class, method, "()V", &[]).map_err(|e| e.to_string())?;
-        Ok(())
+        CLASS.with(|env, class| env.call_static_method(class, method, "()V", &[]).map(drop))
     }
 
     /// Start a Google sign-in; its outcome arrives as [`SignInEvent::SignedIn`] or [`SignInEvent::Failed`].
@@ -104,15 +101,10 @@ mod platform {
 
     #[no_mangle]
     pub extern "system" fn Java_com_google_androidgamesdk_OrbitalSignIn_nativeInstall(
-        mut env: jni::JNIEnv<'_>,
+        env: jni::JNIEnv<'_>,
         class: jni::objects::JClass<'_>,
     ) {
-        match env.get_java_vm().and_then(|vm| env.new_global_ref(class).map(|reference| (vm, reference))) {
-            Ok(value) => {
-                let _ = CLASS.set(value);
-            }
-            Err(error) => tracing::error!(%error, "sign-in JNI installation failed"),
-        }
+        CLASS.install(env, class);
     }
 
     #[no_mangle]
