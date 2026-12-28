@@ -57,13 +57,13 @@ fn client_schema(schema: &OrbitalSchema) -> Result<OrbitalSchema, String> {
 
 /// An in-process kernel over the app's own rows.
 fn kernel(schema: &OrbitalSchema) -> Result<Arc<dyn ServerBridge>, String> {
-    let kernel = KernelBridge::new(schema.clone()).map_err(|e| format!("kernel bridge: {e}"))?;
+    let kernel = KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread).map_err(|e| format!("kernel bridge: {e}"))?;
     Ok(Arc::new(kernel))
 }
 
 /// The client-role circuit over `bridge`; the core paints a program the kernel refuses as an error-state.
 fn circuit(schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>, halves: ProgramHalves) -> Result<ClientCore, String> {
-    Ok(ClientCore::reading(schema.clone(), Some(bridge), None, halves))
+    Ok(ClientCore::reading(schema.clone(), Some(bridge), None, halves, orbital_core::runtime::config::HostScheduler::CallingThread))
 }
 
 /// One mounted app on one renderer: drive its circuit, capture what it shows.
