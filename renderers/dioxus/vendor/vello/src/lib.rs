@@ -142,6 +142,8 @@ pub use peniko::kurbo;
 use peniko::ImageData;
 #[cfg(feature = "wgpu")]
 pub use wgpu;
+#[cfg(feature = "wgpu")]
+pub use wgpu_engine::{set_pass_timer, PassTimer};
 
 pub use scene::{DrawGlyphs, Scene};
 pub use vello_encoding::{Glyph, NormalizedCoord};

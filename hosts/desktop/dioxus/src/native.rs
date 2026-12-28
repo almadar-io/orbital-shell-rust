@@ -164,6 +164,7 @@ pub type TraceLine = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 pub fn trace_to(traced: Option<(TraceLine, bool)>) -> Result<(), String> {
     let cost = traced.as_ref().is_some_and(|(_, cost)| *cost);
     orbital_canvas::pass_times::measure(cost.then(|| std::sync::Arc::new(WindowClock) as _));
+    crate::game::time_window_drawing(cost);
     let sink = traced.map(|(line, _)| -> orbital_core::client::client_core::TracedSink {
         std::sync::Arc::new(move |batch| {
             match serde_json::to_string(batch) {
@@ -177,7 +178,7 @@ pub fn trace_to(traced: Option<(TraceLine, bool)>) -> Result<(), String> {
 }
 
 /// The process's monotonic clock, for the graphics card's times.
-struct WindowClock;
+pub(crate) struct WindowClock;
 
 impl orbital_core::cost::CostMeter for WindowClock {
     fn now_ns(&self) -> u64 {

@@ -233,6 +233,16 @@ struct GamePaintSource {
     renders: u32,
 }
 
+/// Time the window's own drawing beside the canvas's, or stop (EXEC-COST-1).
+pub(crate) fn time_window_drawing(on: bool) {
+    use orbital_canvas::pass_times;
+    vello::set_pass_timer(on.then_some(vello::PassTimer {
+        begin: |device| pass_times::begin(device, "window"),
+        pass: |name| pass_times::pass(name).map(pass_times::Stamp::marks),
+        end: pass_times::end,
+    }));
+}
+
 /// Put the window's device in the shared slot, once.
 pub(crate) fn share_window_device(device_handle: &DeviceHandle) {
     let (device, queue) = (Arc::new(device_handle.device.clone()), Arc::new(device_handle.queue.clone()));
@@ -1535,6 +1545,60 @@ mod tests {
         let window = anyrender_vello::VelloRendererOptions::default().antialiasing_method;
         assert_eq!(window, vello::AaConfig::Area);
         assert_ne!(window, vello::AaConfig::Msaa16);
+    }
+
+    #[test]
+    fn the_windows_own_drawing_is_timed_beside_the_canvas_only_while_measured() {
+        use vello::{kurbo, peniko, wgpu as vw};
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let adapter = runtime
+            .block_on(vw::Instance::default().request_adapter(&vw::RequestAdapterOptions::default()))
+            .expect("a GPU adapter");
+        let required_features = adapter.features() & orbital_canvas::device::WANTED_FEATURES;
+        if !required_features.contains(vw::Features::TIMESTAMP_QUERY) {
+            return;
+        }
+        let (device, queue) = runtime
+            .block_on(adapter.request_device(&vw::DeviceDescriptor { required_features, ..Default::default() }))
+            .unwrap();
+        let (device, queue) = (&device, &queue);
+        let options = vello::RendererOptions { antialiasing_support: vello::AaSupport::area_only(), ..Default::default() };
+        let mut renderer = vello::Renderer::new(device, options).unwrap();
+        let mut scene = vello::Scene::new();
+        let red = peniko::Color::from_rgba8(200, 40, 40, 255);
+        scene.fill(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, red, None, &kurbo::Circle::new((32.0, 32.0), 20.0));
+        let view = device
+            .create_texture(&vw::TextureDescriptor {
+                label: None,
+                size: vw::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: vw::TextureDimension::D2,
+                format: vw::TextureFormat::Rgba8Unorm,
+                usage: vw::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&vw::TextureViewDescriptor::default());
+        let mut draw = || {
+            let params = vello::RenderParams {
+                base_color: peniko::Color::WHITE,
+                width: 64,
+                height: 64,
+                antialiasing_method: vello::AaConfig::Area,
+            };
+            renderer.render_to_texture(device, queue, &scene, &view, &params).unwrap();
+            (0..2).for_each(|_| drop(device.poll(vw::PollType::Wait).unwrap()));
+            orbital_canvas::pass_times::take_items()
+        };
+        assert!(draw().is_empty(), "control: nobody measures");
+        orbital_canvas::pass_times::measure(Some(std::sync::Arc::new(crate::native::WindowClock)));
+        super::time_window_drawing(true);
+        let items = draw();
+        super::time_window_drawing(false);
+        orbital_canvas::pass_times::measure(None);
+        let window = items.iter().find(|item| item["graphics"]["kind"] == "window").expect("the window's drawing");
+        let names: Vec<_> = window["graphics"]["passes"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert!(names.iter().any(|name| name.contains("fine")), "{names:?}");
     }
 
     #[test]

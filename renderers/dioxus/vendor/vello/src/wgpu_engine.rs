@@ -149,6 +149,37 @@ enum TransientBuf<'a> {
     Gpu(&'a Buffer),
 }
 
+/// ORBITAL PATCH: who times the passes of a recording: told of its device before the first pass, asked for each pass by
+/// the name of its shader where to write its start (and, at the next index, its end), and told once it is submitted.
+#[derive(Clone, Copy)]
+pub struct PassTimer {
+    pub begin: fn(&Device),
+    pub pass: fn(&str) -> Option<(wgpu::QuerySet, u32)>,
+    pub end: fn(&Device, &Queue),
+}
+
+static PASS_TIMER: std::sync::RwLock<Option<PassTimer>> = std::sync::RwLock::new(None);
+
+pub fn set_pass_timer(timer: Option<PassTimer>) {
+    *PASS_TIMER.write().expect("pass timer poisoned") = timer;
+}
+
+fn pass_timer() -> Option<PassTimer> {
+    *PASS_TIMER.read().expect("pass timer poisoned")
+}
+
+fn timed_compute_pass<'a>(encoder: &'a mut CommandEncoder, name: &str) -> wgpu::ComputePass<'a> {
+    let marks = pass_timer().and_then(|timer| (timer.pass)(name));
+    encoder.begin_compute_pass(&ComputePassDescriptor {
+        label: None,
+        timestamp_writes: marks.as_ref().map(|(query_set, first)| wgpu::ComputePassTimestampWrites {
+            query_set,
+            beginning_of_pass_write_index: Some(*first),
+            end_of_pass_write_index: Some(first + 1),
+        }),
+    })
+}
+
 /// ORBITAL PATCH: the usages of a storage buffer a shader binds; `INDIRECT` only on a device that dispatches from it.
 fn storage_usage(direct_dispatch: bool) -> BufferUsages {
     let usage = BufferUsages::COPY_SRC | BufferUsages::COPY_DST | BufferUsages::STORAGE;
@@ -454,6 +485,12 @@ impl WgpuEngine {
 
         let mut encoder =
             device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) });
+        let timer = pass_timer();
+        if let Some(timer) = timer {
+            (timer.begin)(device);
+            // empty: the span starts here, so what is copied before the first dispatch counts too
+            drop(timed_compute_pass(&mut encoder, "start"));
+        }
         #[cfg(feature = "wgpu-profiler")]
         let query = profiler.begin_query(label, &mut encoder);
         for command in &recording.commands {
@@ -628,8 +665,7 @@ impl WgpuEngine {
                                 bindings,
                                 self.direct_dispatch,
                             );
-                            let mut cpass =
-                                encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                            let mut cpass = timed_compute_pass(&mut encoder, shader.label);
                             #[cfg(feature = "wgpu-profiler")]
                             let query = profiler
                                 .begin_query(shader.label, &mut cpass)
@@ -688,8 +724,7 @@ impl WgpuEngine {
                                 proxy,
                                 self.direct_dispatch,
                             );
-                            let mut cpass =
-                                encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                            let mut cpass = timed_compute_pass(&mut encoder, shader.label);
                             #[cfg(feature = "wgpu-profiler")]
                             let query = profiler
                                 .begin_query(shader.label, &mut cpass)
@@ -833,6 +868,9 @@ impl WgpuEngine {
         #[cfg(feature = "wgpu-profiler")]
         profiler.resolve_queries(&mut encoder);
         queue.submit(Some(encoder.finish()));
+        if let Some(timer) = timer {
+            (timer.end)(device, queue);
+        }
         for id in free_bufs {
             if let Some(buf) = self.bind_map.buf_map.remove(&id) {
                 if let MaterializedBuffer::Gpu(gpu_buf) = buf.buffer {
