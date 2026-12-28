@@ -5,6 +5,7 @@ pub mod boot;
 #[path = "../../browser/src/lib.rs"]
 pub mod cdp;
 pub mod background;
+pub mod in_process;
 #[path = "../../../runtime/src/run.rs"]
 pub mod run;
 #[path = "../../../runtime/src/error.rs"]

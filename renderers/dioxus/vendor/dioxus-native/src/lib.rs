@@ -30,7 +30,7 @@ pub use dioxus_application::{
     set_frame_hook, set_layout_hook, set_visibility_hook, wake_layout, DioxusNativeApplication,
     DioxusNativeEvent, NativeViewport,
 };
-pub use dioxus_renderer::{DioxusNativeWindowRenderer, Features, Limits};
+pub use dioxus_renderer::{set_device_hook, DeviceHook, DioxusNativeWindowRenderer, Features, Limits};
 
 pub use dioxus_renderer::use_wgpu;
 

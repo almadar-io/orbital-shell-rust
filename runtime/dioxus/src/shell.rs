@@ -62,6 +62,8 @@ fn client_circuit(
     halves: ProgramHalves,
 ) -> ClientCore {
     let core = ClientCore::reading(schema, Some(bridge), lazy, halves, orbital_core::runtime::config::HostScheduler::CallingThread);
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    let core = core.answering_gpu(Arc::new(|| Arc::new(orbital_canvas::GpuHost::new())));
     match keep {
         Some(keeper) => core.keeping(keeper),
         None => core,

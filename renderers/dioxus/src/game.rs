@@ -233,6 +233,14 @@ struct GamePaintSource {
     renders: u32,
 }
 
+/// Put the window's device in the shared slot, once.
+pub(crate) fn share_window_device(device_handle: &DeviceHandle) {
+    let (device, queue) = (Arc::new(device_handle.device.clone()), Arc::new(device_handle.queue.clone()));
+    if let Err(error) = orbital_canvas::register_device(device, queue) {
+        tracing::debug!(target: NS, %error, "window device not registered; the slot keeps its device");
+    }
+}
+
 impl GamePaintSource {
     fn new(node: Arc<Mutex<SceneNode>>, scene_key: u64, host: Arc<Mutex<SceneHost>>, wake: Arc<SceneWake>) -> Self {
         Self {
@@ -251,11 +259,9 @@ impl GamePaintSource {
 
 impl CustomPaintSource for GamePaintSource {
     fn resume(&mut self, device_handle: &DeviceHandle) {
+        share_window_device(device_handle);
         let device = Arc::new(device_handle.device.clone());
         let queue = Arc::new(device_handle.queue.clone());
-        if let Err(error) = orbital_canvas::register_device(device.clone(), queue.clone()) {
-            tracing::debug!(target: NS, %error, "window device not registered; the slot keeps its device");
-        }
         self.renderer = Some(SharedDeviceRenderer::new(
             device,
             queue,

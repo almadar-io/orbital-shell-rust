@@ -421,6 +421,10 @@ impl TuiApp {
     /// Handle keyboard input. Returns true when the app should quit.
     fn handle_key(&mut self, code: KeyCode) -> bool {
         match code {
+            KeyCode::Char('r') if self.core.notice.is_some() => self.timed("RETRY", |core| {
+                core.retry();
+                core.run_blocking();
+            }),
             KeyCode::Char('q') | KeyCode::Char('Q') => return true,
             KeyCode::Char(c) if c.is_ascii_digit() => {
                 let digit = c.to_digit(10).unwrap_or(0) as usize;
@@ -607,6 +611,10 @@ impl TuiApp {
             Span::raw("1-9:orbitals "),
             Span::raw("esc:cancel "),
         ];
+        if let Some(notice) = self.core.notice {
+            let text = |key| orbital_core::i18n::ui::ui_message("en", key);
+            spans.push(Span::styled(format!(" | {} r: {}", text(notice.message_key), text("error.retry")), Style::default().fg(Color::Red)));
+        }
         if let Some((message, is_error)) = &self.core.status_message {
             spans.push(Span::raw(" | "));
             let style = if *is_error {

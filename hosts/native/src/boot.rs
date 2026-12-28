@@ -124,7 +124,7 @@ pub fn boot_embedded(
 }
 
 /// Boot held the program in several transient forms; give their freed pages back so the process holds what it serves.
-fn release_boot_memory() {
+pub(super) fn release_boot_memory() {
     let released = orbital_core::runtime::memory_release::release_freed_memory();
     tracing::info!(target: orbital_core::logging::ns::SERVER_DATA, ?released, "released boot memory");
 }

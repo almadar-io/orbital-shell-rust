@@ -29,6 +29,16 @@ pub fn use_wgpu<T: CustomPaintSource>(create_source: impl FnOnce() -> T) -> u64 
     id
 }
 
+/// Told of the window's device when the window has one, before its first frame.
+pub type DeviceHook = fn(&anyrender_vello::DeviceHandle);
+
+static DEVICE_HOOK: std::sync::RwLock<Option<DeviceHook>> = std::sync::RwLock::new(None);
+
+/// Install (or clear, with `None`) the device hook, replacing any previous one.
+pub fn set_device_hook(hook: Option<DeviceHook>) {
+    *DEVICE_HOOK.write().expect("device hook poisoned") = hook;
+}
+
 #[derive(Clone)]
 pub struct DioxusNativeWindowRenderer {
     inner: Rc<RefCell<InnerRenderer>>,
@@ -83,7 +93,11 @@ impl WindowRenderer for DioxusNativeWindowRenderer {
         Self: 'a;
 
     fn resume(&mut self, window: Arc<dyn anyrender::WindowHandle>, width: u32, height: u32) {
-        self.inner.borrow_mut().resume(window, width, height)
+        self.inner.borrow_mut().resume(window, width, height);
+        let hook = *DEVICE_HOOK.read().expect("device hook poisoned");
+        if let (Some(hook), Some(device)) = (hook, self.inner.borrow().current_device_handle()) {
+            hook(device);
+        }
     }
 
     fn suspend(&mut self) {

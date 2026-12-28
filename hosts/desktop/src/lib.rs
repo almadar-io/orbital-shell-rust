@@ -4,7 +4,7 @@
 
 use orbital_client_dioxus::{offscreen, shell as dioxus};
 use orbital_client_tui::TuiApp;
-use orbital_core::client::bridge::{KernelBridge, ServerBridge};
+use orbital_core::client::bridge::ServerBridge;
 use orbital_core::client::client_core::ClientCore;
 use orbital_core::client::client_kernel::ClientIn;
 use orbital_core::client::http::SyncServerBridge;
@@ -13,6 +13,7 @@ use orbital_core::desktop_protocol::{CaptureViewport, DesktopProgram, DesktopRep
 use orbital_core::runtime::config::ProgramHalves;
 use orbital_core::shell_protocol::{ShellFailure, CODE_BAD_REQUEST, CODE_GENERATE_FAILED};
 use orbital_core::OrbitalSchema;
+use crate::host::in_process::boot_in_process;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,6 +27,8 @@ const TEXT_ROWS: u16 = 50;
 /// A route capture runs at most this many host frames, `FRAME_MS` apart, before painting.
 const FRAME_LIMIT: usize = 40;
 const FRAME_MS: u64 = 50;
+/// The name a program handed over the protocol is booted under: it has no file of its own.
+const PROGRAM_FILE: &str = "program.orb";
 
 fn failed(message: impl Into<String>) -> ShellFailure {
     ShellFailure::new(CODE_GENERATE_FAILED, message)
@@ -55,15 +58,12 @@ fn client_schema(schema: &OrbitalSchema) -> Result<OrbitalSchema, String> {
     orbital_core::value_deserialize::from_value(&client).map_err(|e| format!("client program: {e}"))
 }
 
-/// An in-process kernel over the app's own rows.
-fn kernel(schema: &OrbitalSchema) -> Result<Arc<dyn ServerBridge>, String> {
-    let kernel = KernelBridge::new(schema.clone(), orbital_core::runtime::config::HostScheduler::CallingThread).map_err(|e| format!("kernel bridge: {e}"))?;
-    Ok(Arc::new(kernel))
-}
-
-/// The client-role circuit over `bridge`; the core paints a program the kernel refuses as an error-state.
-fn circuit(schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>, halves: ProgramHalves) -> Result<ClientCore, String> {
-    Ok(ClientCore::reading(schema.clone(), Some(bridge), None, halves, orbital_core::runtime::config::HostScheduler::CallingThread))
+/// The host that runs the program's server half: the one at `server`, else this process's own.
+fn host(schema: &OrbitalSchema, schema_path: &Path, server: Option<&str>) -> Result<Arc<dyn ServerBridge>, String> {
+    Ok(match server {
+        Some(url) => Arc::new(SyncServerBridge::new(url)),
+        None => Arc::new(boot_in_process(schema.clone(), schema_path, &std::env::vars().collect()).map_err(|e| format!("{e:#}"))?),
+    })
 }
 
 /// One mounted app on one renderer: drive its circuit, capture what it shows.
@@ -73,8 +73,9 @@ enum Surface {
 }
 
 impl Surface {
-    fn mount(renderer: Renderer, schema: &OrbitalSchema, bridge: Arc<dyn ServerBridge>, halves: ProgramHalves, themes_css: Option<&str>) -> Result<Self, String> {
-        let core = circuit(schema, bridge, halves)?;
+    /// The program's client half over `host`; the core paints a program the kernel refuses as an error-state.
+    fn mount(renderer: Renderer, schema: OrbitalSchema, host: Arc<dyn ServerBridge>, themes_css: Option<&str>) -> Result<Self, String> {
+        let core = ClientCore::reading(schema, Some(host), None, ProgramHalves::Split, orbital_core::runtime::config::HostScheduler::CallingThread);
         Ok(match renderer {
             Renderer::Dioxus => {
                 let themes = themes_css.ok_or("the dioxus renderer paints the program's compiled themes sheet: the request needs `themesCss` (themes.css, written by `orb compile`)")?;
@@ -114,9 +115,11 @@ impl Surface {
 /// Every orbital, initialised, captured once.
 fn screenshot(renderer: Renderer, item: &str, schema: &OrbitalSchema, out_dir: &Path, viewport: CaptureViewport, themes_css: Option<&str>) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let mut surface = Surface::mount(renderer, schema, kernel(schema)?, ProgramHalves::Whole, themes_css)?;
+    let client = client_schema(schema)?;
+    let orbitals = client.orbitals.len().max(1);
+    let mut surface = Surface::mount(renderer, client, host(schema, Path::new(PROGRAM_FILE), None)?, themes_css)?;
     let mut written = Vec::new();
-    for idx in 0..schema.orbitals.len().max(1) {
+    for idx in 0..orbitals {
         surface.drive(|core| {
             core.set_orbital(idx);
             core.init_all_traits_blocking();
@@ -138,11 +141,7 @@ fn screenshot_route(
     themes_css: Option<&str>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let (schema, bridge, halves): (OrbitalSchema, Arc<dyn ServerBridge>, ProgramHalves) = match server {
-        Some(url) => (client_schema(schema)?, Arc::new(SyncServerBridge::new(url)), ProgramHalves::Split),
-        None => (schema.clone(), kernel(schema)?, ProgramHalves::Whole),
-    };
-    let mut surface = Surface::mount(renderer, &schema, bridge, halves, themes_css)?;
+    let mut surface = Surface::mount(renderer, client_schema(schema)?, host(schema, Path::new(PROGRAM_FILE), server)?, themes_css)?;
     let painted = surface.drive(|core| {
         // The window's first mount already opened the program's first page; another route is opened as navigation.
         if core.page_path.as_deref() != Some(route) {
@@ -244,11 +243,8 @@ impl DesktopProgram for Desktop {
                 let schema = orbital_core::schema::parse_schema(&json).map_err(|e| e.to_string())?;
                 let title = schema.name.clone();
                 let css = orbital_client_dioxus::styles::compiled_stylesheets_beside(schema_path)?;
-                let (circuit_schema, bridge, halves): (OrbitalSchema, Arc<dyn ServerBridge>, ProgramHalves) = match server {
-                    Some(url) => (client_schema(&schema)?, Arc::new(SyncServerBridge::new(url)), ProgramHalves::Split),
-                    None => (schema.clone(), kernel(&schema)?, ProgramHalves::Whole),
-                };
-                dioxus::mount_circuit(circuit(&circuit_schema, bridge, halves)?);
+                // Its asks are answered off the window's thread, whichever host answers them.
+                dioxus::mount_remote(client_schema(&schema)?, host(&schema, schema_path, server)?, None, None)?;
                 orbital_client_dioxus::native::open_window(css, &title);
                 Ok(())
             }

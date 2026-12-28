@@ -1083,6 +1083,16 @@ impl LiveSink {
     }
 }
 
+/// Tells a waiting reader that live items were made.
+pub(crate) struct LiveMade(broadcast::Receiver<LiveBroadcastItem>);
+
+impl LiveMade {
+    /// Wait for the next item; `false` once the host is gone.
+    pub(crate) fn wait(&mut self) -> bool {
+        !matches!(self.0.blocking_recv(), Err(broadcast::error::RecvError::Closed))
+    }
+}
+
 /// Hand `item` to the kernel, which publishes to the client live windows and answers the items now released in frame-version
 /// order; send exactly those on the live broadcast, and wake the streams waiting on it (their sources answer `Waiting`).
 fn live_send(kernel: &RuntimeKernel, sink: &LiveSink, item: LiveBroadcastItem) {
@@ -1665,6 +1675,16 @@ impl Host {
         self.live_tx.subscribe()
     }
 
+    /// What wakes a reader of [`Self::live_stream`]: every item made from now on.
+    pub(crate) fn live_made(&self) -> LiveMade {
+        LiveMade(self.subscribe_live())
+    }
+
+    /// The live stream of `client`, as `/api/events` carries it.
+    pub(crate) fn live_stream(self: &Arc<Self>, client: String, since: Option<String>) -> orbital_core::runtime::native_host::SubstrateSource {
+        client_live_stream(self, client, since)
+    }
+
     /// Fan an emitted event out to every OTHER connected `/api/events` client. A
     /// no-op when nobody is subscribed (`send` errors only on zero receivers, which
     /// this ignores).
@@ -1937,6 +1957,11 @@ impl Host {
         // The run keeps its own operation; what it is posted under names who asked.
         let asked = Posted { op: None, ..posted.clone() };
         self.begin_leg_once_ended(payload, options, posted, false, Box::new(move |host, started| host.request_answer_started(asked, started, done)));
+    }
+
+    /// A client's events request, answered as `program/dispatch` answers the events route: the calling thread waits.
+    pub fn answer_request(self: &Arc<Self>, payload: &Value, options: &ValueMap) -> Result<Value, LegFailure> {
+        self.waited(|done| self.request_answer_later(payload, options, Posted::default(), done))?
     }
 
     fn request_answer_started(self: &Arc<Self>, posted: Posted, started: Result<LegStart, LegFailure>, done: Box<dyn FnOnce(Result<Value, LegFailure>) + Send>) {

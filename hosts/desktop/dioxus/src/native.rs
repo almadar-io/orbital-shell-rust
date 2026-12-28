@@ -153,6 +153,8 @@ pub fn open_window(css_texts: Vec<String>, title: &str) {
     let cfg = dioxus_native::Config::new()
         .with_window_attributes(attrs)
         .with_font_context(crate::offscreen::embedded_font_context());
+    // Before the program's first ask: what the `gpu/*` answerer computes and what the canvas draws share it (EXEC-GPU-7).
+    dioxus_native::set_device_hook(Some(crate::game::share_window_device));
     dioxus_native::set_visibility_hook(Some(crate::visibility::sync_layout));
     // Game tick driver: the frame hook (vendored dioxus-native patch,
     // dioxus_application.rs) runs the kernel's tick clock through ClientCore on the vsync
@@ -173,6 +175,7 @@ pub fn open_window(css_texts: Vec<String>, title: &str) {
     })));
     dioxus_native::launch_cfg(App, vec![], vec![Box::new(cfg)]);
     dioxus_native::set_frame_hook(None);
+    dioxus_native::set_device_hook(None);
     dioxus_native::set_visibility_hook(None);
 }
 

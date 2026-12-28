@@ -1100,6 +1100,30 @@ pub fn App() -> Element {
         let next = version.peek().wrapping_add(1);
         version.set(next);
     });
+    let retry: Callback<()> = use_callback(move |()| {
+        let remote = APP.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(state) = borrow.as_mut() else {
+                return false;
+            };
+            state.core.retry();
+            state.remote
+        });
+        #[cfg(all(feature = "native-http", not(target_arch = "wasm32")))]
+        if remote {
+            pump(version);
+            return;
+        }
+        #[cfg(not(all(feature = "native-http", not(target_arch = "wasm32"))))]
+        let _ = remote;
+        APP.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.core.run_blocking();
+            }
+        });
+        let next = version.peek().wrapping_add(1);
+        version.set(next);
+    });
     let toggle_theme: Callback<()> = use_callback(move |()| {
         let changed = APP.with(|cell| {
             let borrow = cell.borrow();
@@ -1218,6 +1242,12 @@ pub fn App() -> Element {
                                     }
                                     if let Some(fault) = core.mount_fault_content() {
                                         {paint_refusal(&fault)}
+                                    }
+                                    if let Some(notice) = core.notice {
+                                        div { class: "p-4 text-destructive", role: "alert",
+                                            div { "{crate::i18n::t(notice.message_key)}" }
+                                            button { onclick: move |_| retry.call(()), {crate::i18n::t("error.retry")} }
+                                        }
                                     }
                                 }
                             }
