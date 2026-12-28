@@ -26,7 +26,7 @@ use dioxus_native::use_wgpu;
 use orbital_canvas::mappers::kernel_scene::KernelSceneMemo;
 use orbital_canvas::mappers::{learning, scene};
 use orbital_canvas::scene_doc::SceneDoc;
-use orbital_canvas::{SceneHost, SharedDeviceRenderer};
+use orbital_canvas::{CardFree, PicturesUnderWay, SceneHost, SharedDeviceRenderer};
 use orbital_core::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -243,13 +243,71 @@ pub(crate) fn time_window_drawing(on: bool) {
     }));
 }
 
-/// Put the window's device in the shared slot, once.
+/// Put the window's device in the shared slot, once, and count its pictures.
 pub(crate) fn share_window_device(device_handle: &DeviceHandle) {
     let (device, queue) = (Arc::new(device_handle.device.clone()), Arc::new(device_handle.queue.clone()));
     if let Err(error) = orbital_canvas::register_device(device, queue) {
         tracing::debug!(target: NS, %error, "window device not registered; the slot keeps its device");
     }
+    let mut pictures = WINDOW_PICTURES.lock().expect("window pictures poisoned");
+    if pictures.as_ref().is_none_or(|pictures| pictures.device != device_handle.device) {
+        *pictures = Some(WindowPictures::new(&device_handle.device, &device_handle.queue));
+    }
 }
+
+/// One picture under way on the window's card ([`PicturesUnderWay`]), and the thread that asks for the held-back one.
+struct WindowPictures {
+    under_way: PicturesUnderWay,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    held_back: std::sync::mpsc::Sender<(CardFree, Box<dyn FnOnce() + Send>)>,
+}
+
+static WINDOW_PICTURES: Mutex<Option<WindowPictures>> = Mutex::new(None);
+
+impl WindowPictures {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let (held_back, waiting) = std::sync::mpsc::channel::<(CardFree, Box<dyn FnOnce() + Send>)>();
+        let polled = device.clone();
+        #[allow(clippy::disallowed_methods)] // the device's own wait: GPU I/O, never a kernel step
+        std::thread::spawn(move || {
+            for (free, redraw) in waiting {
+                if let Err(error) = orbital_canvas::gpu::poll_until(&polled, || free.is_free()) {
+                    tracing::error!(target: NS, ?error, "the wait for the last picture failed");
+                }
+                redraw();
+            }
+        });
+        Self { under_way: PicturesUnderWay::at_most(2), device: device.clone(), queue: queue.clone(), held_back }
+    }
+
+    /// Whether the window may draw now; if not, `redraw` runs when the card has finished the last picture.
+    fn may_draw(&mut self, redraw: impl FnOnce() + Send + 'static) -> bool {
+        let may = self.under_way.may_send();
+        if let Some(free) = self.under_way.card_free() {
+            let _ = self.held_back.send((free, Box::new(redraw)));
+        }
+        may
+    }
+
+    fn drawn(&mut self) {
+        self.queue.on_submitted_work_done(self.under_way.sent());
+    }
+}
+
+/// The window draws one picture at a time, as a canvas in a browser does.
+pub(crate) const ONE_PICTURE_AT_A_TIME: dioxus_native::PictureHook = dioxus_native::PictureHook {
+    may_draw: |window| {
+        let window = Arc::clone(window);
+        let mut pictures = WINDOW_PICTURES.lock().expect("window pictures poisoned");
+        pictures.as_mut().is_none_or(|pictures| pictures.may_draw(move || window.request_redraw()))
+    },
+    drawn: || {
+        if let Some(pictures) = WINDOW_PICTURES.lock().expect("window pictures poisoned").as_mut() {
+            pictures.drawn();
+        }
+    },
+};
 
 impl GamePaintSource {
     fn new(node: Arc<Mutex<SceneNode>>, scene_key: u64, host: Arc<Mutex<SceneHost>>, wake: Arc<SceneWake>) -> Self {
@@ -1599,6 +1657,139 @@ mod tests {
         let window = items.iter().find(|item| item["graphics"]["kind"] == "window").expect("the window's drawing");
         let names: Vec<_> = window["graphics"]["passes"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
         assert!(names.iter().any(|name| name.contains("fine")), "{names:?}");
+    }
+
+    /// How long a small job waits for the card beside a window that draws costly pictures without a pause, and what
+    /// one such picture costs the card.
+    #[cfg(target_os = "macos")]
+    fn job_beside_a_busy_window(one_at_a_time: bool) -> (std::time::Duration, std::time::Duration) {
+        use std::ffi::{c_char, c_void};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        #[link(name = "QuartzCore", kind = "framework")]
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        // SAFETY: `+new` takes no argument and returns an object, never released, so it outlives the surface.
+        let layer = unsafe {
+            let send: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            send(objc_getClass(c"CAMetalLayer".as_ptr()), sel_registerName(c"new".as_ptr()))
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let instance = wgpu::Instance::default();
+        let surface = unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)) }.unwrap();
+        let adapter = runtime
+            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() }))
+            .expect("a GPU adapter");
+        let (device, queue) = runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var<storage, read_write> x: array<u32>;
+                @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                    var v = x[id.x]; for (var i = 0u; i < 20000u; i++) { v = v * 1664525u + 1013904223u; } x[id.x] = v; }"
+                    .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: None,
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64 * 256 * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        let submit = |rounds: u32| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                (0..rounds).for_each(|_| pass.dispatch_workgroups(256, 1, 1));
+            }
+            queue.submit([encoder.finish()]);
+        };
+        let finished = |rounds: u32| {
+            let (done, asked) = (Arc::new(AtomicBool::new(false)), Instant::now());
+            submit(rounds);
+            let told = Arc::clone(&done);
+            queue.on_submitted_work_done(move || told.store(true, Ordering::Release));
+            orbital_canvas::gpu::poll_until(&device, || done.load(Ordering::Acquire)).unwrap();
+            asked.elapsed()
+        };
+        let mut rounds = 1;
+        while finished(rounds) < Duration::from_millis(30) {
+            rounds *= 2;
+        }
+        let picture = finished(rounds);
+        let config = wgpu_context::SurfaceRendererConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            width: 64,
+            height: 64,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        };
+        let handle = wgpu_context::DeviceHandle { instance, adapter, device: device.clone(), queue: queue.clone() };
+        let window = runtime.block_on(wgpu_context::SurfaceRenderer::new(surface, config, None, handle, 0)).unwrap();
+        let mut pictures = one_at_a_time.then(|| WindowPictures::new(&device, &queue));
+        let closed = AtomicBool::new(false);
+        let mut waits = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (again, asked_again) = std::sync::mpsc::channel();
+                while !closed.load(Ordering::Acquire) {
+                    let again = again.clone();
+                    if pictures.as_mut().is_none_or(|p| p.may_draw(move || again.send(()).unwrap_or(()))) {
+                        submit(rounds);
+                        window.maybe_blit_and_present();
+                        pictures.iter_mut().for_each(WindowPictures::drawn);
+                    } else {
+                        asked_again.recv().unwrap();
+                    }
+                }
+            });
+            std::thread::sleep(picture * 6);
+            let waits: Vec<_> = (0..9)
+                .map(|n| {
+                    std::thread::sleep(picture * (n % 3) / 3);
+                    finished(1)
+                })
+                .collect();
+            closed.store(true, Ordering::Release);
+            waits
+        });
+        waits.sort();
+        (waits[waits.len() / 2], picture)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_job_beside_a_window_that_draws_waits_for_one_picture_at_most() {
+        let (waited, picture) = job_beside_a_busy_window(true);
+        assert!(waited < picture * 3 / 2, "the job waited {waited:?} where a picture costs {picture:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn control_a_window_that_draws_without_waiting_queues_pictures_before_a_job() {
+        let (waited, picture) = job_beside_a_busy_window(false);
+        assert!(waited > picture * 3 / 2, "the job waited {waited:?} where a picture costs {picture:?}");
     }
 
     #[test]

@@ -68,6 +68,19 @@ pub fn wake_layout() {
     }
 }
 
+/// ORBITAL PATCH: whether a window may draw now, and the word that it drew. A `false` keeps the redraw, and the hook
+/// asks the window for it again.
+#[derive(Clone, Copy)]
+pub struct PictureHook {
+    pub may_draw: fn(&Arc<winit::window::Window>) -> bool,
+    pub drawn: fn(),
+}
+static PICTURE_HOOK: RwLock<Option<PictureHook>> = RwLock::new(None);
+
+pub fn set_picture_hook(hook: Option<PictureHook>) {
+    *PICTURE_HOOK.write().expect("picture hook poisoned") = hook;
+}
+
 /// Install (or clear, with `None`) the per-frame hook, replacing any previous one.
 pub fn set_frame_hook(hook: Option<Box<dyn FnMut() + Send + Sync>>) {
     *FRAME_HOOK.write().expect("frame hook poisoned") = hook;
@@ -284,10 +297,19 @@ impl ApplicationHandler<BlitzShellEvent> for DioxusNativeApplication {
         // ORBITAL PATCH: drive the frame hook on the vsync cadence, before the
         // blitz frame runs, so tick effects land in this frame's render.
         let redraw = matches!(event, WindowEvent::RedrawRequested);
+        let pictures = redraw.then(|| *PICTURE_HOOK.read().expect("picture hook poisoned")).flatten();
+        if let (Some(hook), Some(view)) = (pictures, self.inner.windows.get(&window_id)) {
+            if !(hook.may_draw)(&view.window) {
+                return;
+            }
+        }
         if redraw {
             run_frame_hook();
         }
         self.inner.window_event(event_loop, window_id, event);
+        if let Some(hook) = pictures {
+            (hook.drawn)();
+        }
         if redraw {
             let video_hook = *LAYOUT_HOOK.read().expect("layout hook poisoned");
             let visibility_hook = *VISIBILITY_HOOK.read().expect("visibility hook poisoned");

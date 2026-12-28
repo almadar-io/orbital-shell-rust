@@ -27,7 +27,7 @@ pub use dioxus_native_dom::*;
 pub use anyrender_vello::{CustomPaintCtx, CustomPaintSource, DeviceHandle, TextureHandle};
 use assets::DioxusNativeNetProvider;
 pub use dioxus_application::{
-    set_frame_hook, set_layout_hook, set_visibility_hook, wake_layout, DioxusNativeApplication,
+    set_frame_hook, set_layout_hook, set_picture_hook, set_visibility_hook, wake_layout, PictureHook, DioxusNativeApplication,
     DioxusNativeEvent, NativeViewport,
 };
 pub use dioxus_renderer::{set_device_hook, DeviceHook, DioxusNativeWindowRenderer, Features, Limits};

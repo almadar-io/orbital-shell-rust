@@ -12997,6 +12997,7 @@ mod tests {
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), wire.clone()).unwrap();
         let read = session_dispatch(&runtime, "Viewer", "READ_BACK", None, wire).unwrap();
         assert_ne!(frames_in(&read)["Viewer"]["seen"], "app", "a clientId-less request left a frame behind");
+        owner_work_drained(&runtime);
         assert!(runtime.kernel.frame_sessions().is_empty(), "a scratch session outlived its dispatch: {:?}", runtime.kernel.frame_sessions());
     }
 
@@ -13006,6 +13007,7 @@ mod tests {
         session_dispatch(&runtime, "Viewer", "SET_TOPIC", Some("app"), serde_json::json!({})).unwrap();
         let read = session_dispatch(&runtime, "Viewer", "READ_BACK", None, serde_json::json!({})).unwrap();
         assert_ne!(frames_in(&read)["Viewer"]["seen"], "app", "an ask naming no client left a frame behind");
+        owner_work_drained(&runtime);
         assert!(runtime.kernel.frame_sessions().is_empty(), "a scratch session outlived its dispatch: {:?}", runtime.kernel.frame_sessions());
     }
 
