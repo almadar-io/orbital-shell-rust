@@ -137,23 +137,58 @@ pub fn start_server(
     start_on(schema, Arc::new(orbital_core::client::SyncServerBridge::new(server_url)), None, lazy, css_texts, title)
 }
 
-/// Mount the client half `schema` over `bridge`, the host of its server half, and open the window; `traced` takes
-/// the hops its kernel traces.
+/// Mount the client half `schema` over `bridge`, the host of its server half, and open the window; `traced` as
+/// [`trace_to`] takes it.
 #[cfg(feature = "native-http")]
 pub fn start_on(
     schema: orbital_core::schema::OrbitalSchema,
     bridge: Arc<dyn orbital_core::client::bridge::ServerBridge>,
-    traced: Option<orbital_core::client::client_core::TracedSink>,
+    traced: Option<(TraceLine, bool)>,
     lazy: Option<std::sync::Arc<dyn orbital_core::runtime::LazySource>>,
     css_texts: Vec<String>,
     title: &str,
 ) -> Result<(), String> {
     let keep = kept_keeper(&schema.name);
     let (orbitals, traits) = shell::mount_remote(schema, bridge, lazy, keep)?;
-    shell::with_core(|core| core.on_traced = traced)?;
+    trace_to(traced)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native server mount");
     open_window(css_texts, title);
     Ok(())
+}
+
+/// Writes one line of a window's trace.
+pub type TraceLine = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Write the hops the mounted app's kernel traces, a batch a line, and when asked for cost what each submission took on
+/// the graphics card (EXEC-COST-1): the items a browser's trace carries.
+pub fn trace_to(traced: Option<(TraceLine, bool)>) -> Result<(), String> {
+    let cost = traced.as_ref().is_some_and(|(_, cost)| *cost);
+    orbital_canvas::pass_times::measure(cost.then(|| std::sync::Arc::new(WindowClock) as _));
+    let sink = traced.map(|(line, _)| -> orbital_core::client::client_core::TracedSink {
+        std::sync::Arc::new(move |batch| {
+            match serde_json::to_string(batch) {
+                Ok(text) => line(&text),
+                Err(error) => tracing::error!(target: shell::NS, %error, "trace batch not written"),
+            }
+            orbital_canvas::pass_times::take_items().iter().for_each(|item| line(&item.to_string()));
+        })
+    });
+    shell::with_core(|core| core.on_traced = sink)
+}
+
+/// The process's monotonic clock, for the graphics card's times.
+struct WindowClock;
+
+impl orbital_core::cost::CostMeter for WindowClock {
+    fn now_ns(&self) -> u64 {
+        orbital_core::time_util::monotonic_ns()
+    }
+    fn allocations(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    fn counts_allocations(&self) -> bool {
+        false
+    }
 }
 
 /// Open the window over the already-mounted app ([`shell::mount`]); returns when it closes.
@@ -187,7 +222,7 @@ pub fn open_window(css_texts: Vec<String>, title: &str) {
             crate::app::poke_rerender();
         }
     })));
-    dioxus_native::launch_cfg(App, vec![], vec![Box::new(cfg)]);
+    dioxus_native::launch_cfg(App, vec![], vec![Box::new(orbital_canvas::device::WANTED_FEATURES), Box::new(cfg)]);
     dioxus_native::set_frame_hook(None);
     dioxus_native::set_device_hook(None);
     dioxus_native::set_visibility_hook(None);

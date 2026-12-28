@@ -240,7 +240,7 @@ impl DesktopProgram for Desktop {
                 let mut client = client_half(&schema)?;
                 let traced = asked_trace(&mut client, &std::env::vars().collect())?;
                 dioxus::mount_remote(client, host(&schema, schema_path, server)?, None, None)?;
-                dioxus::with_core(|core| core.on_traced = traced)?;
+                orbital_client_dioxus::native::trace_to(traced)?;
                 orbital_client_dioxus::native::open_window(css, &title);
                 Ok(())
             }

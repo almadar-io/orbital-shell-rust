@@ -1,7 +1,7 @@
 //! A client whose server half runs in its own process sees what a browser tab of `orb serve` sees: the answers of its
 //! asks, those that land later included. Controls: what the program's grants refuse stays refused.
 
-use crate::host::window_trace::{asked_trace, WINDOW_TRACE_FILE};
+use crate::host::window_trace::{asked_trace, WINDOW_TRACE_COST, WINDOW_TRACE_FILE};
 use super::*;
 use orbital_core::client::client_core::ClientCore;
 use orbital_core::client::client_kernel::ClientIn;
@@ -49,7 +49,9 @@ fn traced_window(grants: serde_json::Value, transitions: serde_json::Value, trac
     let env: BootEnv = trace.map(|file| (WINDOW_TRACE_FILE.to_string(), file.to_str().unwrap().to_string())).into_iter().collect();
     let told = asked_trace(&mut client, &env).unwrap();
     let mut core = ClientCore::reading(client, Some(bridge), None, ProgramHalves::Split, orbital_core::runtime::config::HostScheduler::CallingThread);
-    core.on_traced = told;
+    core.on_traced = told.map(|(line, _)| -> orbital_core::client::client_core::TracedSink {
+        Arc::new(move |batch| line(&serde_json::to_string(batch).unwrap()))
+    });
     core.post(ClientIn::Location { path: "/".to_string() });
     core.run_blocking();
     core
@@ -195,6 +197,19 @@ fn control_a_window_not_asked_for_a_trace_writes_none() {
     let file = tempfile_dir("untraced").join("window.jsonl");
     trace_of_go(None);
     assert!(!file.exists());
+}
+
+#[test]
+fn a_window_trace_times_the_graphics_card_only_when_asked() {
+    let file = tempfile_dir("cost").join("window.jsonl").to_str().unwrap().to_string();
+    let mut client = orbital_core::schema::parse_schema(r#"{"name":"T","orbitals":[]}"#).unwrap();
+    let mut asked = |env: &[(&str, &str)]| {
+        let env = env.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        asked_trace(&mut client, &env).unwrap().map(|(_, cost)| cost)
+    };
+    assert_eq!(asked(&[(WINDOW_TRACE_FILE, &file)]), Some(false));
+    assert_eq!(asked(&[(WINDOW_TRACE_FILE, &file), (WINDOW_TRACE_COST, "1")]), Some(true));
+    assert_eq!(asked(&[(WINDOW_TRACE_COST, "1")]), None, "control: no file, no trace");
 }
 
 fn tempfile_dir(name: &str) -> std::path::PathBuf {
