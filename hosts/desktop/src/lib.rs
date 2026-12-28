@@ -13,8 +13,8 @@ use orbital_core::desktop_protocol::{CaptureViewport, DesktopProgram, DesktopRep
 use orbital_core::runtime::config::ProgramHalves;
 use orbital_core::shell_protocol::{ShellFailure, CODE_BAD_REQUEST, CODE_GENERATE_FAILED};
 use orbital_core::OrbitalSchema;
-use crate::host::in_process::boot_in_process;
-use crate::host::window_trace::{trace_window, WINDOW_TRACE_FILE};
+use crate::host::in_process::{boot_in_process, client_half};
+use crate::host::window_trace::asked_trace;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -51,19 +51,11 @@ impl Renderer {
     }
 }
 
-/// The program a client-role kernel runs against a server: the same projection the browser receives (EXEC-ENDPOINT-5),
-/// so the server's boot and protocol orbitals stay on the server.
-fn client_schema(schema: &OrbitalSchema) -> Result<OrbitalSchema, String> {
-    let program = orbital_core::value_serialize::to_value(schema).map_err(|e| format!("client program: {e}"))?;
-    let client = orbital_core::effects::runs_on::client_program(program).map_err(|e| format!("client program: {e}"))?;
-    orbital_core::value_deserialize::from_value(&client).map_err(|e| format!("client program: {e}"))
-}
-
 /// The host that runs the program's server half: the one at `server`, else this process's own.
 fn host(schema: &OrbitalSchema, schema_path: &Path, server: Option<&str>) -> Result<Arc<dyn ServerBridge>, String> {
     Ok(match server {
         Some(url) => Arc::new(SyncServerBridge::new(url)),
-        None => Arc::new(boot_in_process(schema.clone(), schema_path, &std::env::vars().collect()).map_err(|e| format!("{e:#}"))?),
+        None => Arc::new(boot_in_process(schema.clone(), schema_path, None, &std::env::vars().collect()).map_err(|e| format!("{e:#}"))?),
     })
 }
 
@@ -116,7 +108,7 @@ impl Surface {
 /// Every orbital, initialised, captured once.
 fn screenshot(renderer: Renderer, item: &str, schema: &OrbitalSchema, out_dir: &Path, viewport: CaptureViewport, themes_css: Option<&str>) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let client = client_schema(schema)?;
+    let client = client_half(schema)?;
     let orbitals = client.orbitals.len().max(1);
     let mut surface = Surface::mount(renderer, client, host(schema, Path::new(PROGRAM_FILE), None)?, themes_css)?;
     let mut written = Vec::new();
@@ -142,7 +134,7 @@ fn screenshot_route(
     themes_css: Option<&str>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let mut surface = Surface::mount(renderer, client_schema(schema)?, host(schema, Path::new(PROGRAM_FILE), server)?, themes_css)?;
+    let mut surface = Surface::mount(renderer, client_half(schema)?, host(schema, Path::new(PROGRAM_FILE), server)?, themes_css)?;
     let painted = surface.drive(|core| {
         // The window's first mount already opened the program's first page; another route is opened as navigation.
         if core.page_path.as_deref() != Some(route) {
@@ -245,11 +237,8 @@ impl DesktopProgram for Desktop {
                 let title = schema.name.clone();
                 let css = orbital_client_dioxus::styles::compiled_stylesheets_beside(schema_path)?;
                 // Its asks are answered off the window's thread, whichever host answers them.
-                let mut client = client_schema(&schema)?;
-                let traced = match std::env::var_os(WINDOW_TRACE_FILE) {
-                    Some(file) => Some(trace_window(&mut client, Path::new(&file)).map_err(|e| format!("{WINDOW_TRACE_FILE}: {e}"))?),
-                    None => None,
-                };
+                let mut client = client_half(&schema)?;
+                let traced = asked_trace(&mut client, &std::env::vars().collect())?;
                 dioxus::mount_remote(client, host(&schema, schema_path, server)?, None, None)?;
                 dioxus::with_core(|core| core.on_traced = traced)?;
                 orbital_client_dioxus::native::open_window(css, &title);

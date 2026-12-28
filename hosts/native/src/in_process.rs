@@ -14,6 +14,7 @@ use orbital_core::runtime::config::ProgramHalves;
 use orbital_core::runtime::native_host::SubstrateSource;
 use orbital_core::runtime::os_host::completion::StreamPoll;
 use orbital_core::runtime::row_query::{RowPage, RowSetRef};
+use orbital_core::runtime::LazySource;
 use orbital_core::{OrbitalSchema, Value, ValueMap};
 use parking_lot::Mutex;
 
@@ -31,10 +32,34 @@ pub struct InProcessHost {
     told: Arc<Mutex<Option<Told>>>,
 }
 
-/// Boot the server half of `schema`, whose files sit beside `schema_path`, on an in-memory store.
-pub fn boot_in_process(schema: OrbitalSchema, schema_path: &Path, env: &BootEnv) -> anyhow::Result<InProcessHost> {
+/// The program a client-role kernel runs against a server: the same projection the browser receives (EXEC-ENDPOINT-5),
+/// so the server's boot and protocol orbitals stay on the server.
+pub fn client_half(schema: &OrbitalSchema) -> Result<OrbitalSchema, String> {
+    let program = orbital_core::value_serialize::to_value(schema).map_err(|e| format!("client program: {e}"))?;
+    let client = orbital_core::effects::runs_on::client_program(program).map_err(|e| format!("client program: {e}"))?;
+    orbital_core::value_deserialize::from_value(&client).map_err(|e| format!("client program: {e}"))
+}
+
+/// Both halves of `schema` in this process: the client's program, and the host that runs the server's.
+pub fn both_halves(
+    schema: OrbitalSchema,
+    schema_path: &Path,
+    lazy: Option<Arc<dyn LazySource>>,
+    env: &BootEnv,
+) -> Result<(OrbitalSchema, Arc<dyn ServerBridge>), String> {
+    let client = client_half(&schema)?;
+    let host = boot_in_process(schema, schema_path, lazy, env).map_err(|e| format!("{e:#}"))?;
+    Ok((client, Arc::new(host)))
+}
+
+/// Boot the server half of `schema` on an in-memory store. Its lazy pages come from `lazy`, else from the files beside
+/// `schema_path`.
+pub fn boot_in_process(schema: OrbitalSchema, schema_path: &Path, lazy: Option<Arc<dyn LazySource>>, env: &BootEnv) -> anyhow::Result<InProcessHost> {
     let config = HostConfig { halves: ProgramHalves::Split, ..HostConfig::default() };
     let host = boot(schema, schema_path, Arc::new(DriverAdapter::memory()), env, false, config)?;
+    if let Some(lazy) = lazy {
+        host.kernel().set_lazy_source(lazy);
+    }
     release_boot_memory();
     host.kernel().keep_clock();
     super::run::mount_init(&host, ProtocolSide::Server)?;

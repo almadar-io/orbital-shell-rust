@@ -17,8 +17,14 @@ pub const WINDOW_TRACE_FILE: &str = "ORBITAL_WINDOW_TRACE_FILE";
 const CAPACITY: NonZeroUsize = NonZeroUsize::new(16_384).unwrap();
 const EVERY_MS: u64 = 250;
 
+/// The trace `env` asks of `client`'s window; `None` when it asks for none.
+pub fn asked_trace(client: &mut OrbitalSchema, env: &super::boot::BootEnv) -> Result<Option<TracedSink>, String> {
+    let Some(file) = env.get(WINDOW_TRACE_FILE).filter(|file| !file.is_empty()) else { return Ok(None) };
+    trace_window(client, Path::new(file)).map(Some).map_err(|e| format!("{WINDOW_TRACE_FILE} {file}: {e}"))
+}
+
 /// Ask `client` for its trace and append each batch to `file`; the sink goes to the window's core.
-pub fn trace_window(client: &mut OrbitalSchema, file: &Path) -> std::io::Result<TracedSink> {
+fn trace_window(client: &mut OrbitalSchema, file: &Path) -> std::io::Result<TracedSink> {
     let out = parking_lot::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(file)?);
     client.trace.get_or_insert(ProgramTrace { capacity: CAPACITY, every_ms: EVERY_MS });
     Ok(Arc::new(move |batch| {

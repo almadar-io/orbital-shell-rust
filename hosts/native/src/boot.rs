@@ -280,7 +280,7 @@ mod boot_tests {
 }
 
 #[cfg(test)]
-mod composed_tests {
+pub(crate) mod composed_tests {
     use super::*;
     use orbital_core::runtime::kernel::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
     use orbital_core::runtime::resumable::{DispatchError, DispatchOutcomes};
@@ -420,7 +420,7 @@ mod composed_tests {
         dir
     }
 
-    fn post(host: &Host, trait_name: &str, event: &str) -> Result<DispatchOutcomes, DispatchError> {
+    pub(crate) fn post(host: &Host, trait_name: &str, event: &str) -> Result<DispatchOutcomes, DispatchError> {
         let start = event_start(trait_name.to_string(), None, event.to_string(), orbital_core::Value::Null, None, None, None);
         host.kernel().program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait()
     }

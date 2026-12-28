@@ -134,9 +134,23 @@ pub fn start_server(
     css_texts: Vec<String>,
     title: &str,
 ) -> Result<(), String> {
-    let bridge = Arc::new(orbital_core::client::SyncServerBridge::new(server_url));
+    start_on(schema, Arc::new(orbital_core::client::SyncServerBridge::new(server_url)), None, lazy, css_texts, title)
+}
+
+/// Mount the client half `schema` over `bridge`, the host of its server half, and open the window; `traced` takes
+/// the hops its kernel traces.
+#[cfg(feature = "native-http")]
+pub fn start_on(
+    schema: orbital_core::schema::OrbitalSchema,
+    bridge: Arc<dyn orbital_core::client::bridge::ServerBridge>,
+    traced: Option<orbital_core::client::client_core::TracedSink>,
+    lazy: Option<std::sync::Arc<dyn orbital_core::runtime::LazySource>>,
+    css_texts: Vec<String>,
+    title: &str,
+) -> Result<(), String> {
     let keep = kept_keeper(&schema.name);
     let (orbitals, traits) = shell::mount_remote(schema, bridge, lazy, keep)?;
+    shell::with_core(|core| core.on_traced = traced)?;
     tracing::info!(target: shell::NS, orbitals, traits, "native server mount");
     open_window(css_texts, title);
     Ok(())

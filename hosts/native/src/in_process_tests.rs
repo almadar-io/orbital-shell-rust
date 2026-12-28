@@ -1,6 +1,7 @@
 //! A client whose server half runs in its own process sees what a browser tab of `orb serve` sees: the answers of its
 //! asks, those that land later included. Controls: what the program's grants refuse stays refused.
 
+use crate::host::window_trace::{asked_trace, WINDOW_TRACE_FILE};
 use super::*;
 use orbital_core::client::client_core::ClientCore;
 use orbital_core::client::client_kernel::ClientIn;
@@ -44,10 +45,9 @@ fn traced_window(grants: serde_json::Value, transitions: serde_json::Value, trac
         }]
     });
     let schema: OrbitalSchema = orbital_core::json_value::from_json_value(&program).unwrap();
-    let whole = orbital_core::value_serialize::to_value(&schema).unwrap();
-    let mut client: OrbitalSchema = orbital_core::value_deserialize::from_value(&orbital_core::effects::runs_on::client_program(whole).unwrap()).unwrap();
-    let told = trace.map(|file| crate::host::window_trace::trace_window(&mut client, file).unwrap());
-    let bridge = in_process(&schema);
+    let (mut client, bridge) = both_halves(schema, Path::new("program.orb"), None, &BootEnv::default()).unwrap();
+    let env: BootEnv = trace.map(|file| (WINDOW_TRACE_FILE.to_string(), file.to_str().unwrap().to_string())).into_iter().collect();
+    let told = asked_trace(&mut client, &env).unwrap();
     let mut core = ClientCore::reading(client, Some(bridge), None, ProgramHalves::Split, orbital_core::runtime::config::HostScheduler::CallingThread);
     core.on_traced = told;
     core.post(ClientIn::Location { path: "/".to_string() });
@@ -56,7 +56,7 @@ fn traced_window(grants: serde_json::Value, transitions: serde_json::Value, trac
 }
 
 fn in_process(schema: &OrbitalSchema) -> Arc<dyn ServerBridge> {
-    Arc::new(boot_in_process(schema.clone(), Path::new("program.orb"), &BootEnv::default()).unwrap())
+    Arc::new(boot_in_process(schema.clone(), Path::new("program.orb"), None, &BootEnv::default()).unwrap())
 }
 
 fn painted(core: &ClientCore) -> String {
@@ -201,4 +201,52 @@ fn tempfile_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("orb-in-process-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Lazy files a host carries inside itself, as a phone app does.
+struct Carried(OrbitalSchema);
+
+impl LazySource for Carried {
+    fn read(&self, file: &str) -> Result<orbital_core::runtime::LazyProgram, String> {
+        assert_eq!(file, "lazy/Late.orb");
+        Ok(orbital_core::runtime::LazyProgram { schema: self.0.clone() })
+    }
+}
+
+fn after_a_ping(lazy: impl FnOnce(OrbitalSchema) -> Option<Arc<dyn LazySource>>) -> (InProcessHost, Result<(), String>) {
+    let parse = |program: serde_json::Value| orbital_core::schema::parse_schema(&program.to_string()).unwrap();
+    let orbital = |name: &str, entity: &str, asks: serde_json::Value| json!({
+        "name": name, "entity": { "name": entity, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "traits": [asks]
+    });
+    let listens = json!([{ "event": "PING", "triggers": "HEARD", "source": { "kind": "orbital", "orbital": "Main", "trait": "Emitter" } }]);
+    let late = parse(json!({ "name": "Late", "typeContractVersion": 1, "orbitals": [orbital("Late", "Memo", json!({
+        "name": "Hear", "linkedEntity": "Memo", "listens": listens.clone(),
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
+            "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD" }] } }))] }));
+    let app = parse(json!({ "name": "app", "typeContractVersion": 1,
+        "orbitals": [orbital("Main", "Note", json!({
+            "name": "Emitter", "linkedEntity": "Note", "emits": [{ "event": "PING", "scope": "external" }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", {}]] }] } }))],
+        "lazyPages": [{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb",
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "embeds": [], "listens": listens }] }] }));
+    let nowhere = tempfile_dir("no-lazy-files").join("app.orb");
+    let host = boot_in_process(app, &nowhere, lazy(late), &BootEnv::default()).unwrap();
+    let posted = crate::host::boot::composed_tests::post(&host.host, "Emitter", "GO");
+    (host, posted.map(|_| ()).map_err(|e| e.to_string()))
+}
+
+#[test]
+fn a_host_with_no_folder_reads_its_lazy_pages_from_what_it_carries() {
+    let (host, posted) = after_a_ping(|late| Some(Arc::new(Carried(late))));
+    posted.unwrap();
+    assert!(host.host.kernel().lazy_pending().is_empty(), "{:?}", host.host.kernel().lazy_pending());
+}
+
+#[test]
+fn control_without_carried_files_the_lazy_page_stays_unread() {
+    let (host, posted) = after_a_ping(|_| None);
+    let refused = posted.unwrap_err();
+    assert!(refused.contains("Late.orb"), "{refused}");
+    assert_eq!(host.host.kernel().lazy_pending(), ["Late"]);
 }
