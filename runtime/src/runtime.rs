@@ -11544,6 +11544,88 @@ mod tests {
         assert!(!heard, "tab-1 mounts no listener of REPLIED; sent: {sent:?}");
     }
 
+    struct Describes;
+
+    impl orbital_core::effects::executor::SubstrateHandler for Describes {
+        fn run(&self, _op: &str, _args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
+            Ok(serde_json::from_value(serde_json::json!({ "name": "Door" })).unwrap())
+        }
+    }
+
+    /// A browser-run `Inspect` asks the session's `Describer`, whose own keyed `behavior/describe` completion emits the
+    /// external `REPLIED` that `Inspect` listens to by name (G-BEHAVIORS-423's shape). Whether the tab's kernel live
+    /// window, or the request's answer, carries it.
+    fn described_to_tab(mounted: &[&str]) -> (bool, Vec<String>) {
+        let program: orbital_core::OrbitalSchema = serde_json::from_value(serde_json::json!({
+            "name": "Desk", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Turn", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "asked", "type": "string" }] },
+                "traits": [{
+                    "name": "Describer", "linkedEntity": "Turn",
+                    "emits": [{ "event": "REPLIED", "scope": "external" }],
+                    "listens": [{ "event": "DESCRIBE", "triggers": "DESCRIBE", "source": { "kind": "trait", "trait": "Inspect" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "DESCRIBE", "name": "Describe" }, { "key": "ANSWER", "name": "Answer" }, { "key": "FAILED", "name": "Failed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                            { "from": "idle", "to": "idle", "event": "DESCRIBE", "effects": [["set", "@entity.asked", "Door"], ["behavior/describe", { "behavior": "std/std-door", "trait": "@entity.asked" }, { "key": "subject-1", "emit": { "success": "ANSWER", "failure": "FAILED" } }]] },
+                            { "from": "idle", "to": "idle", "event": "ANSWER", "effects": [["emit", "REPLIED", { "name": "@entity.asked", "value": "@payload.value" }]] },
+                            { "from": "idle", "to": "idle", "event": "FAILED", "effects": [] }]
+                    }
+                }, {
+                    "name": "Inspect", "linkedEntity": "Turn", "dispatch": "client",
+                    "emits": [{ "event": "DESCRIBE", "scope": "external" }],
+                    "listens": [{ "event": "REPLIED", "triggers": "DESCRIBED", "source": { "kind": "trait", "trait": "Describer" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "DESCRIBED", "name": "Described" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }, { "from": "idle", "to": "idle", "event": "DESCRIBED", "effects": [] }]
+                    }
+                }, {
+                    "name": "Deaf", "linkedEntity": "Turn", "dispatch": "client",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "INIT", "name": "Init" }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }] }
+                }],
+                "pages": [{ "name": "Play", "path": "/play", "traits": [{ "ref": "Describer" }, { "ref": "Inspect" }, { "ref": "Deaf" }] }]
+            }]
+        }))
+        .expect("the describing program parses");
+        let config = HostConfig { substrate: Some(SubstratePort(Arc::new(Describes))), ..HostConfig::default() };
+        let runtime = Host::with_config(Arc::new(DriverAdapter::memory()), config).shared();
+        runtime.register_schema(program).unwrap();
+        sign_in(&runtime, "tab-1", "u1");
+        dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "event": "INIT", "clientId": "tab-1", "mount": mounted.iter().map(|t| serde_json::json!({ "trait": t, "event": "INIT" })).collect::<Vec<_>>() })).unwrap();
+        let mut stream = runtime.kernel.open_live_stream("tab-1", None).expect("tab-1 opens its live stream");
+        let answer = dispatch_request(&runtime, serde_json::json!({ "wire": true, "client": false, "orbital": "Desk", "targetTrait": "Describer", "event": "DESCRIBE", "clientId": "tab-1" })).unwrap();
+        let mut sent = vec![answer.to_string()];
+        assert!(!answers_replied(&answer), "the describe is deferred, as in the reported POST reply: {answer}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let Some(frame) = stream.next(&runtime.kernel).expect("the viewer is judged") else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            sent.push(frame.item.event.to_string());
+            if frame.item.event == "REPLIED" || frame.item.dispatch.as_ref().is_some_and(|d| d.response.emitted_events.iter().any(|e| e.event == "REPLIED")) {
+                return (true, sent);
+            }
+        }
+        (false, sent)
+    }
+
+    #[test]
+    fn a_session_traits_own_substrate_completion_emit_reaches_the_asking_tab() {
+        let (heard, sent) = described_to_tab(&["Describer", "Inspect"]);
+        assert!(heard, "tab-1's Inspect is never sent Describer's REPLIED; sent: {sent:?}");
+    }
+
+    #[test]
+    fn control_a_substrate_completion_emit_with_no_mounted_listener_is_not_sent() {
+        let (heard, sent) = described_to_tab(&["Deaf"]);
+        assert!(!heard, "tab-1 mounts no listener of REPLIED; sent: {sent:?}");
+    }
+
     /// [`replying_program`] with `Llm`'s `GO` reading a file, which is answered after the request.
     #[test]
     fn a_deferred_completions_emit_reaches_the_asking_tab_on_its_stream() {

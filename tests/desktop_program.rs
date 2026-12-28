@@ -201,7 +201,7 @@ fn keyed_canvas(id: u64) -> (std::sync::Arc<std::sync::Mutex<orbital_canvas::Sce
     (scene, woken)
 }
 
-fn key(code: keyboard_types::Code, state: keyboard_types::KeyState) -> blitz_traits::events::BlitzKeyEvent {
+fn key(code: keyboard_types::Code, state: blitz_traits::events::KeyState) -> blitz_traits::events::BlitzKeyEvent {
     blitz_traits::events::BlitzKeyEvent {
         key: keyboard_types::Key::Unidentified,
         code,
@@ -218,7 +218,8 @@ fn key(code: keyboard_types::Code, state: keyboard_types::KeyState) -> blitz_tra
 #[test]
 fn the_windows_keys_reach_the_canvas_that_declares_them() {
     use blitz_traits::canvas_access::{release_canvas_keys, route_canvas_key, unregister_canvas_access};
-    use keyboard_types::{Code, KeyState::{Pressed, Released}};
+    use blitz_traits::events::KeyState::{Pressed, Released};
+    use keyboard_types::Code;
     let (scene, woken) = keyed_canvas(9_200_001);
     let sent = || scene.lock().unwrap().take_scene_events().into_iter().map(|emit| emit.event).collect::<Vec<_>>();
 
