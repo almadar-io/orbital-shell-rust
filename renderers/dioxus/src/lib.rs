@@ -53,7 +53,7 @@ pub mod native;
 pub mod game;
 
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-pub(crate) mod canvas_access;
+pub mod canvas_access;
 
 /// The desktop host's loopback sign-in (std only; the browser, keychain and HTTPS glue sit behind the native features).
 #[cfg(not(target_arch = "wasm32"))]

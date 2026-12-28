@@ -33,6 +33,9 @@ orbital-canvas = { git = "https://github.com/almadar-io/orbital-canvas", branch 
 
 [dev-dependencies]
 dioxus-core = "0.7.9"
+blitz-traits = { version = "0.2.0", default-features = false }
+keyboard-types = "0.7.0"
+orbital-canvas = { git = "https://github.com/almadar-io/orbital-canvas", branch = "main" }
 
 [features]
 gpu = ["dep:orbital-canvas"]

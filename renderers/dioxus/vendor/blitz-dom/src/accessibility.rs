@@ -457,6 +457,11 @@ mod tests {
         fn access_action(&self, _: &str, _: CanvasAccessAction) {}
         fn text_input(&self, _: &str, _: &str, _: bool) {}
         fn key_input(&self, _: &str, _: &str, _: blitz_traits::canvas_access::CanvasKeyMods) {}
+        fn key_down(&self, _: &str, _: blitz_traits::canvas_access::CanvasKeyMods, _: bool) -> bool {
+            false
+        }
+        fn key_up(&self, _: &str) {}
+        fn release_keys(&self) {}
     }
 
     #[test]

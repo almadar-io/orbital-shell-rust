@@ -10,13 +10,26 @@ use orbital_canvas::mappers::scene::SemanticNode;
 use orbital_canvas::{AccessAction, KeyMods, SceneHost};
 use std::sync::{Arc, Mutex};
 
-pub(crate) struct SceneAccess {
+pub struct SceneAccess {
     host: Arc<Mutex<SceneHost>>,
+    /// Called once a key left the scene host events to send.
+    wake: Box<dyn Fn() + Send + Sync>,
 }
 
 impl SceneAccess {
-    pub(crate) fn new(host: Arc<Mutex<SceneHost>>) -> Self {
-        Self { host }
+    pub fn new(host: Arc<Mutex<SceneHost>>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { host, wake: Box::new(wake) }
+    }
+
+    fn keyed<R>(&self, act: impl FnOnce(&mut SceneHost) -> R) -> R {
+        let mut host = self.host.lock().expect("scene host poisoned");
+        let done = act(&mut host);
+        let unsent = host.has_scene_events();
+        drop(host);
+        if unsent {
+            (self.wake)();
+        }
+        done
     }
 }
 
@@ -47,6 +60,10 @@ fn access_action(action: CanvasAccessAction) -> AccessAction {
     }
 }
 
+fn key_mods(mods: CanvasKeyMods) -> KeyMods {
+    KeyMods { shift: mods.shift, alt: mods.alt, ctrl: mods.ctrl, meta: mods.meta }
+}
+
 impl CanvasAccessHost for SceneAccess {
     fn nodes(&self) -> Vec<CanvasAccessNode> {
         let host = self.host.lock().expect("scene host poisoned");
@@ -65,16 +82,19 @@ impl CanvasAccessHost for SceneAccess {
 
     fn key_input(&self, target: &str, key: &str, mods: CanvasKeyMods) {
         let mut host = self.host.lock().expect("scene host poisoned");
-        host.key_input(
-            target,
-            key,
-            KeyMods {
-                shift: mods.shift,
-                alt: mods.alt,
-                ctrl: mods.ctrl,
-                meta: mods.meta,
-            },
-        );
+        host.key_input(target, key, key_mods(mods));
+    }
+
+    fn key_down(&self, code: &str, mods: CanvasKeyMods, repeat: bool) -> bool {
+        self.keyed(|host| host.key_down(code, key_mods(mods), repeat))
+    }
+
+    fn key_up(&self, code: &str) {
+        self.keyed(|host| host.key_up(code));
+    }
+
+    fn release_keys(&self) {
+        self.keyed(SceneHost::release_keys);
     }
 }
 

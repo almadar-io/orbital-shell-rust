@@ -48,6 +48,11 @@ pub trait CanvasAccessHost: Send + Sync {
     fn access_action(&self, target: &str, action: CanvasAccessAction);
     fn text_input(&self, target: &str, text: &str, composing: bool);
     fn key_input(&self, target: &str, key: &str, mods: CanvasKeyMods);
+    /// A key went down, by its code; true when the canvas declares it.
+    fn key_down(&self, code: &str, mods: CanvasKeyMods, repeat: bool) -> bool;
+    fn key_up(&self, code: &str);
+    /// The window lost the keyboard.
+    fn release_keys(&self);
 }
 
 type Registry = Mutex<HashMap<u64, Arc<dyn CanvasAccessHost>>>;
@@ -166,14 +171,47 @@ pub fn route_key(host: &dyn CanvasAccessHost, focus: &CanvasFocus, event: &Blitz
     if !forward {
         return false;
     }
-    let mods = CanvasKeyMods {
+    host.key_input(&focus.target, &event.key.to_string(), key_mods(event));
+    true
+}
+
+fn key_mods(event: &BlitzKeyEvent) -> CanvasKeyMods {
+    CanvasKeyMods {
         shift: event.modifiers.contains(Modifiers::SHIFT),
         alt: event.modifiers.contains(Modifiers::ALT),
         ctrl: event.modifiers.contains(Modifiers::CONTROL),
         meta: event.modifiers.contains(Modifiers::META),
-    };
-    host.key_input(&focus.target, &event.key.to_string(), mods);
-    true
+    }
+}
+
+/// The mounted canvases, in mount order.
+fn canvases() -> Vec<Arc<dyn CanvasAccessHost>> {
+    let registry = registry().lock().expect("canvas access registry poisoned");
+    let mut hosts: Vec<_> = registry.iter().map(|(id, host)| (*id, host.clone())).collect();
+    hosts.sort_by_key(|(id, _)| *id);
+    hosts.into_iter().map(|(_, host)| host).collect()
+}
+
+/// A key anywhere in the window, for the canvases that declare it. `typing`: a text field holds the focus, so a
+/// press is its text; a release always arrives. Returns whether a canvas took the press.
+pub fn route_canvas_key(event: &BlitzKeyEvent, typing: bool) -> bool {
+    let code = event.code.to_string();
+    let mut taken = false;
+    for host in canvases() {
+        if event.state != KeyState::Pressed {
+            host.key_up(&code);
+        } else if !typing && !event.is_composing {
+            taken |= host.key_down(&code, key_mods(event), event.is_auto_repeating);
+        }
+    }
+    taken
+}
+
+/// The window lost the keyboard: every canvas releases the keys it holds.
+pub fn release_canvas_keys() {
+    for host in canvases() {
+        host.release_keys();
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +244,11 @@ mod tests {
                 .unwrap()
                 .push(format!("key {target} {key} {mods:?}"));
         }
+        fn key_down(&self, _: &str, _: CanvasKeyMods, _: bool) -> bool {
+            false
+        }
+        fn key_up(&self, _: &str) {}
+        fn release_keys(&self) {}
     }
 
     fn node(id: &str, role: &str, focused: bool) -> CanvasAccessNode {

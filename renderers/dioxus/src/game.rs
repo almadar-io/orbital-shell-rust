@@ -525,11 +525,11 @@ fn SceneCanvas(props: SceneCanvasProps) -> Element {
         move || GamePaintSource::new(node_cell, scene_key, host, wake)
     });
     use_hook({
-        let host = host.clone();
+        let (host, wake) = (host.clone(), wake.clone());
         move || {
             blitz_traits::canvas_access::register_canvas_access(
                 id,
-                Arc::new(crate::canvas_access::SceneAccess::new(host)),
+                Arc::new(crate::canvas_access::SceneAccess::new(host, move || wake.wake())),
             )
         }
     });

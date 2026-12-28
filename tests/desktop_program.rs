@@ -152,10 +152,11 @@ fn a_route_capture_of_a_boot_only_program_against_a_server_paints_the_kernel_ref
 }
 
 #[test]
-fn control_a_program_with_a_route_page_paints_the_refused_mount_against_an_unreachable_server() {
+fn control_a_program_with_a_route_page_says_an_unreachable_server_gave_no_answer() {
     let out = std::env::temp_dir().join(format!("orb-desktop-boot-control-{}", std::process::id()));
     let painted = served_shot(program(), Some("http://127.0.0.1:9"), &out).unwrap();
-    assert!(painted.contains("Connection refused") && !painted.contains("declares no orbitals"), "{painted}");
+    // EXEC-DIST-22.
+    assert!(painted.contains("We did not get an answer") && painted.contains("Try again") && !painted.contains("declares no orbitals"), "{painted}");
     std::fs::remove_dir_all(&out).unwrap();
 }
 
@@ -178,4 +179,62 @@ fn a_frame_after_the_windows_page_is_gone_runs_nothing() {
 fn control_a_frame_while_the_page_is_open_runs() {
     let page = rendered_page();
     assert!(page.in_runtime(orbital_client_dioxus::app::drive_remote_frame));
+}
+
+/// A mounted canvas that declares W (press and release) and Space, and how often it woke its page.
+fn keyed_canvas(id: u64) -> (std::sync::Arc<std::sync::Mutex<orbital_canvas::SceneHost>>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let mut scene = orbital_canvas::SceneHost::new();
+    scene
+        .set_scene(serde_json::json!({
+            "type": "canvas", "mode": "2d", "projection": "free", "camera": {"zoom": 1}, "drawables": [],
+            "keyMap": {"KeyW": "WALK", "Space": "CUT"}, "keyUpMap": {"KeyW": "STAND"}
+        }))
+        .unwrap();
+    scene.take_scene_events();
+    let scene = std::sync::Arc::new(std::sync::Mutex::new(scene));
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = woken.clone();
+    let access = orbital_client_dioxus::canvas_access::SceneAccess::new(scene.clone(), move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    blitz_traits::canvas_access::register_canvas_access(id, std::sync::Arc::new(access));
+    (scene, woken)
+}
+
+fn key(code: keyboard_types::Code, state: keyboard_types::KeyState) -> blitz_traits::events::BlitzKeyEvent {
+    blitz_traits::events::BlitzKeyEvent {
+        key: keyboard_types::Key::Unidentified,
+        code,
+        modifiers: keyboard_types::Modifiers::empty(),
+        location: keyboard_types::Location::Standard,
+        is_auto_repeating: false,
+        is_composing: false,
+        state,
+        text: None,
+    }
+}
+
+/// One test: the canvases of a process share one registry.
+#[test]
+fn the_windows_keys_reach_the_canvas_that_declares_them() {
+    use blitz_traits::canvas_access::{release_canvas_keys, route_canvas_key, unregister_canvas_access};
+    use keyboard_types::{Code, KeyState::{Pressed, Released}};
+    let (scene, woken) = keyed_canvas(9_200_001);
+    let sent = || scene.lock().unwrap().take_scene_events().into_iter().map(|emit| emit.event).collect::<Vec<_>>();
+
+    assert!(route_canvas_key(&key(Code::KeyW, Pressed), false));
+    assert_eq!(sent(), ["WALK"]);
+    assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1, "the page is woken to send it");
+    route_canvas_key(&key(Code::KeyW, Released), true);
+    assert_eq!(sent(), ["STAND"], "a release arrives although a text field took the focus since");
+
+    route_canvas_key(&key(Code::KeyW, Pressed), false);
+    release_canvas_keys();
+    assert_eq!(sent(), ["WALK", "STAND"], "a window that loses the keyboard lets go");
+
+    assert!(!route_canvas_key(&key(Code::Space, Pressed), true), "control: typed into a text field");
+    assert!(!route_canvas_key(&key(Code::KeyQ, Pressed), false), "control: not declared");
+    unregister_canvas_access(9_200_001);
+    assert!(!route_canvas_key(&key(Code::Space, Pressed), false), "control: the canvas is gone");
+    assert!(sent().is_empty());
 }

@@ -17,7 +17,8 @@ use blitz_traits::events::{
     UiEvent, WheelDeltaMode,
 };
 use blitz_traits::canvas_access::{
-    canvas_access_host, canvas_focus, route_ime, route_key, CanvasAccessHost, CanvasFocus,
+    canvas_access_host, canvas_focus, release_canvas_keys, route_canvas_key, route_ime, route_key, CanvasAccessHost,
+    CanvasFocus, CanvasFocusKind,
 };
 use blitz_traits::shell::Viewport;
 use winit::keyboard::PhysicalKey;
@@ -320,6 +321,18 @@ impl<Rend: WindowRenderer> View<Rend> {
         let host = canvas_access_host(scene_id)?;
         let focus = canvas_focus(&host.nodes())?;
         Some((host, focus, canvas_id))
+    }
+
+    /// ORBITAL PATCH: whether a text field, the page's or a canvas's, holds the focus.
+    fn typing(&self) -> bool {
+        let field = self
+            .doc
+            .get_focussed_node_id()
+            .and_then(|id| self.doc.get_node(id))
+            .and_then(|node| node.element_data())
+            .and_then(|element| element.text_input_data())
+            .is_some();
+        field || self.canvas_input().is_some_and(|(_, focus, _)| focus.kind == CanvasFocusKind::Textbox)
     }
 
     /// ORBITAL PATCH: park the input method's candidate window at the focused canvas text box.
@@ -654,6 +667,11 @@ impl<Rend: WindowRenderer> View<Rend> {
                         }
                     }
                 }
+                // ORBITAL PATCH: the keys a canvas declares, wherever the focus is.
+                if route_canvas_key(&key_event_data, self.typing()) {
+                    self.request_redraw();
+                    return;
+                }
                 let event = if event.state.is_pressed() {
                     UiEvent::KeyDown(key_event_data)
                 } else {
@@ -710,7 +728,10 @@ impl<Rend: WindowRenderer> View<Rend> {
             WindowEvent::HoveredFile(_) => {}
             WindowEvent::HoveredFileCancelled => {}
             WindowEvent::Focused(true) => self.request_redraw(),
-            WindowEvent::Focused(false) => self.leave_pointer(),
+            WindowEvent::Focused(false) => {
+                release_canvas_keys();
+                self.leave_pointer();
+            }
 
             // Touch and motion events
             // ORBITAL PATCH: multi-touch. Every finger reaches the DOM as a touch event on every platform; the
