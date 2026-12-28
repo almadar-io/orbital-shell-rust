@@ -6484,7 +6484,8 @@ mod tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Gate" }] }],
                 "traits": [{ "name": "Gate", "linkedEntity": "Run", "dispatch": "client",
                     "stateMachine": { "states": [{ "name": "busy", "isInitial": true }, { "name": "open" }],
-                        "transitions": [{ "from": "open", "to": "busy", "event": "NEXT", "guard": ["=", "@entity.queued", 2] }] } }] }]
+                        "transitions": [{ "from": "open", "to": "open", "event": "TYPE", "effects": [["set", "@entity.queued", 2]] },
+                            { "from": "open", "to": "busy", "event": "NEXT", "guard": ["=", "@entity.queued", 2] }] } }] }]
         }))
         .unwrap();
         runtime.register_schema(schema).unwrap();
