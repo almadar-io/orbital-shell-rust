@@ -12568,25 +12568,20 @@ mod tests {
         }
     }
 
-    /// A store driver behind a named pipe: while `held` is set a read it was asked waits.
+    /// `held` keeps the store driver's read waiting, `tick` the read `Clock`'s step completes on.
     #[cfg(unix)]
     struct ReadGate {
         held: Arc<std::sync::atomic::AtomicBool>,
+        tick: Arc<std::sync::atomic::AtomicBool>,
         verdict: std::path::PathBuf,
     }
 
-    /// `ann`'s chat where only the memberships are the driver's. `SAVE` writes a
-    /// message in the host's own store, answers it as a row judged by `@held`, and has `Clock` complete a keyed read
-    /// later, which pushes a frame to the asking session.
+    /// A named pipe made at `pipe`: a read of it waits while the answered flag is set.
     #[cfg(unix)]
-    fn gated_chat_host() -> (Arc<Host>, ReadGate) {
-        let dir = scratch_dir();
-        let (pipe, verdict, tick) = (dir.join("gate"), dir.join("verdict"), dir.join("tick"));
-        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().expect("mkfifo runs").success(), "mkfifo failed at {pipe:?}");
-        std::fs::write(&verdict, "ok").unwrap();
-        std::fs::write(&tick, "ok").unwrap();
+    fn gated_pipe(pipe: &std::path::Path) -> Arc<std::sync::atomic::AtomicBool> {
+        assert!(std::process::Command::new("mkfifo").arg(pipe).status().expect("mkfifo runs").success(), "mkfifo failed at {pipe:?}");
         let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (feeding, fed) = (Arc::clone(&held), pipe.clone());
+        let (feeding, fed) = (Arc::clone(&held), pipe.to_path_buf());
         // Opening for write waits for a reader; the reader's read ends only when this end closes.
         std::thread::spawn(move || {
             while let Ok(end) = std::fs::OpenOptions::new().write(true).open(&fed) {
@@ -12597,6 +12592,18 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
+        held
+    }
+
+    /// `ann`'s chat where only the memberships are the driver's. `SAVE` writes a
+    /// message in the host's own store, answers it as a row judged by `@held`, and has `Clock` complete a keyed read
+    /// later, which pushes a frame to the asking session.
+    #[cfg(unix)]
+    fn gated_chat_host() -> (Arc<Host>, ReadGate) {
+        let dir = scratch_dir();
+        let (pipe, verdict, tick) = (dir.join("gate"), dir.join("verdict"), dir.join("tick"));
+        std::fs::write(&verdict, "ok").unwrap();
+        let (held, tick_held) = (gated_pipe(&pipe), gated_pipe(&tick));
 
         let fields = |names: &[&str]| names.iter().map(|name| serde_json::json!({ "name": name, "type": "string" })).collect::<Vec<_>>();
         let mut member = fields(&["id", "channel"]);
@@ -12651,7 +12658,7 @@ mod tests {
         host.register_schema(signing_program()).unwrap();
         host.register_schema(serde_json::from_value(program).expect("the program parses")).unwrap();
         sign_in(&host, "ann", "ann");
-        (host, ReadGate { held, verdict })
+        (host, ReadGate { held, tick: tick_held, verdict })
     }
 
     type ToldAnswer = std::sync::mpsc::Receiver<Result<Value, LegFailure>>;
@@ -12664,16 +12671,18 @@ mod tests {
         rx
     }
 
-    /// Reads the stream for `window`, or until it sent a frame-carrying push when `until_push`: each item's frame
-    /// start (`None`: no frames) and its text.
-    fn read_stream(host: &Host, stream: &mut orbital_core::runtime::kernel::LiveStream, window: std::time::Duration, until_push: bool) -> Vec<(Option<u64>, String)> {
+    /// Each item's frame versions `(from, to)` (`None`: no frames) and its text.
+    type StreamRead = Vec<(Option<(u64, u64)>, String)>;
+
+    /// Reads the stream for `window`, or until it sent a frame-carrying push when `until_push`.
+    fn read_stream(host: &Host, stream: &mut orbital_core::runtime::kernel::LiveStream, window: std::time::Duration, until_push: bool) -> StreamRead {
         let (mut read, deadline) = (Vec::new(), std::time::Instant::now() + window);
         while std::time::Instant::now() < deadline {
             match stream.next(&host.kernel).expect("the items are judged") {
                 Some(frame) => {
-                    let from = frame.item.dispatch.as_ref().and_then(|d| d.response.frames.as_ref()).map(|f| f.from);
-                    read.push((from, serde_json::to_string(&frame.item).unwrap()));
-                    if until_push && from.is_some() {
+                    let span = frame.item.dispatch.as_ref().and_then(|d| d.response.frames.as_ref()).map(|f| (f.from, f.to));
+                    read.push((span, serde_json::to_string(&frame.item).unwrap()));
+                    if until_push && span.is_some() {
                         break;
                     }
                 }
@@ -12683,58 +12692,71 @@ mod tests {
         read
     }
 
-    fn wait_for_tick(host: &Host) {
+    fn wait_until(never: &str, done: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let state = host.kernel.host_turn(Some("ann")).snapshot_trait("Clock", None).state;
-            if state == "ticked" {
-                return;
-            }
-            assert!(std::time::Instant::now() < deadline, "the step after the request never ran, so no push was made; Clock is `{state}`");
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{never}");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
+    fn wait_for_tick(host: &Host) {
+        wait_until("the step after the request never ran, so no push was made", || host.kernel.host_turn(Some("ann")).snapshot_trait("Clock", None).state == "ticked");
+    }
+
     /// `ann` saves with her page and stream open; `hold` keeps the answer's membership read waiting until the step
-    /// after it has committed; `refuse` has the driver fail that read.
+    /// after it has committed; `refuse` has the driver fail that read. That step completes only once the answer is
+    /// sealed (`hold`) or told, so its push is always the one sealed after.
     #[cfg(unix)]
     fn save_then_push(hold: bool, refuse: bool) {
         use std::sync::atomic::Ordering::SeqCst;
         let (host, gate) = gated_chat_host();
-        chat_opened(&host, "ann", true, false).unwrap_or_else(|(message, code, _)| panic!("the page was refused with {code}: {message}"));
+        let opened = chat_opened(&host, "ann", true, false).unwrap_or_else(|(message, code, _)| panic!("the page was refused with {code}: {message}"));
+        let opened: serde_json::Value = serde_json::from_str(&opened).unwrap();
+        let mounted = opened["frames"]["to"].as_u64().unwrap_or_else(|| panic!("the opening carries no frame versions: {opened}"));
         let mut stream = host.kernel.open_live_stream("ann", None).expect("the stream opens");
         read_stream(&host, &mut stream, std::time::Duration::from_millis(200), false);
         gate.held.store(hold, SeqCst);
+        gate.tick.store(true, SeqCst);
         if refuse {
             std::fs::remove_file(&gate.verdict).unwrap();
         }
         let answer = ask_save(&host);
         let mut early = Vec::new();
         if hold {
+            wait_until("the answer was not sealed while its membership read was held", || host.kernel.host_turn(Some("ann")).frames_since(0).is_some_and(|delta| delta.to > mounted));
+            gate.tick.store(false, SeqCst);
             wait_for_tick(&host);
             early = read_stream(&host, &mut stream, std::time::Duration::from_millis(500), false);
             let told = answer.try_recv();
             assert!(told.is_err(), "the answer was told while its membership read was held: {:?}", told.map(|t| t.map(|v| orbital_core::json_value::value_to_json(&v).to_string()).map_err(|e| e.0)));
-            assert!(early.iter().all(|(from, _)| from.is_none()), "a push sealed after the request left before its answer was told: {early:?}");
             gate.held.store(false, SeqCst);
         }
         let told = answer.recv_timeout(std::time::Duration::from_secs(10)).expect("the request is answered");
-        let end = match told {
+        gate.tick.store(false, SeqCst);
+        let answered = match told {
             Ok(value) => {
                 let value = orbital_core::json_value::value_to_json(&value);
                 assert!(!refuse, "the failed membership read was answered: {value}");
                 assert!(value.to_string().contains("saved"), "a member is answered the saved row: {value}");
-                Some(value["frames"]["to"].as_u64().unwrap_or_else(|| panic!("the answer carries no frame versions: {value}")))
+                let versions = value["frames"]["from"].as_u64().zip(value["frames"]["to"].as_u64());
+                Some(versions.unwrap_or_else(|| panic!("the answer carries no frame versions: {value}")))
             }
             Err((message, code, _)) => {
                 assert!(refuse, "refused with {code}: {message}");
                 None
             }
         };
+        // Versions order the stream: what left before the answer was told ends at or before the answer's frames. A refusal
+        // names no versions, and nothing sealed after it may leave before it.
+        match answered {
+            Some((from, _)) => assert!(early.iter().filter_map(|(span, _)| *span).all(|(_, to)| to <= from), "a push sealed after the answer left before it (its frames start at {from}): {early:?}"),
+            None => assert!(early.iter().all(|(span, _)| span.is_none()), "a push sealed after the refused answer left before the refusal: {early:?}"),
+        }
         let mut read = early;
         read.extend(read_stream(&host, &mut stream, std::time::Duration::from_secs(10), true));
         assert!(read.iter().all(|(_, text)| !text.contains("resync")), "the stream asked for a resync: {read:?}");
-        assert!(read.iter().any(|(from, _)| from.is_some_and(|from| end.is_none_or(|end| from >= end))), "no push followed the answer (its frames end at {end:?}): {read:?}");
+        assert!(read.iter().any(|(span, _)| span.is_some_and(|(from, _)| answered.is_none_or(|(_, end)| from >= end))), "no push followed the answer (its frames are {answered:?}): {read:?}");
     }
 
     #[cfg(unix)]
