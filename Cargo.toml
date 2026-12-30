@@ -9,7 +9,7 @@ description = "Rust shell for the Orbital compiler"
 
 # The orb versions this shell program runs under (its npm package records it as orbProgram.compiler).
 [package.metadata.orb]
-language = "^1"
+language = ">=1.7"
 [dependencies]
 orbital-core = { git = "https://github.com/almadar-io/orbital-core", branch = "main" }
 orbital-core-tier = { git = "https://github.com/almadar-io/orbital-core", branch = "main" }
