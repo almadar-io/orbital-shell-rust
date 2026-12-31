@@ -1,5 +1,5 @@
 [package]
-version = "18.4.0"
+version = "19.0.0"
 name = "orbital-shell-rust"
 edition = "2021"
 license = "Apache-2.0"
