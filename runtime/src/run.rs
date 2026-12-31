@@ -91,7 +91,17 @@ fn hold_looking(host: &Host, stop: &Stop) -> (RunEnd, u64) {
     loop {
         looks += 1;
         let seen = bell.generation();
-        if host.open_calls().is_empty() && !kernel.work_owed() {
+        if host.open_calls().is_empty() && !kernel.work_owed() && bell.generation() == seen {
+            tracing::info!(
+                target: orbital_core::logging::ns::RUNTIME_KERNEL,
+                looks,
+                owners = kernel.owner_work_in_flight(),
+                due_ticks = kernel.due_ticks_open(),
+                background_ticks = ?kernel.program_turn().pending_background_ticks(),
+                host_work = kernel.work_in_flight(),
+                queued_program_messages = kernel.queued_program_messages(),
+                "the run ends idle: no open call and no work owed"
+            );
             return (RunEnd::Idle, looks);
         }
         if stop.stopped() {
