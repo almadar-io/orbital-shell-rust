@@ -107,6 +107,8 @@ pub struct HostConfig {
     pub halves: ProgramHalves,
     /// Where the files this program reads are recorded, when its host reuses what rests on them; `None` records nothing.
     pub reads: Option<orbital_core::read_set::ReadRecorder>,
+    /// What the program's pure callbacks made in its last run, for a host that keeps it (EXEC-EVAL-15).
+    pub kept_results: Option<Arc<orbital_core::evaluator::kept_results::KeptResults>>,
 }
 
 impl std::fmt::Debug for HostConfig {
@@ -121,6 +123,7 @@ impl std::fmt::Debug for HostConfig {
             .field("compile_islands", &self.compile_islands)
             .field("halves", &self.halves)
             .field("reads", &self.reads)
+            .field("kept_results", &self.kept_results.is_some())
             .finish()
     }
 }
@@ -779,6 +782,7 @@ impl Default for HostConfig {
             compile_islands: None,
             halves: ProgramHalves::Whole,
             reads: None,
+            kept_results: None,
         }
     }
 }
@@ -794,6 +798,7 @@ impl From<HostConfig> for KernelConfig {
         kernel.clock = config.clock;
         kernel.runtime_rows_in_kernel = config.runtime_rows_in_kernel;
         kernel.halves = config.halves;
+        kernel.kept_results = config.kept_results;
         kernel
     }
 }
