@@ -83,7 +83,10 @@ pub fn embedded_font_context() -> parley::FontContext {
 /// it to `path` as a PNG.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_png(path: &std::path::Path, width: u32, height: u32) -> Result<(), String> {
-    settle_with::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(width, height, 1.0, |_, buffer| write_png(path, width, height, buffer))
+    settle_with::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(width, height, 1.0, |_, buffer| {
+        on_white(buffer);
+        write_png(path, width, height, buffer)
+    })
 }
 
 /// The axes a touch at CSS point (`x`, `y`) of the settled `width` × `height` app may pan (`touch-action`); `None`
@@ -98,13 +101,47 @@ pub fn touch_pan_axes_at(width: u32, height: u32, x: f32, y: f32) -> Option<(boo
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_gpu_png(path: &std::path::Path, width: u32, height: u32) -> Result<(), String> {
-    capture_gpu_png_scaled(path, width, height, 1.0)
+    capture_gpu_png_scaled(path, width, height, 1.0, false)
 }
 
-/// `width`×`height` physical pixels at device pixel ratio `scale` (CSS size = physical / `scale`).
+/// `width`×`height` physical pixels at device pixel ratio `scale` (CSS size = physical / `scale`); `transparent`
+/// leaves what nothing painted clear instead of white.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn capture_gpu_png_scaled(path: &std::path::Path, width: u32, height: u32, scale: f32) -> Result<(), String> {
-    settle_with::<anyrender_vello::VelloImageRenderer, _>(width, height, scale, |_, buffer| write_png(path, width, height, buffer))
+pub fn capture_gpu_png_scaled(path: &std::path::Path, width: u32, height: u32, scale: f32, transparent: bool) -> Result<(), String> {
+    settle_with::<anyrender_vello::VelloImageRenderer, _>(width, height, scale, |_, buffer| {
+        if transparent {
+            straight_alpha(buffer);
+        } else {
+            on_white(buffer);
+        }
+        write_png(path, width, height, buffer)
+    })
+}
+
+/// The rasterizer leaves unpainted pixels transparent (premultiplied); composite onto white.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_white(buffer: &mut [u8]) {
+    for px in buffer.chunks_exact_mut(4) {
+        let blank = 255 - px[3];
+        for channel in &mut px[..3] {
+            *channel = channel.saturating_add(blank);
+        }
+        px[3] = 255;
+    }
+}
+
+/// Premultiplied colour to the straight alpha a PNG carries.
+#[cfg(not(target_arch = "wasm32"))]
+fn straight_alpha(buffer: &mut [u8]) {
+    for px in buffer.chunks_exact_mut(4) {
+        let alpha = u32::from(px[3]);
+        for channel in &mut px[..3] {
+            *channel = match alpha {
+                0 => 0,
+                _ => ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8,
+            };
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -167,7 +204,7 @@ fn settle_with<R: OffscreenPaintRegistry, T>(
     width: u32,
     height: u32,
     scale: f32,
-    finish: impl FnOnce(&dioxus_native::DioxusDocument, &[u8]) -> Result<T, String>,
+    finish: impl FnOnce(&dioxus_native::DioxusDocument, &mut [u8]) -> Result<T, String>,
 ) -> Result<T, String> {
     use blitz_dom::{Document as _, DocumentConfig};
     use blitz_paint::paint_scene;
@@ -253,7 +290,7 @@ fn settle_with<R: OffscreenPaintRegistry, T>(
     const ANIMATION_SETTLE_SECS: f64 = 1.5;
     doc.resolve(0.0);
     doc.resolve(ANIMATION_SETTLE_SECS);
-    let mut buffer = vec![255u8; width as usize * height as usize * 4];
+    let mut buffer = vec![0u8; width as usize * height as usize * 4];
     renderer.render(
         |painter| paint_scene(painter, &doc, scale as f64, width, height),
         &mut buffer,
@@ -262,17 +299,31 @@ fn settle_with<R: OffscreenPaintRegistry, T>(
     // repaints what the program answers, so the capture does too until a few frames pass with nothing new.
     const REPORT_FRAME: std::time::Duration = std::time::Duration::from_millis(20);
     const REPORT_FRAMES_MAX: usize = 250;
+    // A picture or model the first paint asked for is fetched on worker threads: waiting for it does not use up the
+    // report frames, and its arrival (a new generation) paints again.
+    const ASSET_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+    let assets_asked = std::time::Instant::now();
+    let mut painted_generation = None;
     const QUIET_FRAMES: usize = 25;
     let mut quiet = 0;
-    for _ in 0..REPORT_FRAMES_MAX {
+    let mut frames = 0;
+    while frames < REPORT_FRAMES_MAX {
         std::thread::sleep(REPORT_FRAME);
-        let mut changed = doc.poll(None);
+        let fetching = orbital_canvas::asset::pending();
+        if fetching == 0 {
+            frames += 1;
+        } else if assets_asked.elapsed() >= ASSET_DEADLINE {
+            return Err(format!("{fetching} asset(s) still loading after {} s", ASSET_DEADLINE.as_secs()));
+        }
+        let generation = orbital_canvas::asset::generation();
+        let mut changed = doc.poll(None) | (painted_generation != Some(generation));
+        painted_generation = Some(generation);
         while let Some(op) = ops.borrow_mut().pop_front() {
             doc.create_head_element(&op.name, &op.attributes, &op.contents);
             changed = true;
         }
         if !changed {
-            quiet += 1;
+            quiet = if fetching == 0 { quiet + 1 } else { 0 };
             if quiet >= QUIET_FRAMES {
                 break;
             }
@@ -280,21 +331,13 @@ fn settle_with<R: OffscreenPaintRegistry, T>(
         }
         quiet = 0;
         doc.resolve(ANIMATION_SETTLE_SECS);
-        buffer.fill(255);
+        buffer.fill(0);
         renderer.render(
             |painter| paint_scene(painter, &doc, scale as f64, width, height),
             &mut buffer,
         );
     }
-    // The rasterizer leaves unpainted pixels transparent (premultiplied); composite onto white.
-    for px in buffer.chunks_exact_mut(4) {
-        let blank = 255 - px[3];
-        for channel in &mut px[..3] {
-            *channel = channel.saturating_add(blank);
-        }
-        px[3] = 255;
-    }
-    finish(&doc, &buffer)
+    finish(&doc, &mut buffer)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

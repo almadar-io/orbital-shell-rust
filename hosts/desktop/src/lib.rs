@@ -22,7 +22,7 @@ use std::sync::Arc;
 pub struct Desktop;
 
 /// Screenshot size, the egui client's default window.
-const DEFAULT_VIEWPORT: CaptureViewport = CaptureViewport { width: 1280, height: 900, scale: 1.0 };
+const DEFAULT_VIEWPORT: CaptureViewport = CaptureViewport { width: 1280, height: 900, scale: 1.0, transparent: false, needs_assets: false };
 const TEXT_COLUMNS: u16 = 160;
 const TEXT_ROWS: u16 = 50;
 /// A route capture runs at most this many host frames, `FRAME_MS` apart, before painting.
@@ -92,7 +92,12 @@ impl Surface {
         match self {
             Surface::Dioxus => {
                 let path = PathBuf::from(format!("{}.png", stem.display()));
-                offscreen::capture_gpu_png_scaled(&path, viewport.width, viewport.height, viewport.scale)?;
+                offscreen::capture_gpu_png_scaled(&path, viewport.width, viewport.height, viewport.scale, viewport.transparent)?;
+                let missing = if viewport.needs_assets { orbital_canvas::asset::failed_assets() } else { Vec::new() };
+                if !missing.is_empty() {
+                    let named: Vec<String> = missing.iter().map(|a| format!("{}: {}", a.url, a.reason)).collect();
+                    return Err(format!("assets not fetched: {}", named.join("; ")));
+                }
                 Ok(path)
             }
             Surface::Tui(app) => {

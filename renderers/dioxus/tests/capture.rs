@@ -1,7 +1,7 @@
 //! The offscreen capture paints the mounted app to a PNG with no window.
 #![cfg(all(feature = "native", not(target_arch = "wasm32")))]
 
-use orbital_client_dioxus::offscreen::{capture_gpu_png, capture_png};
+use orbital_client_dioxus::offscreen::{capture_gpu_png, capture_gpu_png_scaled, capture_png};
 use orbital_client_dioxus::shell::mount_core;
 
 fn program(main: serde_json::Value) -> String {
@@ -1585,4 +1585,48 @@ fn loader_over_canvas(ready: bool) -> String {
         }]
     })
     .to_string()
+}
+
+/// A PNG of one colour, served `late` after it is asked for.
+fn late_picture(late: std::time::Duration) -> String {
+    use std::io::{Read, Write};
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&[255, 0, 0, 255]).unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/late.png", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0u8; 2048]);
+            std::thread::sleep(late);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", png.len());
+            let _ = stream.write_all(&png);
+        }
+    });
+    url
+}
+
+#[test]
+fn a_capture_waits_for_a_late_picture_and_can_leave_the_ground_clear() {
+    let dir = std::env::temp_dir().join(format!("dioxus-late-picture-{}", std::process::id()));
+    let canvas = |url: &str| {
+        program(serde_json::json!({
+            "type": "canvas", "mode": "2d", "projection": "free", "painter": "orbital", "camera": { "mode": "top-down", "zoom": 1 }, "worldWidth": 200, "worldHeight": 200, "backgroundColor": "transparent",
+            "drawables": [{ "type": "draw-sprite", "id": "s", "position": { "x": 20, "y": 20 }, "width": 60, "height": 60, "asset": { "url": url } }]
+        }))
+    };
+    mount_core(&canvas(&late_picture(std::time::Duration::from_millis(1500)))).unwrap();
+    let clear = dir.join("clear.png");
+    capture_gpu_png_scaled(&clear, 200, 200, 1.0, true).unwrap();
+    assert!(red_pixels(&clear) > 2500, "the picture arrived after the first paint and is in the capture: {} red, not fetched: {:?}", red_pixels(&clear), orbital_canvas::asset::failed_assets());
+    let corner = |path: &std::path::Path| capture_rgba(path)[(199 * 200 + 199) * 4 + 3];
+    assert_eq!(corner(&clear), 0, "what nothing painted stays clear: {:?}", capture_rgba(&clear).chunks_exact(4).step_by(200 * 20 + 20).map(<[u8]>::to_vec).collect::<Vec<_>>());
+    let white = dir.join("white.png");
+    capture_gpu_png(&white, 200, 200).unwrap();
+    assert_eq!(corner(&white), 255, "control: an opaque capture is on white");
+    std::fs::remove_dir_all(&dir).ok();
 }

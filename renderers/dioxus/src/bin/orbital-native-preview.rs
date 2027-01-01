@@ -221,6 +221,7 @@ fn main() {
                 width,
                 height,
                 capture_scale,
+                false,
             )
             .unwrap_or_else(|e| panic!("GPU capture {path} failed: {e}"));
         }

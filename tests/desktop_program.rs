@@ -97,7 +97,7 @@ fn png_size(path: &Path) -> (u32, u32) {
 #[test]
 fn a_screenshot_without_a_route_is_captured_at_the_asked_viewport() {
     let out = std::env::temp_dir().join(format!("orb-desktop-viewport-{}", std::process::id()));
-    let viewport = orbital_core::desktop_protocol::CaptureViewport { width: 320, height: 200, scale: 2.0 };
+    let viewport = orbital_core::desktop_protocol::CaptureViewport::new(320, 200, 2.0);
     let asked = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "v".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: Some(viewport), themes_css: Some("/* test sheet */".into()) }).unwrap());
     assert_eq!(png_size(&asked[0]), (320, 200));
     let default = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: "d".into(), schema: Box::new(program()), out_dir: out.clone(), route: None, server: None, viewport: None, themes_css: Some("/* test sheet */".into()) }).unwrap());
@@ -108,7 +108,7 @@ fn a_screenshot_without_a_route_is_captured_at_the_asked_viewport() {
 /// The picture of the program's first page with `css` added to colours that tell the page from what surrounds it.
 fn coloured_shot(item: &str, css: &str, out: &Path) -> Vec<u8> {
     let sheet = format!(".almadar-orbital-dioxus {{ background: #00ff00; height: 100%; }} .ui-slot-renderer {{ background: #ff0000; height: 100%; }} {css}");
-    let viewport = orbital_core::desktop_protocol::CaptureViewport { width: 320, height: 200, scale: 1.0 };
+    let viewport = orbital_core::desktop_protocol::CaptureViewport::new(320, 200, 1.0);
     let shot = files(request(Path::new(BINARY), DesktopRequest::Screenshot { renderer: "dioxus".into(), item: item.into(), schema: Box::new(program()), out_dir: out.to_path_buf(), route: None, server: None, viewport: Some(viewport), themes_css: Some(sheet) }).unwrap());
     std::fs::read(&shot[0]).unwrap()
 }
