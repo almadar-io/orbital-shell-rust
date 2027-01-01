@@ -105,6 +105,8 @@ pub struct HostConfig {
     pub compile_islands: Option<std::path::PathBuf>,
     /// Whether another kernel runs the other half of the programs this host boots (`KernelConfig::halves`, EXEC-TICK-3).
     pub halves: ProgramHalves,
+    /// Where the files this program reads are recorded, when its host reuses what rests on them; `None` records nothing.
+    pub reads: Option<orbital_core::read_set::ReadRecorder>,
 }
 
 impl std::fmt::Debug for HostConfig {
@@ -118,6 +120,7 @@ impl std::fmt::Debug for HostConfig {
             .field("role", &self.role)
             .field("compile_islands", &self.compile_islands)
             .field("halves", &self.halves)
+            .field("reads", &self.reads)
             .finish()
     }
 }
@@ -323,6 +326,11 @@ impl orbital_core::effects::executor::SubstrateHandler for SelfSubstrate {
 
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, orbital_core::effects::executor::SubstrateFailure> {
         self.run_for(&Posted::default(), op, args)
+    }
+
+    /// The ops this host answers itself rest on its kernel and are followed by nobody.
+    fn follows_reads(&self, op: &str) -> bool {
+        !matches!(op, "program/live" | "program/dispatch" | "program/inputs" | "program/resolve-rows") && self.host.as_ref().is_some_and(|host| host.follows_reads(op))
     }
 
     /// The op for the asking dispatch's tab, in its route mount (the kernel's sink names both on the asker).
@@ -770,6 +778,7 @@ impl Default for HostConfig {
             role: KernelRole::CommandLine,
             compile_islands: None,
             halves: ProgramHalves::Whole,
+            reads: None,
         }
     }
 }
@@ -1541,6 +1550,9 @@ impl Host {
         let mut os_handles = OsHandles::default();
         if let Some(anchors) = config.anchors.clone() {
             os_handles.anchors = anchors;
+        }
+        if let Some(reads) = config.reads.clone() {
+            let _ = os_handles.reads.set(reads);
         }
         #[cfg(feature = "gpu")]
         os_handles.install_gpu(Arc::new(orbital_canvas::GpuHost::new()));
