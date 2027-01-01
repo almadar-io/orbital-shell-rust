@@ -109,10 +109,8 @@ pub fn capture_gpu_png(path: &std::path::Path, width: u32, height: u32) -> Resul
 #[cfg(not(target_arch = "wasm32"))]
 pub fn capture_gpu_png_scaled(path: &std::path::Path, width: u32, height: u32, scale: f32, transparent: bool) -> Result<(), String> {
     settle_with::<anyrender_vello::VelloImageRenderer, _>(width, height, scale, |_, buffer| {
-        if transparent {
-            straight_alpha(buffer);
-        } else {
-            on_white(buffer);
+        if !transparent {
+            straight_on_white(buffer);
         }
         write_png(path, width, height, buffer)
     })
@@ -130,17 +128,15 @@ fn on_white(buffer: &mut [u8]) {
     }
 }
 
-/// Premultiplied colour to the straight alpha a PNG carries.
+/// The GPU rasterizer writes straight alpha, as a PNG carries it; composite onto white.
 #[cfg(not(target_arch = "wasm32"))]
-fn straight_alpha(buffer: &mut [u8]) {
+fn straight_on_white(buffer: &mut [u8]) {
     for px in buffer.chunks_exact_mut(4) {
         let alpha = u32::from(px[3]);
         for channel in &mut px[..3] {
-            *channel = match alpha {
-                0 => 0,
-                _ => ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8,
-            };
+            *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
         }
+        px[3] = 255;
     }
 }
 
@@ -316,6 +312,9 @@ fn settle_with<R: OffscreenPaintRegistry, T>(
             return Err(format!("{fetching} asset(s) still loading after {} s", ASSET_DEADLINE.as_secs()));
         }
         let generation = orbital_canvas::asset::generation();
+        if crate::shell::drive_ticks() {
+            crate::app::poke_rerender();
+        }
         let mut changed = doc.poll(None) | (painted_generation != Some(generation));
         painted_generation = Some(generation);
         while let Some(op) = ops.borrow_mut().pop_front() {

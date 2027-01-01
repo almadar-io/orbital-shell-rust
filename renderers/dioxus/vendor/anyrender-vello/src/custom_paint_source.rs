@@ -84,7 +84,10 @@ impl CustomPaintCtx<'_> {
     }
 
     pub fn register_texture(&mut self, texture: Texture) -> TextureHandle {
-        TextureHandle(self.renderer.register_texture(texture))
+        // A canvas paints premultiplied colour (as a web canvas does); vello's own default takes it for straight.
+        let mut image = self.renderer.register_texture(texture);
+        image.alpha_type = peniko::ImageAlphaType::AlphaPremultiplied;
+        TextureHandle(image)
     }
 
     pub fn unregister_texture(&mut self, handle: TextureHandle) {

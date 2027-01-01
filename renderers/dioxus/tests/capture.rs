@@ -1630,3 +1630,44 @@ fn a_capture_waits_for_a_late_picture_and_can_leave_the_ground_clear() {
     assert_eq!(corner(&white), 255, "control: an opaque capture is on white");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_clear_capture_keeps_the_colour_of_a_half_clear_edge() {
+    let dir = std::env::temp_dir().join(format!("dioxus-half-clear-{}", std::process::id()));
+    mount_core(&program(serde_json::json!({
+        "type": "canvas", "mode": "2d", "projection": "free", "painter": "orbital", "camera": { "mode": "top-down", "zoom": 1 }, "worldWidth": 200, "worldHeight": 200, "backgroundColor": "transparent",
+        "drawables": [{ "type": "draw-shape", "id": "s", "shape": "rect", "anchor": "top-left", "position": { "x": 0, "y": 0 }, "width": 200, "height": 200, "fill": "rgba(100,40,0,0.5)" }]
+    })))
+    .unwrap();
+    let middle = |path: &std::path::Path| capture_rgba(path)[(100 * 200 + 100) * 4..][..4].to_vec();
+    let near = |got: &[u8], want: [u8; 4]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4);
+    let clear = dir.join("clear.png");
+    capture_gpu_png_scaled(&clear, 200, 200, 1.0, true).unwrap();
+    assert!(near(&middle(&clear), [100, 40, 0, 128]), "the colour is the fill's own, half clear: {:?}", middle(&clear));
+    let white = dir.join("white.png");
+    capture_gpu_png(&white, 200, 200).unwrap();
+    assert!(near(&middle(&white), [177, 147, 127, 255]), "the same fill over white: {:?}", middle(&white));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_capture_runs_the_programs_ticks() {
+    let dir = std::env::temp_dir().join(format!("dioxus-ticked-{}", std::process::id()));
+    let ground = |fill: &str| {
+        serde_json::json!({
+            "type": "canvas", "mode": "2d", "projection": "free", "painter": "orbital", "camera": { "mode": "top-down", "zoom": 1 }, "worldWidth": 200, "worldHeight": 200, "backgroundColor": "transparent",
+            "drawables": [{ "type": "draw-shape", "id": "s", "shape": "rect", "anchor": "top-left", "position": { "x": 0, "y": 0 }, "width": 200, "height": 200, "fill": fill }]
+        })
+    };
+    let mut ticked: serde_json::Value = serde_json::from_str(&program(ground("#0000ff"))).unwrap();
+    ticked["orbitals"][0]["entity"]["fields"] = serde_json::json!([{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }]);
+    ticked["orbitals"][0]["traits"][0]["ticks"] = serde_json::json!([{
+        "name": "turn", "interval": 100, "guard": ["==", "@entity.n", 0],
+        "effects": [["set", "@entity.n", 1], ["render-ui", "main", ground("#ff0000")]]
+    }]);
+    mount_core(&ticked.to_string()).unwrap();
+    let path = dir.join("ticked.png");
+    capture_gpu_png(&path, 200, 200).unwrap();
+    assert!(red_pixels(&path) > 30000, "the tick's paint is in the capture: {} red, {} blue", red_pixels(&path), blue_pixels(&path));
+    std::fs::remove_dir_all(&dir).ok();
+}
